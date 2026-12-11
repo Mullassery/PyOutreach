@@ -19,7 +19,7 @@ Set `PYOUTREACH_HUB_URL` and `PYOUTREACH_HUB_API_KEY`. PyOutreach calls:
 
 If PyCustomerHub does not answer, the message is held and tried again. It is never sent on a guess.
 
-PyCustomerHub calls `POST /v1/webhooks/pycustomerhub`, signed with `PYOUTREACH_HUB_WEBHOOK_SECRET`:
+In the other direction, set `PCH_OUTREACH_URL` and `PCH_OUTREACH_SECRET` on PyCustomerHub's worker. It calls `POST /v1/webhooks/pycustomerhub`, signed with `PYOUTREACH_HUB_WEBHOOK_SECRET`:
 
 ```
 x-pch-signature-version: v1
@@ -37,7 +37,7 @@ x-pch-signature: sha256=<hex HMAC-SHA256 of "<delivery>.<timestamp>.<body>">
 
 ## PyReverseETL
 
-This is the incremental route for audiences. Create the view in [pyreverseetl_source.sql](pyreverseetl_source.sql) in PyCustomerHub's database, then:
+This is the incremental route for audiences. PyCustomerHub has the view it reads, `pyoutreach_audience_changes` ([definition](pyreverseetl_source.sql)):
 
 ```bash
 pyreverseetl create-workflow audiences "Audience changes" postgres pyoutreach_audience_changes \

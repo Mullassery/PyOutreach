@@ -76,7 +76,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server:
-    def __init__(self, world):
+    def __init__(self, world, **env):
+        self.env = env
         self.port = free_port()
         self.world = world
         self.process = None
@@ -96,6 +97,7 @@ class Server:
             "PYOUTREACH_CONSENT_SECRET": "consent-test-secret",
             "PYOUTREACH_DSR_SECRET": "dsr-test-secret",
             "RUST_LOG": "error",
+            **self.env,
         }
         self.process = subprocess.Popen([binary(), "serve"], env=env)
         deadline = time.time() + 30
