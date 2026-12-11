@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::graph::AUDIENCE_ENTERED;
 use crate::intake::{AudienceChange, AudienceOutcome, Event, Intake, Receipt, AUDIENCE_EXITED};
+use crate::quiet::QuietHours;
 use crate::{audit, Error, Result};
 
 const MAX_FUTURE_SECONDS: i64 = 600;
@@ -119,6 +120,8 @@ pub struct Settings {
     pub unknown_events: String,
     pub max_event_age_seconds: i64,
     pub require_sandbox: bool,
+    #[sqlx(json(nullable))]
+    pub quiet_hours: Option<QuietHours>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -126,13 +129,14 @@ impl Default for Settings {
             unknown_events: "accept".into(),
             max_event_age_seconds: 7 * 86_400,
             require_sandbox: false,
+            quiet_hours: None,
         }
     }
 }
 
 pub async fn settings(pool: &PgPool, tenant: Uuid) -> Result<Settings> {
     Ok(sqlx::query_as(
-        "SELECT unknown_events, max_event_age_seconds, require_sandbox FROM tenant_settings WHERE tenant_id=$1",
+        "SELECT unknown_events, max_event_age_seconds, require_sandbox, quiet_hours FROM tenant_settings WHERE tenant_id=$1",
     )
     .bind(tenant)
     .fetch_optional(pool)
@@ -146,15 +150,19 @@ pub async fn save_settings(pool: &PgPool, tenant: Uuid, s: &Settings, actor: &st
             "unknown_events must be accept or quarantine, and max_event_age_seconds above 0".into(),
         ));
     }
+    if let Some(q) = &s.quiet_hours {
+        q.check().map_err(Error::Invalid)?;
+    }
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO tenant_settings VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id)
-         DO UPDATE SET unknown_events=$2, max_event_age_seconds=$3, require_sandbox=$4",
+        "INSERT INTO tenant_settings VALUES ($1,$2,$3,$4,$5) ON CONFLICT (tenant_id)
+         DO UPDATE SET unknown_events=$2, max_event_age_seconds=$3, require_sandbox=$4, quiet_hours=$5",
     )
     .bind(tenant)
     .bind(&s.unknown_events)
     .bind(s.max_event_age_seconds)
     .bind(s.require_sandbox)
+    .bind(s.quiet_hours.as_ref().map(|q| json!(q)))
     .execute(&mut *tx)
     .await?;
     audit(&mut tx, now, tenant, actor, "settings.save", "settings", json!(s)).await?;
@@ -588,6 +596,16 @@ impl Intake {
                 .bind(&ids)
                 .fetch_one(&mut *tx)
                 .await?;
+        // The load's own events and entries never really happened. What was
+        // sent because of it did, so messages stay.
+        sqlx::query(
+            "DELETE FROM analytics_events WHERE tenant_id=$1 AND (batch_id=$2 OR (execution_id=ANY($3) AND event_name LIKE 'journey.%'))",
+        )
+        .bind(tenant)
+        .bind(batch)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
         let result = json!({"executions_cancelled": cancelled, "messages_withdrawn": withdrawn, "messages_already_sent": already_sent});
         audit(&mut tx, now, tenant, actor, "batch.cancel", batch, result.clone()).await?;
         tx.commit().await?;

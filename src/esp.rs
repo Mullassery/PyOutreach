@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::outbox::{Message, SendError};
 use crate::templates::{render_link, Data, Rendered};
+use crate::tracking::Tracking;
 use crate::{audit, Error, Result};
 
 /// Config may only name variables with this prefix, so it can never be used
@@ -38,7 +39,15 @@ pub struct Config {
     pub address_path: Vec<String>,
     /// Liquid. Sent as List-Unsubscribe; must accept a one-click POST.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// By default PyOutreach's own, when PYOUTREACH_PUBLIC_URL is set.
     pub unsubscribe_url: Option<String>,
+    /// Count clicks, by sending web links through PyOutreach.
+    #[serde(default)]
+    pub track_clicks: bool,
+    /// Count opens, with an invisible image. Many mail apps load it unread,
+    /// and several countries want consent for it.
+    #[serde(default)]
+    pub track_opens: bool,
 }
 
 fn contact_email() -> Vec<String> {
@@ -206,7 +215,12 @@ impl Default for Email {
 }
 
 impl Email {
-    pub async fn send(&self, config: &Config, m: &Message) -> Result<Option<String>, SendError> {
+    pub async fn send(
+        &self,
+        config: &Config,
+        m: &Message,
+        tracking: Option<&Tracking>,
+    ) -> Result<Option<String>, SendError> {
         let rejected = |e: &str| SendError::Rejected(e.into());
         let to = config
             .address_path
@@ -230,8 +244,13 @@ impl Email {
             .content
             .as_ref()
             .ok_or_else(|| rejected("the message was not rendered"))?;
+        let tracked = tracking
+            .filter(|_| config.track_clicks || config.track_opens)
+            .map(|t| t.apply(m.id, content, config.track_clicks, config.track_opens));
+        let content = tracked.as_ref().unwrap_or(content);
         let unsubscribe = match &config.unsubscribe_url {
-            None => None,
+            None if m.purpose != "marketing" => None,
+            None => tracking.map(|t| format!("<{}>", t.unsubscribe(m.id))),
             Some(u) => {
                 let data = Data {
                     customer_id: &m.customer_id,

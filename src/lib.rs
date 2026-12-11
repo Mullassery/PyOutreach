@@ -7,12 +7,15 @@
 //! * `quality`: checks on incoming data, quarantine, undoing a bad load.
 //! * `audiences`: import, retirement and reuse of audiences.
 //! * `sandbox`: rehearsing journeys and promoting them to live.
-//! * `outbox`, `templates`, `push`: the only path by which a message leaves.
+//! * `outbox`, `quiet`, `templates`, `push`: the only path by which a message leaves.
 //! * `consent`, `canonical`: PyConsent's ledger and its shared rules.
 //! * `privacy`: PyDSR requests, restrictions, and who was erased.
 //! * `hub`: the PyCustomerHub client and its signed webhook contract.
+//! * `customers`, `squid`: profiles and permissions without PyCustomerHub.
+//! * `analytics`, `tracking`: what happened, who converted, and why.
 //! * `api`, `auth`: HTTP.
 
+pub mod analytics;
 pub mod api;
 pub mod audiences;
 pub mod auth;
@@ -31,10 +34,12 @@ pub mod outbox;
 pub mod privacy;
 pub mod push;
 pub mod quality;
+pub mod quiet;
 pub mod runner;
 pub mod sandbox;
 pub mod squid;
 pub mod templates;
+pub mod tracking;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 

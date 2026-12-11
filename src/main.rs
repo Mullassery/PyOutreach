@@ -15,6 +15,7 @@ use pyoutreach::push::{new_vapid_keys, Apns, Fcm, Push, Senders, WebPush, WEB_PU
 use pyoutreach::quality;
 use pyoutreach::runner::{ProfileSource, Runner, Scope};
 use pyoutreach::squid::Workspaces;
+use pyoutreach::tracking::Tracking;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -47,6 +48,8 @@ Settings (environment variables):
   PYOUTREACH_DELIVERY_DEDUPLICATES Set to 1 if it honours Idempotency-Key
   PYOUTREACH_SECRET_<NAME>         Keys that an email provider's settings can refer to
   PYOUTREACH_CLIENT_SECRET         Turns on push; at least 32 random characters
+  PYOUTREACH_PUBLIC_URL            Address customers can reach this server at, for one-click unsubscribe
+                                   and, if an email provider asks for it, counting clicks and opens
   PYOUTREACH_VAPID_PRIVATE_KEY     Web push key, from 'pyoutreach vapid-keys'
   PYOUTREACH_VAPID_SUBJECT         Your contact, mailto:... or https://...
   PYOUTREACH_FCM_KEY_FILE          Firebase service account file, for Android
@@ -117,6 +120,10 @@ async fn main() -> anyhow::Result<()> {
     if client_secret.as_ref().is_some_and(|s| s.len() < 32) {
         anyhow::bail!("PYOUTREACH_CLIENT_SECRET must be at least 32 characters");
     }
+    let tracking = var("PYOUTREACH_PUBLIC_URL")
+        .map(|url| Tracking::new(&url, client_secret.as_deref().unwrap_or_default()))
+        .transpose()
+        .context("PYOUTREACH_PUBLIC_URL is not usable")?;
     let web_push = match var("PYOUTREACH_VAPID_PRIVATE_KEY") {
         Some(key) => {
             let subject = var("PYOUTREACH_VAPID_SUBJECT").context("set PYOUTREACH_VAPID_SUBJECT")?;
@@ -184,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
                 push: push_platforms(&pool, client_secret.clone(), web_push)?,
                 email: Email::default(),
                 delivery,
+                tracking: tracking.clone(),
             }),
             scope: Scope::Live,
         };
@@ -222,6 +230,7 @@ async fn main() -> anyhow::Result<()> {
             vapid_public_key,
             standalone: hub_url.is_none(),
             squid: Arc::new(squid),
+            tracking,
         };
         let bind = var("PYOUTREACH_BIND").unwrap_or_else(|| "127.0.0.1:8088".into());
         let listener = tokio::net::TcpListener::bind(&bind)

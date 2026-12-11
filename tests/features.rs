@@ -21,6 +21,7 @@ use pyoutreach::push::{self, Apns, Fcm, Push, Senders, WebPush, WEB_PUSH_HOSTS};
 use pyoutreach::runner::Scope;
 use pyoutreach::squid::Workspaces;
 use pyoutreach::templates::{self, NewTemplate};
+use pyoutreach::tracking::Tracking;
 use pyoutreach::{sandbox, Error};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -62,6 +63,7 @@ impl Http {
             vapid_public_key: Some("vapid".into()),
             standalone: true,
             squid: Arc::new(Workspaces::parse(&squid.to_string()).unwrap()),
+            tracking: Some(tracking()),
         };
         let base = serve(router(app)).await;
         Http {
@@ -107,6 +109,10 @@ impl Http {
             .body(body);
         self.send(r).await
     }
+}
+
+fn tracking() -> Tracking {
+    Tracking::new("https://go.example", CLIENT_SECRET).unwrap()
 }
 
 async fn serve(r: Router) -> String {
@@ -970,6 +976,7 @@ fn outbox(w: &World, push: Option<Push>, email_base: Option<String>) -> Outbox {
         push,
         email,
         delivery: None,
+        tracking: Some(tracking()),
     });
     Outbox {
         pool: w.pool.clone(),
@@ -1019,6 +1026,7 @@ async fn an_interrupted_email_is_resent_only_where_repeats_are_discarded(pool: P
             push: None,
             email,
             delivery: Some(WebhookSender::new(format!("{base}/delivery"), None, dedup)),
+            tracking: None,
         });
         o
     };
@@ -1439,4 +1447,230 @@ async fn push_reaches_every_platform_and_reports_back(pool: PgPool) {
     w.runner().run_due(5).await.unwrap();
     sender().deliver_due(5).await.unwrap();
     assert_eq!(w.look(id).await.messages[0].status, "failed");
+}
+
+// ---- Links in email, quiet hours, analytics over HTTP ----
+
+#[sqlx::test]
+async fn clicks_opens_and_unsubscribes(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let t = NewTemplate {
+        channel: Channel::Email,
+        subject: Some("Offer".into()),
+        body: "<html><body><a href=\"https://shop.example/tea?token=s3cret&amp;x=1\">Tea</a></body></html>".into(),
+        text: None,
+        link: None,
+    };
+    templates::save(&h.w.pool, h.w.tenant, "m", &t, "t", Utc::now())
+        .await
+        .unwrap();
+    let id =
+        h.w.journeys()
+            .create("mail", &on("go", "m", json!([msg("m", "email", "end"), end()])))
+            .await
+            .unwrap()
+            .id;
+    h.w.journeys().publish(id).await.unwrap();
+    let (base, seen) = resend(&h.w).await;
+    let provider = json!({"provider": "resend", "from": "hi@shop.example", "secret_env": "PYOUTREACH_SECRET_ALONE",
+        "track_clicks": true, "track_opens": true});
+    h.ok("PUT", "/v1/email-provider", provider).await;
+    h.ok(
+        "PATCH",
+        "/v1/customers/ann",
+        json!({"profile": {"email": "ann@example.com"}, "marketing": {"email": true}, "source": "form"}),
+    )
+    .await;
+    h.w.event("ann", "go", json!({})).await;
+    h.run_alone(&base).await;
+    let mail: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
+    let html = mail["html"].as_str().unwrap().to_string();
+    assert!(!html.contains("shop.example"), "{html}");
+    let path = |kind: &str| {
+        let rest = html.split(&format!("https://go.example/v1/t/{kind}/")).nth(1).unwrap();
+        format!("/v1/t/{kind}/{}", rest.split('"').next().unwrap())
+    };
+    let unsubscribe = mail["headers"]["List-Unsubscribe"].as_str().unwrap();
+    let unsubscribe = unsubscribe
+        .trim_matches(['<', '>'])
+        .strip_prefix("https://go.example")
+        .unwrap()
+        .to_string();
+    let plain = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let visit = |method: &str, path: &str| {
+        plain
+            .request(method.parse().unwrap(), format!("{}{path}", h.base))
+            .send()
+    };
+
+    // A link checker's HEAD counts nothing; a reader's clicks count once.
+    for method in ["HEAD", "GET", "GET"] {
+        let r = visit(method, &path("c")).await.unwrap();
+        assert_eq!(
+            (r.status().as_u16(), r.headers()["location"].to_str().unwrap()),
+            (302, "https://shop.example/tea?token=s3cret&x=1")
+        );
+    }
+    let r = visit("GET", &path("o")).await.unwrap();
+    assert_eq!(r.headers()["content-type"], "image/gif");
+    assert!(r.bytes().await.unwrap().starts_with(b"GIF89a"));
+    let forged = path("c").replace("/c/", "/c/x");
+    assert_eq!(visit("GET", &forged).await.unwrap().status(), 404);
+    // Looking at the page is not yet unsubscribing.
+    let r = visit("GET", &unsubscribe).await.unwrap();
+    assert!(r.text().await.unwrap().contains("<form method=\"post\">"));
+    assert_eq!(
+        h.ok("GET", "/v1/customers/ann", Value::Null).await["marketing"]["email"]["allowed"],
+        true
+    );
+    assert_eq!(visit("POST", &unsubscribe).await.unwrap().status(), 200);
+    assert_eq!(
+        h.ok("GET", "/v1/customers/ann", Value::Null).await["marketing"]["email"]["allowed"],
+        false
+    );
+    h.w.event("ann", "go", json!({})).await;
+    h.run_alone(&base).await;
+    assert_eq!(h.messages("ann").await[1].0, "suppressed");
+
+    let r = h.ok("GET", "/v1/analytics/journeys", Value::Null).await;
+    let email = &r["journeys"][0]["messages"]["email"];
+    for (what, n) in [
+        ("sent", 1),
+        ("clicked", 1),
+        ("opened", 1),
+        ("unsubscribed", 1),
+        ("suppressed", 1),
+    ] {
+        assert_eq!(email[what], n, "{what}: {r}");
+    }
+    let kept: String = sqlx::query_scalar("SELECT data->>'url' FROM event_inbox WHERE event_type='email.clicked'")
+        .fetch_one(&h.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, "https://shop.example/tea", "the query can hold secrets");
+}
+
+#[sqlx::test]
+async fn marketing_waits_for_the_morning(pool: PgPool) {
+    let w = World::new(pool);
+    let start = w.clock.now();
+    let at = |h: i64| (start + Duration::hours(h)).format("%H:%M").to_string();
+    let s: pyoutreach::quality::Settings =
+        serde_json::from_value(json!({"quiet_hours": {"start": at(-1), "end": at(3), "timezone_path": ["tz"]}}))
+            .unwrap();
+    pyoutreach::quality::save_settings(&w.pool, w.tenant, &s, "t", start)
+        .await
+        .unwrap();
+    let receipt = json!({"id": "r", "kind": "message", "channel": "sms", "template": "r", "purpose": "transactional", "next": "end"});
+    w.publish("offer", on("go", "m", json!([msg("m", "sms", "end"), end()])))
+        .await;
+    w.publish("receipt", on("go", "r", json!([receipt, end()]))).await;
+    let r = w.event("ann", "go", json!({})).await;
+    w.settle().await;
+    assert_eq!(w.sent(), ["sms:r"], "a receipt does not wait");
+    let pyoutreach::intake::Entry::Entered { execution_id, .. } = r.entries[0] else {
+        panic!()
+    };
+    assert_eq!(
+        w.look(execution_id).await.messages[0].detail.as_ref().unwrap()["reason"],
+        "quiet_hours"
+    );
+    w.later(Duration::minutes(170)).await;
+    assert_eq!(w.sent().len(), 1);
+    w.later(Duration::minutes(11)).await;
+    assert_eq!(w.sent(), ["sms:r", "sms:m"]);
+    let bad: pyoutreach::quality::Settings =
+        serde_json::from_value(json!({"quiet_hours": {"start": "x", "end": "y"}})).unwrap();
+    assert!(pyoutreach::quality::save_settings(&w.pool, w.tenant, &bad, "t", start)
+        .await
+        .is_err());
+}
+
+#[sqlx::test]
+async fn analytics_over_http(pool: PgPool) {
+    let h = Http::start(pool).await;
+    h.ok(
+        "PUT",
+        "/v1/analytics/goals/buy",
+        json!({"name": "Purchase", "event": "order.paid"}),
+    )
+    .await;
+    // What PyTagShield's webhook destination sends.
+    let tag = |event: &str, who: &str, props: Value| {
+        json!({"schema": "pytagshield.event.v1", "event_id": Uuid::new_v4(), "event": event, "distinct_id": who,
+            "timestamp_millis": Utc::now().timestamp_millis(), "timestamp": Utc::now().to_rfc3339(), "properties": props,
+            "consent_schema": "pytagshield.consent.v1", "consent": {"analytics": true}, "consent_decisions": {"analytics": true},
+            "consent_source": "event", "context": {"ip": "203.0.113.9", "user_agent": "UA"}})
+    };
+    let page = tag("page_view", "sha256:abc", json!({"utm_source": "google"}));
+    let path = "/v1/sources/pytagshield";
+    assert_eq!(h.call(INGEST, "POST", path, page.clone()).await.1["result"], "accepted");
+    assert_eq!(h.call(INGEST, "POST", path, page).await.1["result"], "duplicate");
+    let login = tag("login", "sha256:abc", json!({"customer_id": "ann"}));
+    assert_eq!(h.call(INGEST, "POST", path, login).await.0, 200);
+    let mut old = tag("x", "y", json!({}));
+    old["schema"] = json!("pytagshield.event.v2");
+    assert_eq!(h.call(INGEST, "POST", path, old).await.0, 422);
+    let held: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM analytics_events WHERE properties::text LIKE '%203.0.113.9%'")
+            .fetch_one(&h.w.pool)
+            .await
+            .unwrap();
+    assert_eq!(held, 0);
+
+    // Known customers also reach journeys.
+    let id =
+        h.w.publish(
+            "thanks",
+            on(
+                "order.paid",
+                "d",
+                json!([{"id": "d", "kind": "delay", "seconds": 60, "next": "end"}, end()]),
+            ),
+        )
+        .await;
+    let paid = tag("order.paid", "ann", json!({"revenue": 12.5, "currency": "eur"}));
+    let r = h
+        .call(INGEST, "POST", "/v1/sources/pytagshield?identity=customer", paid)
+        .await
+        .1;
+    assert_eq!(r["entries"][0]["journey_id"], json!(id), "{r}");
+
+    let (status, r) = h
+        .call(
+            READER,
+            "GET",
+            "/v1/analytics/attribution?goal=buy&by=source",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(r["groups"][0]["models"]["last_touch"]["revenue"]["EUR"], 12.5);
+    assert_eq!(h.call(READER, "GET", "/v1/analytics/nothing", Value::Null).await.0, 404);
+    assert_eq!(
+        h.call(READER, "GET", "/v1/analytics/cohorts?gaol=buy", Value::Null)
+            .await
+            .0,
+        400
+    );
+    let one = json!({"events": [{"event_id": "1", "event_name": "x", "event_timestamp": "2020-01-01T00:00:00Z", "customer_id": "bob"}]});
+    assert_eq!(
+        h.call(INGEST, "POST", "/v1/analytics/events", one.clone()).await.1["accepted"],
+        1
+    );
+    assert_eq!(h.call(READER, "POST", "/v1/analytics/events", one).await.0, 403);
+    assert_eq!(
+        h.call(
+            "someone-elses-key-123",
+            "GET",
+            "/v1/analytics/cohorts?goal=buy",
+            Value::Null
+        )
+        .await
+        .0,
+        404
+    );
 }

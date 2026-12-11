@@ -22,6 +22,10 @@ pub struct Graph {
     /// Brake for wrong data upstream: entries past this are held for review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_limit: Option<EntryLimit>,
+    /// This many in 100 customers are kept out, chosen at random but always
+    /// the same people, to measure what the journey changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_percent: Option<u32>,
     pub entry: String,
     pub nodes: Vec<Node>,
 }
@@ -402,6 +406,26 @@ impl Graph {
             );
         }
 
+        if let Some(p) = self.holdout_percent {
+            if !(1..=50).contains(&p) {
+                add("holdout", None, "the holdout must be 1 to 50 percent".into());
+            }
+            let service = |n: &&Node| {
+                matches!(
+                    n.kind,
+                    NodeKind::Message {
+                        purpose: Purpose::Transactional,
+                        ..
+                    }
+                )
+            };
+            if let Some(n) = self.nodes.iter().find(service) {
+                let why =
+                    "held-out customers would not get this transactional message; take it out or drop the holdout";
+                add("holdout", Some(&n.id), why.into());
+            }
+        }
+
         for n in &self.nodes {
             let id = Some(n.id.as_str());
             let bad_wait = |s: i64| !(1..=MAX_WAIT_SECONDS).contains(&s);
@@ -535,15 +559,22 @@ pub fn key_value(path: &[String], data: &Value) -> Option<String> {
     }
 }
 
+/// The same people every time, and not the ones another journey holds out.
+pub fn held_out(percent: u32, customer: &str, journey: uuid::Uuid) -> bool {
+    fnv(&format!("holdout:{journey}:{customer}")) % 100 < u64::from(percent)
+}
+
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    })
+}
+
 /// Deterministic weighted choice, carried over from PyCustomerHub: FNV-1a of
 /// customer and node, so a customer always lands in the same branch.
 /// Returns `None` only for a split with no weight, which cannot be published.
 pub fn choose_branch<'a>(branches: &'a [SplitBranch], customer: &str, node: &str) -> Option<&'a SplitBranch> {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in format!("{customer}:{node}").bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = fnv(&format!("{customer}:{node}"));
     let total: u64 = branches.iter().map(|b| b.weight as u64).sum();
     let mut point = hash.checked_rem(total)?;
     branches.iter().find(|b| {

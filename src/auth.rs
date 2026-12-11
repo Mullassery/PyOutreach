@@ -109,7 +109,10 @@ pub async fn require(State((keys, pool)): State<(Keys, PgPool)>, mut request: Re
     let allowed = match caller.role {
         Role::Admin => true,
         Role::ReadOnly => request.method() == Method::GET,
-        Role::Ingest => request.method() == Method::POST && (path == "/v1/events" || path.starts_with("/v1/sources/")),
+        Role::Ingest => {
+            request.method() == Method::POST
+                && (["/v1/events", "/v1/analytics/events"].contains(&path) || path.starts_with("/v1/sources/"))
+        }
     };
     if !allowed {
         return deny(StatusCode::FORBIDDEN, "this API key's role does not allow that");

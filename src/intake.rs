@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::condition::Context;
-use crate::graph::{key_value, Graph, Reentry, Trigger, AUDIENCE_ENTERED};
+use crate::graph::{held_out, key_value, Graph, Reentry, Trigger, AUDIENCE_ENTERED};
 use crate::quality::Problem;
 use crate::{audiences, audit, privacy, Error, Result, Tx};
 
@@ -48,6 +48,10 @@ pub enum Entry {
     NotEligible {
         journey_id: Uuid,
         reason: String,
+    },
+    /// In the journey's holdout: kept out to measure what it changes.
+    HeldOut {
+        journey_id: Uuid,
     },
     /// Over the journey's entry limit: kept in quarantine for review.
     Held {
@@ -491,6 +495,8 @@ impl Intake {
                 "UPDATE outbox_messages SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE quarantine SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE devices SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
+                "UPDATE analytics_events SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
+                "UPDATE analytics_identities SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 // Both people's decisions now apply to the one profile.
                 "INSERT INTO consent_state SELECT tenant_id, subject_id, $3, record, latest_revision, needs_reconciliation, updated_at
                  FROM consent_state WHERE tenant_id=$1 AND (customer_id=$2 OR (customer_id IS NULL AND subject_id=$2))
@@ -604,6 +610,14 @@ impl Intake {
                 .fetch_all(&mut *tx)
                 .await?;
         ids.extend(subjects);
+        // So are the visitor ids known to be them.
+        let visitors: Vec<String> =
+            sqlx::query_scalar("SELECT anonymous_id FROM analytics_identities WHERE tenant_id=$1 AND customer_id=$2")
+                .bind(tenant)
+                .bind(&customer)
+                .fetch_all(&mut *tx)
+                .await?;
+        ids.extend(visitors);
         privacy::remember_erased(&mut tx, tenant, &ids, self.clock.now()).await?;
         // Steps, subscriptions and messages go with their execution.
         let executions = sqlx::query("DELETE FROM executions WHERE tenant_id=$1 AND customer_id=$2")
@@ -616,6 +630,8 @@ impl Intake {
             "DELETE FROM event_inbox WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM audience_members WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM devices WHERE tenant_id=$1 AND customer_id=$2",
+            "DELETE FROM analytics_events WHERE tenant_id=$1 AND (customer_id=$2 OR (customer_id IS NULL AND anonymous_id=$2))",
+            "DELETE FROM analytics_identities WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM consent_state WHERE tenant_id=$1 AND (customer_id=$2 OR subject_id=$2)",
             "DELETE FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM customers WHERE tenant_id=$1 AND customer_id=$2",
@@ -711,6 +727,27 @@ async fn enter(tx: &mut Tx<'_>, now: DateTime<Utc>, tenant: Uuid, c: Candidate<'
             journey_id,
             reason: reason.into(),
         });
+    }
+
+    if c.graph
+        .holdout_percent
+        .is_some_and(|p| held_out(p, c.customer, journey_id))
+    {
+        sqlx::query(
+            "INSERT INTO analytics_events (tenant_id, event_id, origin, event_name, occurred_at, received_at, customer_id, source,
+                journey_id, journey_version, batch_id)
+             VALUES ($1,$2,'pyoutreach','journey.held_out',$3,$3,$4,'journey',$5,$6,$7) ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(format!("journey:{journey_id}:{}:held_out:{}", c.version, c.customer))
+        .bind(now)
+        .bind(c.customer)
+        .bind(journey_id)
+        .bind(c.version)
+        .bind(c.batch_id)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(Entry::HeldOut { journey_id });
     }
 
     if let Some(limit) = c.graph.entry_limit.filter(|_| !c.released) {

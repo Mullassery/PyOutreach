@@ -55,14 +55,14 @@ fn mac(secret: &str, purpose: &str, text: &str) -> Hmac<Sha256> {
     m
 }
 
-fn seal(secret: &str, purpose: &str, text: &str) -> String {
+pub(crate) fn seal(secret: &str, purpose: &str, text: &str) -> String {
     format!(
         "{text}.{}",
         B64.encode(mac(secret, purpose, text).finalize().into_bytes())
     )
 }
 
-fn open<'a>(secret: &str, purpose: &str, token: &'a str) -> Option<&'a str> {
+pub(crate) fn open<'a>(secret: &str, purpose: &str, token: &'a str) -> Option<&'a str> {
     let (text, sum) = token.rsplit_once('.')?;
     mac(secret, purpose, text).verify_slice(&B64.decode(sum).ok()?).ok()?;
     Some(text)
@@ -730,6 +730,7 @@ pub struct Senders {
     pub push: Option<Push>,
     pub email: Email,
     pub delivery: Option<crate::hub::WebhookSender>,
+    pub tracking: Option<crate::tracking::Tracking>,
 }
 
 #[async_trait]
@@ -745,7 +746,7 @@ impl ChannelSender for Senders {
                 .await
                 .map_err(|e| SendError::NotAccepted(e.to_string()))?;
             if let Some(p) = provider {
-                return self.email.send(&p.config, m).await;
+                return self.email.send(&p.config, m, self.tracking.as_ref()).await;
             }
         }
         match &self.delivery {

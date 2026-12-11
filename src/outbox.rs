@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::clock::Clock;
 use crate::consent::{self, Local};
 use crate::intake::lock_customer;
+use crate::quality::settings;
 use crate::runner::{ProfileSource, Scope};
 use crate::templates::{self, Data, Rendered};
 use crate::{Result, Tx};
@@ -219,6 +220,12 @@ impl Outbox {
             }
             Ok(_) => {}
         }
+        if m.purpose == "marketing" {
+            if let Some(until) = self.quiet_until(&m).await? {
+                let detail = json!({"reason": "quiet_hours", "until": until});
+                return self.requeue(&m, detail, until - self.clock.now()).await;
+            }
+        }
         match self.render(&m).await? {
             Ok((content, profile)) => {
                 m.content = Some(content);
@@ -268,6 +275,23 @@ impl Outbox {
             self.clock.now(),
         )
         .await
+    }
+
+    /// When quiet hours end for this customer, if it is quiet there now.
+    async fn quiet_until(&self, m: &Message) -> Result<Option<DateTime<Utc>>> {
+        let Some(quiet) = settings(&self.pool, m.tenant_id).await?.quiet_hours else {
+            return Ok(None);
+        };
+        let profile = match quiet.timezone_path.is_empty() {
+            true => Value::Null,
+            // Unknown for now: the fallback time zone decides.
+            false => self
+                .profiles
+                .profile(m.tenant_id, &m.customer_id)
+                .await
+                .unwrap_or_default(),
+        };
+        Ok(quiet.until(&profile, self.clock.now()))
     }
 
     async fn render(&self, m: &Message) -> Result<Result<(Rendered, Value), RenderError>> {

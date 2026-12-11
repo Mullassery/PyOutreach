@@ -16,6 +16,8 @@ use sqlx::PgPool;
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
+use crate::analytics::events::{self as analytics_in, TagEvent};
+use crate::analytics::{self, Goal, Params, SavedGoal};
 use crate::auth::{self, Caller, Keys};
 use crate::clock::Clock;
 use crate::executions::{self, Control, Filter};
@@ -27,6 +29,7 @@ use crate::quality::{self, Field, Received, Settings};
 use crate::sandbox::{self, Promote, TestCustomer};
 use crate::squid::{self, Workspaces};
 use crate::templates::{self, NewTemplate, Preview};
+use crate::tracking::{self, Kind, Tracking};
 use crate::{audiences, audit, consent, customers, esp, privacy, push, Error};
 
 #[derive(Clone)]
@@ -48,6 +51,8 @@ pub struct App {
     pub standalone: bool,
     /// Squid-CRM workspaces that may send here directly.
     pub squid: Arc<Workspaces>,
+    /// Signs links that come back here. Unset means those routes are off.
+    pub tracking: Option<Tracking>,
 }
 
 impl App {
@@ -144,6 +149,14 @@ pub fn router(app: App) -> Router {
         .route("/v1/sandboxes/:id/customers", post(save_test_customer))
         .route("/v1/sandboxes/:id/copy-journey", post(copy_journey))
         .route("/v1/sandboxes/:id/promote", post(promote))
+        .route("/v1/sources/pytagshield", post(pytagshield))
+        .route(
+            "/v1/analytics/events",
+            post(analytics_events).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route("/v1/analytics/goals", get(list_goals))
+        .route("/v1/analytics/goals/:key", put(save_goal).delete(delete_goal))
+        .route("/v1/analytics/:report", get(report))
         .route("/v1/push/client-tokens", post(client_token))
         .route("/v1/customers/:id/devices", get(list_devices))
         .route("/v1/contact-limits", get(list_limits).post(create_limit))
@@ -182,6 +195,10 @@ pub fn router(app: App) -> Router {
         .route("/v1/webhooks/squid-crm", post(squid_crm))
         .route("/v1/webhooks/pyconsent", post(pyconsent))
         .route("/v1/dsr/tasks", post(dsr_task))
+        // Signed links in email.
+        .route("/v1/t/c/:token", get(clicked))
+        .route("/v1/t/o/:token", get(opened))
+        .route("/v1/t/u/:token", get(unsubscribe_page).post(unsubscribe))
         .merge(keyed)
         .merge(client)
         .with_state(app)
@@ -550,8 +567,8 @@ async fn squid_crm(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
 }
 
 impl App {
-    fn own_customers(&self, c: &Caller) -> Result<(), Error> {
-        if !self.standalone {
+    fn own_customers(&self, c: &Caller, hub_allows: bool) -> Result<(), Error> {
+        if !self.standalone && !hub_allows {
             return Err(Error::Conflict(
                 "PyCustomerHub is configured and owns profiles and consent: change them there".into(),
             ));
@@ -566,7 +583,7 @@ impl App {
 }
 
 async fn get_customer(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Reply<customers::Customer> {
-    app.own_customers(&c)?;
+    app.own_customers(&c, true)?;
     Ok(Json(customers::get(&app.pool, c.tenant_id, &id).await?))
 }
 
@@ -576,7 +593,9 @@ async fn change_customer(
     Path(id): Path<String>,
     Json(b): Json<customers::Change>,
 ) -> Result<Response, Error> {
-    app.own_customers(&c)?;
+    // With PyCustomerHub, only answers given here, such as an unsubscribe, can
+    // be changed here. PyCustomerHub still has to allow the message as well.
+    app.own_customers(&c, b.profile.is_none())?;
     let done = customers::change(&app.pool, c.tenant_id, &id, &b, c.clock().now()).await?;
     Ok(Json(json!({"result": done})).into_response())
 }
@@ -731,6 +750,142 @@ async fn delete_limit(State(app): State<App>, c: Caller, Path(id): Path<Uuid>) -
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+// ---- Analytics ----
+
+#[derive(Deserialize)]
+struct TagOptions {
+    /// `customer` when PyTagShield's `distinct_id` is the customer id.
+    identity: Option<String>,
+    #[allow(dead_code)]
+    sandbox: Option<String>,
+}
+async fn pytagshield(
+    State(app): State<App>,
+    c: Caller,
+    Query(q): Query<TagOptions>,
+    Json(b): Json<TagEvent>,
+) -> Reply<Value> {
+    let known = match q.identity.as_deref() {
+        None | Some("visitor") => false,
+        Some("customer") => true,
+        Some(_) => return Err(Error::Invalid("identity must be visitor or customer".into())),
+    };
+    let done = analytics_in::from_pytagshield(&app.intake(&c), c.tenant_id, known, b).await?;
+    Ok(Json(done))
+}
+
+#[derive(Deserialize)]
+struct AnalyticsEvents {
+    events: Vec<Value>,
+}
+async fn analytics_events(
+    State(app): State<App>,
+    c: Caller,
+    headers: HeaderMap,
+    Json(b): Json<AnalyticsEvents>,
+) -> Reply<analytics_in::Taken> {
+    let batch = batch_id(&headers, None)?;
+    let origin = format!("api:{}", c.name);
+    let done = analytics_in::take(
+        &app.pool,
+        c.tenant_id,
+        &origin,
+        batch.as_deref(),
+        b.events,
+        c.clock().now(),
+    )
+    .await?;
+    Ok(Json(done))
+}
+async fn list_goals(State(app): State<App>, c: Caller) -> Reply<Vec<SavedGoal>> {
+    Ok(Json(analytics::goals(&app.pool, c.tenant_id).await?))
+}
+async fn save_goal(
+    State(app): State<App>,
+    c: Caller,
+    Path(key): Path<String>,
+    Json(b): Json<Goal>,
+) -> Reply<SavedGoal> {
+    let now = c.clock().now();
+    Ok(Json(
+        analytics::save_goal(&app.pool, c.tenant_id, &key, &b, &c.name, now).await?,
+    ))
+}
+async fn delete_goal(State(app): State<App>, c: Caller, Path(key): Path<String>) -> Result<StatusCode, Error> {
+    analytics::remove_goal(&app.pool, c.tenant_id, &key, &c.name, c.clock().now()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn report(State(app): State<App>, c: Caller, Path(name): Path<String>, Query(p): Query<Params>) -> Reply<Value> {
+    let uses_profile = [&p.by, &p.filter].into_iter().flatten().any(|s| s.contains("profile:"));
+    if uses_profile && !app.standalone {
+        return Err(Error::Invalid(
+            "profiles are in PyCustomerHub, not here: group by an audience or an event property instead".into(),
+        ));
+    }
+    Ok(Json(
+        analytics::run(&app.pool, c.tenant_id, c.clock().now(), &name, &p).await?,
+    ))
+}
+
+// ---- Links in email ----
+
+const PIXEL: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+
+impl App {
+    fn read_link(&self, kind: Kind, token: &str) -> Result<(Uuid, String), Error> {
+        let found = self.tracking.as_ref().and_then(|t| t.read(kind, token));
+        found.ok_or(Error::NotFound("link"))
+    }
+    /// Never in the way of the reader: a problem here is only logged.
+    async fn note(&self, method: &Method, kind: Kind, message: Uuid, to: &str) {
+        // Link checkers ask with HEAD.
+        if method == Method::GET {
+            if let Err(e) = tracking::record(&self.intake_at(Clock::default()), kind, message, to).await {
+                tracing::warn!(%message, error = %e, "could not record an email link");
+            }
+        }
+    }
+}
+
+async fn clicked(State(app): State<App>, method: Method, Path(token): Path<String>) -> Result<Response, Error> {
+    let (message, to) = app.read_link(Kind::Clicked, &token)?;
+    app.note(&method, Kind::Clicked, message, &to).await;
+    let to = header::HeaderValue::from_str(&to).map_err(|_| Error::NotFound("link"))?;
+    let headers = [
+        (header::LOCATION, to),
+        (header::CACHE_CONTROL, header::HeaderValue::from_static("no-store")),
+    ];
+    Ok((StatusCode::FOUND, headers).into_response())
+}
+async fn opened(State(app): State<App>, method: Method, Path(token): Path<String>) -> Result<Response, Error> {
+    let (message, _) = app.read_link(Kind::Opened, &token)?;
+    app.note(&method, Kind::Opened, message, "").await;
+    let headers = [(header::CONTENT_TYPE, "image/gif"), (header::CACHE_CONTROL, "no-store")];
+    Ok((headers, PIXEL).into_response())
+}
+
+fn page(title: &str, body: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
+         <meta name=\"robots\" content=\"noindex\"><title>{title}</title>\
+         <body style=\"font:18px/1.5 system-ui;max-width:32rem;margin:15vh auto;padding:0 1rem\"><h1>{title}</h1>{body}</body></html>"
+    );
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+}
+/// Mail scanners open every link, so looking at it must not unsubscribe.
+async fn unsubscribe_page(State(app): State<App>, Path(token): Path<String>) -> Result<Response, Error> {
+    app.read_link(Kind::Unsubscribed, &token)?;
+    Ok(page(
+        "Unsubscribe",
+        "<p>Stop marketing email to this address?</p><form method=\"post\"><button>Unsubscribe</button></form>",
+    ))
+}
+async fn unsubscribe(State(app): State<App>, Path(token): Path<String>) -> Result<Response, Error> {
+    let (message, _) = app.read_link(Kind::Unsubscribed, &token)?;
+    tracking::record(&app.intake_at(Clock::default()), Kind::Unsubscribed, message, "").await?;
+    Ok(page("Unsubscribed", "<p>You will get no more marketing email.</p>"))
+}
+
 // ---- Templates and email ----
 
 #[derive(Deserialize)]
@@ -778,6 +933,11 @@ async fn get_email(State(app): State<App>, c: Caller) -> Reply<esp::Saved> {
 }
 async fn save_email(State(app): State<App>, c: Caller, Json(b): Json<esp::Config>) -> Reply<esp::Saved> {
     only_live(&c)?;
+    if (b.track_clicks || b.track_opens) && app.tracking.is_none() {
+        return Err(Error::Invalid(
+            "counting clicks or opens needs PYOUTREACH_PUBLIC_URL".into(),
+        ));
+    }
     Ok(Json(esp::save(&app.pool, c.tenant_id, &b, &c.name, Utc::now()).await?))
 }
 async fn remove_email(State(app): State<App>, c: Caller) -> Result<StatusCode, Error> {
