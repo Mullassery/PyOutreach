@@ -239,6 +239,8 @@ class PackageTest(unittest.TestCase):
             if len(ids) == 300:
                 break
             time.sleep(1)
+        late = [m for r in runs for m in self.client.execution(r["id"])["messages"] if m["status"] != "sent"]
+        self.assertEqual(late, [], "every message is sent")
         sent = [(m["customer_id"], m["template"]) for i, m in {i: m for i, m in self.world.delivered}.items() if m["customer_id"] in mine]
         self.assertEqual(len(sent), 300, "every customer got both messages")
         self.assertEqual(len(set(sent)), 300, "and no message was created twice")
