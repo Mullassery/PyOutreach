@@ -139,6 +139,8 @@ pub async fn remove(pool: &PgPool, tenant: Uuid, id: Uuid, actor: &str) -> Resul
         "consent_state",
         "consent_events_seen",
         "processing_restrictions",
+        "customers",
+        "channel_permissions",
         "erased_customers",
         "audit_log",
     ] {

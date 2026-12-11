@@ -7,12 +7,14 @@ use anyhow::Context;
 use pyoutreach::api::{router, App};
 use pyoutreach::auth::Keys;
 use pyoutreach::clock::Clock;
+use pyoutreach::customers::Standalone;
 use pyoutreach::esp::Email;
 use pyoutreach::hub::{Hub, WebhookSender};
-use pyoutreach::outbox::Outbox;
+use pyoutreach::outbox::{ConsentSource, Outbox};
 use pyoutreach::push::{new_vapid_keys, Apns, Fcm, Push, Senders, WebPush, WEB_PUSH_HOSTS};
 use pyoutreach::quality;
-use pyoutreach::runner::{Runner, Scope};
+use pyoutreach::runner::{ProfileSource, Runner, Scope};
+use pyoutreach::squid::Workspaces;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -32,9 +34,12 @@ Settings (environment variables):
   PYOUTREACH_API_KEYS              JSON: {\"<key>\": {\"name\", \"tenant_id\", \"role\"}} (required by the API)
                                    role: admin, ingest or read_only
   PYOUTREACH_BIND                  Address to listen on (default 127.0.0.1:8088)
-  PYOUTREACH_HUB_URL               PyCustomerHub address, for profiles and consent
+  PYOUTREACH_HUB_URL               PyCustomerHub address, for profiles and consent. Without it,
+                                   PyOutreach keeps its own
   PYOUTREACH_HUB_API_KEY           API key for PyCustomerHub
   PYOUTREACH_HUB_WEBHOOK_SECRET    Secret that signs PyCustomerHub's webhook
+  PYOUTREACH_SQUID_WORKSPACES      JSON: {\"<workspace id>\": {\"tenant_id\", \"secrets\": []}}, to receive
+                                   Squid-CRM's webhooks directly. Not with PYOUTREACH_HUB_URL
   PYOUTREACH_CONSENT_SECRET        Secret that signs PyConsent's events
   PYOUTREACH_DSR_SECRET            Secret that signs PyDSR's tasks
   PYOUTREACH_DELIVERY_URL          Where messages without their own provider are posted
@@ -92,6 +97,22 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    let hub_url = var("PYOUTREACH_HUB_URL");
+    let squid = match var("PYOUTREACH_SQUID_WORKSPACES") {
+        // Not the parser's own message: it can quote the secrets.
+        Some(raw) => Workspaces::parse(&raw).map_err(|e| match e.downcast::<serde_json::Error>() {
+            Ok(j) => anyhow::anyhow!(
+                "PYOUTREACH_SQUID_WORKSPACES is not valid (line {}, column {})",
+                j.line(),
+                j.column()
+            ),
+            Err(e) => e.context("PYOUTREACH_SQUID_WORKSPACES is not valid"),
+        })?,
+        None => Workspaces::default(),
+    };
+    if hub_url.is_some() && !squid.is_empty() {
+        anyhow::bail!("set PYOUTREACH_HUB_URL or PYOUTREACH_SQUID_WORKSPACES, not both: with PyCustomerHub, connect Squid-CRM to it instead");
+    }
     let client_secret = var("PYOUTREACH_CLIENT_SECRET");
     if client_secret.as_ref().is_some_and(|s| s.len() < 32) {
         anyhow::bail!("PYOUTREACH_CLIENT_SECRET must be at least 32 characters");
@@ -120,14 +141,23 @@ async fn main() -> anyhow::Result<()> {
     let mut tasks = vec![];
     if worker {
         let poll = Duration::from_millis(var("PYOUTREACH_POLL_MS").map_or(Ok(500), |v| v.parse())?);
-        let hub = Arc::new(Hub::new(
-            var("PYOUTREACH_HUB_URL"),
-            var("PYOUTREACH_HUB_API_KEY").unwrap_or_default(),
-        ));
+        let (profiles, consent): (Arc<dyn ProfileSource>, Arc<dyn ConsentSource>) = match &hub_url {
+            Some(url) => {
+                let hub = Arc::new(Hub::new(url, var("PYOUTREACH_HUB_API_KEY").unwrap_or_default()));
+                (hub.clone(), hub)
+            }
+            None => {
+                tracing::info!(
+                    "PYOUTREACH_HUB_URL is not set: using the customer profiles and permissions stored here"
+                );
+                let own = Arc::new(Standalone(pool.clone()));
+                (own.clone(), own)
+            }
+        };
         let runner = Runner {
             pool: pool.clone(),
             clock: clock.clone(),
-            profiles: hub.clone(),
+            profiles: profiles.clone(),
             scope: Scope::Live,
         };
         tasks.push(tokio::spawn(poll_loop(
@@ -147,8 +177,8 @@ async fn main() -> anyhow::Result<()> {
         let outbox = Outbox {
             pool: pool.clone(),
             clock: clock.clone(),
-            profiles: hub.clone(),
-            consent: hub,
+            profiles,
+            consent,
             sender: Arc::new(Senders {
                 pool: pool.clone(),
                 push: push_platforms(&pool, client_secret.clone(), web_push)?,
@@ -179,9 +209,6 @@ async fn main() -> anyhow::Result<()> {
                 async move { Ok(quality::purge(&db, chrono::Utc::now()).await? as usize) }
             },
         )));
-        if var("PYOUTREACH_HUB_URL").is_none() {
-            tracing::warn!("PYOUTREACH_HUB_URL is not set: profile conditions will fail, and messages are held unless a PyConsent record decides");
-        }
     }
     if let Some(keys) = keys {
         let app = App {
@@ -193,6 +220,8 @@ async fn main() -> anyhow::Result<()> {
             client_secret,
             push_hosts: WEB_PUSH_HOSTS.iter().map(|h| h.to_string()).collect(),
             vapid_public_key,
+            standalone: hub_url.is_none(),
+            squid: Arc::new(squid),
         };
         let bind = var("PYOUTREACH_BIND").unwrap_or_else(|| "127.0.0.1:8088".into());
         let listener = tokio::net::TcpListener::bind(&bind)

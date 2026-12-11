@@ -3,7 +3,7 @@
 
 use std::time::Duration as StdDuration;
 
-use anyhow::{anyhow, Context as _};
+use anyhow::Context as _;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -26,19 +26,19 @@ fn client() -> reqwest::Client {
         .expect("fixed client configuration is valid")
 }
 
-/// `None` when PYOUTREACH_HUB_URL is unset: every lookup then fails, which
-/// holds messages and retries conditions rather than guessing.
-pub struct Hub(Option<(reqwest::Client, String, String)>);
+pub struct Hub {
+    http: reqwest::Client,
+    url: String,
+    key: String,
+}
 
 impl Hub {
-    pub fn new(url: Option<String>, api_key: String) -> Self {
-        Hub(url.map(|u| (client(), u.trim_end_matches('/').to_string(), api_key)))
-    }
-
-    fn connection(&self) -> anyhow::Result<&(reqwest::Client, String, String)> {
-        self.0
-            .as_ref()
-            .ok_or_else(|| anyhow!("PyCustomerHub is not configured (set PYOUTREACH_HUB_URL)"))
+    pub fn new(url: &str, key: String) -> Self {
+        Hub {
+            http: client(),
+            url: url.trim_end_matches('/').to_string(),
+            key,
+        }
     }
 }
 
@@ -49,7 +49,7 @@ impl ProfileSource for Hub {
         let Ok(id) = Uuid::parse_str(customer) else {
             return Ok(Value::Null);
         };
-        let (http, url, key) = self.connection()?;
+        let Hub { http, url, key } = self;
         let response = http
             .get(format!("{url}/profiles/{id}?tenant_id={tenant}"))
             .bearer_auth(key)
@@ -76,9 +76,6 @@ impl ConsentSource for Hub {
         channel: &str,
         purpose: &str,
     ) -> anyhow::Result<Option<Decision>> {
-        if self.0.is_none() {
-            return Ok(None);
-        }
         #[derive(Deserialize)]
         struct Body {
             allowed: bool,
@@ -88,7 +85,7 @@ impl ConsentSource for Hub {
         // PyCustomerHub's own action names (crates/governance/src/mapping.rs).
         // TRANSACTIONAL needs no consent there, but a restriction stops it.
         let action = consent::action(channel, purpose);
-        let (http, url, key) = self.connection()?;
+        let Hub { http, url, key } = self;
         let body: Body = http
             .post(format!("{url}/consent/decisions"))
             .bearer_auth(key)

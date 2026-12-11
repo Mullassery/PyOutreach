@@ -198,7 +198,7 @@ impl Outbox {
         };
         let decision = match asked {
             Ok(None) if local == Local::NoOpinion => Err(anyhow::anyhow!(
-                "no consent record, and PyCustomerHub is not configured"
+                "no marketing permission is recorded for this channel (PATCH /v1/customers/:id)"
             )),
             other => other,
         };

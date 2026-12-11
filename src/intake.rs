@@ -499,10 +499,22 @@ impl Intake {
                  FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2 ON CONFLICT DO NOTHING",
                 "UPDATE audience_members a SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2 AND NOT EXISTS
                  (SELECT 1 FROM audience_members s WHERE s.tenant_id=$1 AND s.customer_id=$3 AND s.audience_id=a.audience_id)",
+                // A refusal by either of them stands.
+                "INSERT INTO channel_permissions SELECT tenant_id, $3, channel, allowed, source, decided_at
+                 FROM channel_permissions WHERE tenant_id=$1 AND customer_id=$2
+                 ON CONFLICT (tenant_id, customer_id, channel) DO UPDATE SET allowed=false, source=EXCLUDED.source,
+                    decided_at=EXCLUDED.decided_at WHERE channel_permissions.allowed AND NOT EXCLUDED.allowed",
+                "INSERT INTO customers SELECT tenant_id, $3, profile, changed_at, archived, updated_at
+                 FROM customers WHERE tenant_id=$1 AND customer_id=$2 ON CONFLICT DO NOTHING",
             ] {
                 sqlx::query(sql).bind(tenant).bind(merged).bind(&target).execute(&mut *tx).await?;
             }
-            for table in ["audience_members", "processing_restrictions"] {
+            for table in [
+                "audience_members",
+                "processing_restrictions",
+                "channel_permissions",
+                "customers",
+            ] {
                 sqlx::query(&format!("DELETE FROM {table} WHERE tenant_id=$1 AND customer_id=$2"))
                     .bind(tenant)
                     .bind(merged)
@@ -606,6 +618,8 @@ impl Intake {
             "DELETE FROM devices WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM consent_state WHERE tenant_id=$1 AND (customer_id=$2 OR subject_id=$2)",
             "DELETE FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2",
+            "DELETE FROM customers WHERE tenant_id=$1 AND customer_id=$2",
+            "DELETE FROM channel_permissions WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM quarantine WHERE tenant_id=$1 AND (customer_id=$2 OR customer_id IN
                 (SELECT alias_id FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2))",
             "DELETE FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2",
@@ -665,7 +679,7 @@ async fn enter(tx: &mut Tx<'_>, now: DateTime<Utc>, tenant: Uuid, c: Candidate<'
     if privacy::restrictions(tx, tenant, c.customer)
         .await?
         .iter()
-        .any(|s| s == "all")
+        .any(|s| privacy::stops_everything(s))
     {
         return Ok(Entry::NotEligible {
             journey_id,

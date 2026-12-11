@@ -212,6 +212,12 @@ impl Email {
             .address_path
             .iter()
             .try_fold(&m.profile, |v, k| v.get(k))
+            // Your own profiles may simply have `email`.
+            .or_else(|| {
+                m.profile
+                    .get("email")
+                    .filter(|_| config.address_path == contact_email())
+            })
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())

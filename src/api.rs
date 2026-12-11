@@ -1,5 +1,7 @@
 //! The HTTP API. See docs/API.md.
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, Query, State};
@@ -23,8 +25,9 @@ use crate::intake::{AudienceChange, Event, Intake};
 use crate::journeys::Journeys;
 use crate::quality::{self, Field, Received, Settings};
 use crate::sandbox::{self, Promote, TestCustomer};
+use crate::squid::{self, Workspaces};
 use crate::templates::{self, NewTemplate, Preview};
-use crate::{audiences, audit, consent, esp, privacy, push, Error};
+use crate::{audiences, audit, consent, customers, esp, privacy, push, Error};
 
 #[derive(Clone)]
 pub struct App {
@@ -41,6 +44,10 @@ pub struct App {
     pub push_hosts: Vec<String>,
     /// `applicationServerKey` for the web SDK.
     pub vapid_public_key: Option<String>,
+    /// No PyCustomerHub: profiles and permissions are kept here.
+    pub standalone: bool,
+    /// Squid-CRM workspaces that may send here directly.
+    pub squid: Arc<Workspaces>,
 }
 
 impl App {
@@ -141,7 +148,10 @@ pub fn router(app: App) -> Router {
         .route("/v1/customers/:id/devices", get(list_devices))
         .route("/v1/contact-limits", get(list_limits).post(create_limit))
         .route("/v1/contact-limits/:id", delete(delete_limit))
-        .route("/v1/customers/:id", delete(erase))
+        .route(
+            "/v1/customers/:id",
+            get(get_customer).patch(change_customer).delete(erase),
+        )
         .route("/v1/customers/:id/erasure", delete(forget_erasure))
         .route("/v1/customers/:id/privacy", get(privacy_overview))
         .route("/v1/customers/:id/consent", put(put_consent))
@@ -169,6 +179,7 @@ pub fn router(app: App) -> Router {
         .route("/healthz", get(health))
         // Authenticated by signature, not by key.
         .route("/v1/webhooks/pycustomerhub", post(pycustomerhub))
+        .route("/v1/webhooks/squid-crm", post(squid_crm))
         .route("/v1/webhooks/pyconsent", post(pyconsent))
         .route("/v1/dsr/tasks", post(dsr_task))
         .merge(keyed)
@@ -515,6 +526,59 @@ async fn pyconsent(
     let event: Value = serde_json::from_slice(&body).map_err(|e| Error::Invalid(e.to_string()).into_response())?;
     let done = consent::apply(&app.pool, q.tenant_id, &event, Utc::now()).await;
     Ok(Json(done.map_err(IntoResponse::into_response)?).into_response())
+}
+
+async fn squid_crm(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Result<Response, Error> {
+    let refuse = |status: StatusCode, m: &str| Ok::<_, Error>((status, Json(json!({"error": m}))).into_response());
+    if app.squid.is_empty() {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not set up: set PYOUTREACH_SQUID_WORKSPACES",
+        );
+    }
+    let signature = headers
+        .get("x-squid-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    match squid::receive(&app.squid, &app.intake_at(Clock::default()), signature, &body).await? {
+        Some(reply) => Ok(Json(reply).into_response()),
+        None => refuse(
+            StatusCode::UNAUTHORIZED,
+            "unknown workspace or invalid x-squid-signature",
+        ),
+    }
+}
+
+impl App {
+    fn own_customers(&self, c: &Caller) -> Result<(), Error> {
+        if !self.standalone {
+            return Err(Error::Conflict(
+                "PyCustomerHub is configured and owns profiles and consent: change them there".into(),
+            ));
+        }
+        if c.sandbox.is_some() {
+            return Err(Error::Conflict(
+                "in a sandbox, use POST /v1/sandboxes/:id/customers".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn get_customer(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Reply<customers::Customer> {
+    app.own_customers(&c)?;
+    Ok(Json(customers::get(&app.pool, c.tenant_id, &id).await?))
+}
+
+async fn change_customer(
+    State(app): State<App>,
+    c: Caller,
+    Path(id): Path<String>,
+    Json(b): Json<customers::Change>,
+) -> Result<Response, Error> {
+    app.own_customers(&c)?;
+    let done = customers::change(&app.pool, c.tenant_id, &id, &b, c.clock().now()).await?;
+    Ok(Json(json!({"result": done})).into_response())
 }
 
 async fn dsr_task(

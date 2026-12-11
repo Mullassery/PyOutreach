@@ -20,6 +20,7 @@ pub mod canonical;
 pub mod clock;
 pub mod condition;
 pub mod consent;
+pub mod customers;
 pub mod esp;
 pub mod executions;
 pub mod graph;
@@ -32,6 +33,7 @@ pub mod push;
 pub mod quality;
 pub mod runner;
 pub mod sandbox;
+pub mod squid;
 pub mod templates;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

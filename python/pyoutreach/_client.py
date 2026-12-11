@@ -298,6 +298,63 @@ class Client:
         """A one-hour token for the push SDK of this signed-in customer."""
         return self.request("POST", "/v1/push/client-tokens", {"customer_id": customer_id})
 
+    # ---- Customers, when PyCustomerHub is not used ----
+
+    def update_customer(
+        self,
+        customer_id: str,
+        profile: Optional[Mapping[str, Json]] = None,
+        *,
+        marketing: Optional[Mapping[str, bool]] = None,
+        source: Optional[str] = None,
+        changed_at: Optional[Time] = None,
+        decided_at: Optional[Time] = None,
+    ) -> Json:
+        """Create or change a customer.
+
+        ``profile`` is merged by top-level key; ``None`` removes a key. With
+        ``changed_at``, a change older than the last one is ignored.
+        ``marketing`` is permission by channel, such as ``{"push": True}``, and
+        ``source`` says where the person gave it.
+        """
+        body: dict = {"marketing": dict(marketing or {}), "source": source}
+        body.update(changed_at=_time(changed_at), decided_at=_time(decided_at))
+        if profile is not None:
+            body["profile"] = dict(profile)
+        return self.request("PATCH", f"/v1/customers/{_q(customer_id)}", body, retry=True)
+
+    def customer(self, customer_id: str) -> Json:
+        """Profile and marketing permissions."""
+        return self.request("GET", f"/v1/customers/{_q(customer_id)}")
+
+    def load_squid_crm_people(self, squid_url: str, squid_token: str) -> int:
+        """First load from Squid-CRM, whose webhooks only send changes.
+
+        Set up the webhook first. Starts no journeys, and gives nobody
+        permission to be messaged. Safe to repeat. Returns how many were read.
+        """
+        crm = Client(squid_url, squid_token, timeout=self.timeout, retries=self.retries)
+        cursor, count = None, 0
+        while True:
+            page = crm.request("GET", "/rest/people", query={"limit": 60, "starting_after": cursor})
+            for person in page["data"]["people"]:
+                name, emails, phones = (person.get(k) or {} for k in ("name", "emails", "phones"))
+                contact = {"email": emails.get("primaryEmail"), "phone": phones.get("primaryPhoneNumber")}
+                who = {"first_name": name.get("firstName"), "last_name": name.get("lastName")}
+                work = {"job_title": person.get("jobTitle"), "company_id": person.get("companyId")}
+                mixins = {"core/contact@1.0": contact, "core/person@1.0": who, "squid/person@1.0": work}
+                profile = {k: {f: v for f, v in m.items() if v} or None for k, m in mixins.items()}
+                try:
+                    self.update_customer(person["id"], profile, changed_at=person["updatedAt"])
+                except OutreachError as e:
+                    if e.status != 410:  # erased here, and stays so
+                        raise
+                count += 1
+            info = page["pageInfo"]
+            if not info.get("hasNextPage"):
+                return count
+            cursor = info["endCursor"]
+
     # ---- Consent and privacy ----
 
     def set_consent(self, customer_id: str, record: Mapping[str, Json]) -> Json:

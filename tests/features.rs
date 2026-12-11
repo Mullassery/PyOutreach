@@ -12,12 +12,14 @@ use axum::Router;
 use chrono::{Duration, Utc};
 use pyoutreach::api::{router, App};
 use pyoutreach::auth::Keys;
+use pyoutreach::customers::Standalone;
 use pyoutreach::esp::{self, Config, Email};
 use pyoutreach::graph::Channel;
 use pyoutreach::hub::WebhookSender;
 use pyoutreach::outbox::Outbox;
 use pyoutreach::push::{self, Apns, Fcm, Push, Senders, WebPush, WEB_PUSH_HOSTS};
 use pyoutreach::runner::Scope;
+use pyoutreach::squid::Workspaces;
 use pyoutreach::templates::{self, NewTemplate};
 use pyoutreach::{sandbox, Error};
 use serde_json::{json, Value};
@@ -25,6 +27,8 @@ use sqlx::PgPool;
 use support::*;
 use uuid::Uuid;
 
+const SQUID_WORKSPACE: &str = "0d9a3f66-52a7-4c0e-9f59-2d2c1f4f8e10";
+const SQUID_SECRET: &str = "squid-signing-secret";
 const ADMIN: &str = "admin-key-for-tests";
 const INGEST: &str = "ingest-key-for-tests";
 const READER: &str = "reader-key-for-tests";
@@ -45,6 +49,8 @@ impl Http {
             ADMIN: key("ops", w.tenant, "admin"), INGEST: key("warehouse", w.tenant, "ingest"),
             READER: key("viewer", w.tenant, "read_only"), "someone-elses-key-123": key("other", Uuid::new_v4(), "admin"),
         });
+        let squid =
+            json!({SQUID_WORKSPACE: {"tenant_id": w.tenant, "secrets": ["an-older-squid-secret", SQUID_SECRET]}});
         let app = App {
             pool,
             keys: Keys::parse(&keys.to_string()).unwrap(),
@@ -54,6 +60,8 @@ impl Http {
             client_secret: Some(CLIENT_SECRET.into()),
             push_hosts: WEB_PUSH_HOSTS.iter().map(|h| h.to_string()).collect(),
             vapid_public_key: Some("vapid".into()),
+            standalone: true,
+            squid: Arc::new(Workspaces::parse(&squid.to_string()).unwrap()),
         };
         let base = serve(router(app)).await;
         Http {
@@ -684,6 +692,256 @@ async fn pycustomerhub_webhook(pool: PgPool) {
         h.hub(json!({"type": "new.thing"}), HUB_SECRET, now.timestamp()).await.0,
         422
     );
+}
+
+// ---- Without PyCustomerHub ----
+
+impl Http {
+    /// Runs journeys and delivers with only what PyOutreach itself holds.
+    async fn run_alone(&self, email_base: &str) {
+        let own = Arc::new(Standalone(self.w.pool.clone()));
+        let mut runner = self.w.runner();
+        runner.profiles = own.clone();
+        runner.run_due(20).await.unwrap();
+        let mut o = outbox(&self.w, None, Some(email_base.into()));
+        (o.profiles, o.consent) = (own.clone(), own);
+        o.deliver_due(20).await.unwrap();
+    }
+    async fn squid(&self, kind: &str, at: chrono::DateTime<Utc>, data: Value) -> (u16, Value) {
+        let body = json!({"id": Uuid::new_v4(), "type": kind, "event": kind, "schemaVersion": "1.0",
+            "workspaceId": SQUID_WORKSPACE, "occurredAt": at.to_rfc3339(), "data": data});
+        self.squid_raw(&body.to_string(), SQUID_SECRET).await
+    }
+    async fn squid_raw(&self, body: &str, secret: &str) -> (u16, Value) {
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let r = self.request("POST", "/v1/webhooks/squid-crm");
+        self.send(r.header("x-squid-signature", signature).body(body.to_string()))
+            .await
+    }
+    async fn messages(&self, customer: &str) -> Vec<(String, Value)> {
+        sqlx::query_as("SELECT status, detail FROM outbox_messages WHERE customer_id=$1 ORDER BY created_at")
+            .bind(customer)
+            .fetch_all(&self.w.pool)
+            .await
+            .unwrap()
+    }
+}
+
+async fn resend(w: &World) -> (String, Seen) {
+    std::env::set_var("PYOUTREACH_SECRET_ALONE", "s3cret");
+    let (base, seen) = provider(|_, _| axum::Json(json!({"id": "x-1"})).into_response()).await;
+    let c = json!({"provider": "resend", "from": "hi@shop.example", "secret_env": "PYOUTREACH_SECRET_ALONE"});
+    let c: Config = serde_json::from_value(c).unwrap();
+    esp::save(&w.pool, w.tenant, &c, "t", Utc::now()).await.unwrap();
+    (base, seen)
+}
+
+#[sqlx::test]
+async fn works_without_pycustomerhub(pool: PgPool) {
+    let h = Http::start(pool).await;
+    email_journey(&h.w).await;
+    let (base, seen) = resend(&h.w).await;
+    let change = |id: &'static str, body: Value| h.ok("PATCH", id, body);
+    let ann = json!({"email": "ann@example.com", "core/person@1.0": {"first_name": "Ann"}});
+    // Nothing recorded: held, not sent.
+    change("/v1/customers/ann", json!({"profile": ann})).await;
+    h.w.event("ann", "go", json!({"item": "Tea"})).await;
+    h.run_alone(&base).await;
+    assert_eq!(h.messages("ann").await[0].0, "queued");
+    // A permission must say where it came from.
+    let bare = json!({"marketing": {"email": true}});
+    assert_eq!(h.call(ADMIN, "PATCH", "/v1/customers/ann", bare).await.0, 422);
+    change(
+        "/v1/customers/ann",
+        json!({"marketing": {"email": true}, "source": "signup form"}),
+    )
+    .await;
+    h.w.clock.advance(Duration::minutes(2));
+    h.run_alone(&base).await;
+    assert_eq!(h.messages("ann").await[0].0, "sent");
+    let body = String::from_utf8(seen.lock().unwrap()[0].2.to_vec()).unwrap();
+    assert!(body.contains("ann@example.com") && body.contains("Hi Ann"), "{body}");
+
+    // An old permission that arrives late does not undo a refusal.
+    let at = |m| Utc::now() - Duration::minutes(m);
+    change(
+        "/v1/customers/ann",
+        json!({"marketing": {"email": false}, "source": "unsubscribe", "decided_at": Utc::now()}),
+    )
+    .await;
+    change(
+        "/v1/customers/ann",
+        json!({"marketing": {"email": true}, "source": "old import", "decided_at": at(60)}),
+    )
+    .await;
+    h.w.event("ann", "go", json!({"item": "Tea"})).await;
+    h.run_alone(&base).await;
+    let refused = h.messages("ann").await.pop().unwrap();
+    assert_eq!(
+        (refused.0.as_str(), &refused.1["detail"][0]["source"]),
+        ("suppressed", &json!("unsubscribe"))
+    );
+
+    // Keys merge, null removes, and an older change is ignored.
+    change(
+        "/v1/customers/ann",
+        json!({"profile": {"plan": "gold", "core/person@1.0": null}, "changed_at": at(1)}),
+    )
+    .await;
+    let late = change(
+        "/v1/customers/ann",
+        json!({"profile": {"plan": "free"}, "changed_at": at(2)}),
+    )
+    .await;
+    assert_eq!(late["result"], "stale");
+    let seen_now = h.ok("GET", "/v1/customers/ann", Value::Null).await;
+    assert_eq!(seen_now["profile"], json!({"email": "ann@example.com", "plan": "gold"}));
+    let future = json!({"changed_at": Utc::now() + Duration::days(1)});
+    assert_eq!(h.call(ADMIN, "PATCH", "/v1/customers/ann", future).await.0, 422);
+    assert_eq!(h.call(INGEST, "PATCH", "/v1/customers/ann", json!({})).await.0, 403);
+
+    h.ok("DELETE", "/v1/customers/ann", Value::Null).await;
+    assert_eq!(h.call(ADMIN, "GET", "/v1/customers/ann", Value::Null).await.0, 410);
+    assert_eq!(
+        h.call(ADMIN, "PATCH", "/v1/customers/ann", json!({"profile": {}}))
+            .await
+            .0,
+        410
+    );
+}
+
+#[sqlx::test]
+async fn squid_crm_directly(pool: PgPool) {
+    let h = Http::start(pool).await;
+    email_journey(&h.w).await;
+    let (base, seen) = resend(&h.w).await;
+    let won = on(
+        "opportunity.updated",
+        "m",
+        json!([{"id": "m", "kind": "message", "channel": "email", "template": "won", "next": "wait"},
+            {"id": "wait", "kind": "delay", "seconds": 3600, "next": "end"}, end()]),
+    );
+    let t = NewTemplate {
+        channel: Channel::Email,
+        subject: Some("Thanks {{ profile[\"core/person@1.0\"].first_name }}".into()),
+        body: "{{ event.name }} {{ event.stage }}".into(),
+        text: None,
+        link: None,
+    };
+    templates::save(&h.w.pool, h.w.tenant, "won", &t, "t", Utc::now())
+        .await
+        .unwrap();
+    let id = h.w.journeys().create("won", &won).await.unwrap().id;
+    h.w.journeys().publish(id).await.unwrap();
+
+    let ann = Uuid::new_v4().to_string();
+    let (now, path) = (Utc::now(), format!("/v1/customers/{ann}"));
+    let ago = |s| now - Duration::seconds(s);
+    // The fields Squid-CRM sends, including ones that are not kept.
+    let person = |email: &str| {
+        json!({"id": ann, "name": {"firstName": "Ann", "lastName": "Lee"}, "emails": {"primaryEmail": email, "additionalEmails": null},
+            "phones": {"primaryPhoneNumber": ""}, "jobTitle": "Buyer", "companyId": null, "searchVector": "ann lee", "position": 1.0})
+    };
+    let deal = json!({"id": Uuid::new_v4(), "name": "Renewal", "stage": "CUSTOMER", "pointOfContactId": ann, "searchVector": "x"});
+
+    assert_eq!(
+        h.squid("person.updated", ago(10), person("new@example.com")).await.1["result"],
+        "applied"
+    );
+    assert_eq!(
+        h.squid("person.created", ago(20), person("old@example.com")).await.1["result"],
+        "stale"
+    );
+    let held = h.ok("GET", &path, Value::Null).await;
+    assert_eq!(
+        held["profile"],
+        json!({"core/contact@1.0": {"email": "new@example.com"},
+        "core/person@1.0": {"first_name": "Ann", "last_name": "Lee"}, "squid/person@1.0": {"job_title": "Buyer"}})
+    );
+
+    // Squid-CRM has no consent, so being in the CRM is not permission.
+    assert_eq!(
+        h.squid("opportunity.updated", ago(9), deal.clone()).await.1["result"],
+        "applied"
+    );
+    h.run_alone(&base).await;
+    assert_eq!(h.messages(&ann).await[0].0, "queued");
+    h.ok(
+        "PATCH",
+        &path,
+        json!({"marketing": {"email": true}, "source": "order form"}),
+    )
+    .await;
+    h.w.clock.advance(Duration::minutes(2));
+    h.run_alone(&base).await;
+    assert_eq!(h.messages(&ann).await[0].0, "sent");
+    let body = String::from_utf8(seen.lock().unwrap()[0].2.to_vec()).unwrap();
+    assert!(
+        body.contains("new@example.com") && body.contains("Renewal CUSTOMER"),
+        "{body}"
+    );
+
+    // Archived: journeys stop and none start, until restored.
+    let status = || async {
+        let all: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, exit_reason FROM executions WHERE customer_id=$1 ORDER BY created_at")
+                .bind(&ann)
+                .fetch_all(&h.w.pool)
+                .await
+                .unwrap();
+        all
+    };
+    assert_eq!(
+        h.squid("person.soft_deleted", ago(5), json!({"id": ann})).await.1["result"],
+        "archived"
+    );
+    assert_eq!(status().await, [("exited".into(), Some("archived".into()))]);
+    h.squid("opportunity.updated", ago(4), deal.clone()).await;
+    assert_eq!(status().await.len(), 1);
+    assert_eq!(
+        h.squid("person.updated", ago(6), person("x@example.com")).await.1["result"],
+        "stale"
+    );
+    assert_eq!(
+        h.squid("person.restored", ago(3), person("new@example.com")).await.1["result"],
+        "applied"
+    );
+    h.squid("opportunity.updated", ago(2), deal.clone()).await;
+    assert_eq!(status().await.len(), 2);
+
+    // Not about one customer, or not genuine.
+    for (kind, data) in [
+        ("company.created", json!({"id": "c"})),
+        ("opportunity.updated", json!({"id": "o", "pointOfContactId": null})),
+        ("opportunity.deleted", json!({"id": "o"})),
+    ] {
+        assert_eq!(
+            h.squid(kind, now, data).await,
+            (200, h.squid(kind, now, json!({"id": "x"})).await.1)
+        );
+    }
+    assert_eq!(h.squid_raw("{}", SQUID_SECRET).await.0, 401);
+    let genuine = json!({"workspaceId": SQUID_WORKSPACE}).to_string();
+    assert_eq!(h.squid_raw(&genuine, "wrong").await.0, 401);
+    assert_eq!(
+        h.squid_raw(&genuine, "an-older-squid-secret").await.0,
+        422,
+        "signed, but not an envelope"
+    );
+
+    // Deleted there, erased here, and a late change does not bring them back.
+    assert_eq!(
+        h.squid("person.deleted", now, json!({"id": ann})).await.1["result"],
+        "erased"
+    );
+    assert_eq!(
+        h.squid("person.updated", now, person("new@example.com")).await,
+        (200, json!({"result": "erased"}))
+    );
+    assert!(h.messages(&ann).await.is_empty());
 }
 
 // ---- Providers ----

@@ -9,7 +9,8 @@
 //! * `access`, `portability`: what is held, in `data`.
 //! * `restriction` (Art. 18): journeys stop, nothing is sent, none starts.
 //! * `objection` (Art. 21): no more marketing; transactional messages go on.
-//! * `rectification`: PyOutreach keeps no profile, so PyCustomerHub does it.
+//! * `rectification`: PyCustomerHub does it. Without PyCustomerHub, values in
+//!   the stored profile are corrected.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +22,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::intake::{check_id, lock_customer, Intake};
-use crate::{audit, Error, Result, Tx};
+use crate::{audit, customers, Error, Result, Tx};
 
 #[derive(Debug, Deserialize)]
 pub struct Task {
@@ -34,6 +35,8 @@ pub struct Task {
     identifiers: BTreeMap<String, String>,
     #[serde(default)]
     scope: Vec<String>,
+    #[serde(default)]
+    rectification: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,12 +108,41 @@ pub async fn forget_erasure(pool: &PgPool, tenant: Uuid, id: &str, actor: &str, 
 
 pub async fn restrictions(db: &mut PgConnection, tenant: Uuid, customer: &str) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT scope FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2 ORDER BY scope",
+        "SELECT scope FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2
+         UNION SELECT 'archived' FROM customers WHERE tenant_id=$1 AND customer_id=$2 AND archived ORDER BY scope",
     )
     .bind(tenant)
     .bind(customer)
     .fetch_all(db)
     .await?)
+}
+
+/// `archived` comes from the customer record, not from a request.
+pub(crate) fn stops_everything(scope: &str) -> bool {
+    scope == "all" || scope == "archived"
+}
+
+/// Ends the customer's journeys and withdraws what is unsent.
+pub(crate) async fn stop_journeys(
+    tx: &mut Tx<'_>,
+    tenant: Uuid,
+    customer: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let active = "SELECT id FROM executions WHERE tenant_id=$1 AND customer_id=$2 AND finished_at IS NULL";
+    for sql in [
+        format!("DELETE FROM event_subscriptions WHERE execution_id IN ({active}) AND $3::timestamptz IS NOT NULL AND $4::text IS NOT NULL"),
+        "UPDATE outbox_messages SET status='suppressed', finished_at=$3, lease_token=NULL, lease_until=NULL,
+            detail=jsonb_build_object('reason', $4::text) WHERE tenant_id=$1 AND customer_id=$2 AND status='queued'"
+            .into(),
+        "UPDATE executions SET status='exited', exit_reason=$4, wake_at=NULL, lease_token=NULL,
+            lease_until=NULL, finished_at=$3, updated_at=$3 WHERE tenant_id=$1 AND customer_id=$2 AND finished_at IS NULL"
+            .into(),
+    ] {
+        sqlx::query(&sql).bind(tenant).bind(customer).bind(now).bind(reason).execute(&mut **tx).await?;
+    }
+    Ok(())
 }
 
 /// Scope `all` also ends the customer's journeys. The gate in `outbox` takes
@@ -136,19 +168,8 @@ pub async fn restrict(
             .execute(&mut *tx)
             .await?;
     }
-    if scopes.iter().any(|s| s == "all") {
-        let active = "SELECT id FROM executions WHERE tenant_id=$1 AND customer_id=$2 AND finished_at IS NULL";
-        for sql in [
-            format!("DELETE FROM event_subscriptions WHERE execution_id IN ({active}) AND $3::timestamptz IS NOT NULL"),
-            "UPDATE outbox_messages SET status='suppressed', finished_at=$3, lease_token=NULL, lease_until=NULL,
-                detail='{\"reason\":\"processing_restricted\"}' WHERE tenant_id=$1 AND customer_id=$2 AND status='queued'"
-                .into(),
-            "UPDATE executions SET status='exited', exit_reason='processing_restricted', wake_at=NULL, lease_token=NULL,
-                lease_until=NULL, finished_at=$3, updated_at=$3 WHERE tenant_id=$1 AND customer_id=$2 AND finished_at IS NULL"
-                .into(),
-        ] {
-            sqlx::query(&sql).bind(tenant).bind(&customer).bind(now).execute(&mut *tx).await?;
-        }
+    if scopes.iter().any(|s| stops_everything(s)) {
+        stop_journeys(&mut tx, tenant, &customer, "processing_restricted", now).await?;
     }
     Ok(tx.commit().await?)
 }
@@ -202,7 +223,7 @@ pub async fn overview(pool: &PgPool, tenant: Uuid, customer: &str) -> Result<Val
         let local = crate::consent::check(&mut tx, tenant, &id, channel, "marketing", Utc::now()).await?;
         allowed[channel] = match local {
             crate::consent::Local::Allowed => json!("allowed"),
-            crate::consent::Local::NoOpinion => json!("decided_by_pycustomerhub"),
+            crate::consent::Local::NoOpinion => json!("not_recorded_here"),
             crate::consent::Local::Blocked(why) => json!({"blocked": why}),
             crate::consent::Local::Hold(why) => json!({"held": why}),
         };
@@ -221,8 +242,7 @@ pub async fn handle(intake: &Intake, tenant: Uuid, task: &Task) -> Result<Answer
     let now = intake.clock.now();
     let found = find(&intake.pool, tenant, task).await?;
     let result = match task.request_type.as_str() {
-        // These two do not depend on finding the person.
-        "rectification" => answer("not_found", "profiles_are_in_pycustomerhub"),
+        // Does not depend on finding the person.
         "automated_decision_review" => answer("not_found", "no_automated_decisions"),
         // Never report "not found" for someone who could not be looked up.
         _ if found.unsearchable => answer("failed", "needs_profile_id"),
@@ -261,6 +281,26 @@ pub async fn handle(intake: &Intake, tenant: Uuid, task: &Task) -> Result<Answer
                 }
             }
         }
+        "rectification" => {
+            let mut tx = intake.pool.begin().await?;
+            let (mut held, mut missing) = (false, BTreeSet::new());
+            for id in &found.ids {
+                if customers::exists(&mut tx, tenant, id).await? {
+                    held = true;
+                    missing.extend(customers::correct(&mut tx, tenant, id, &task.rectification).await?);
+                }
+            }
+            tx.commit().await?;
+            match (held, missing.is_empty()) {
+                (false, _) => answer("not_found", "no_profile_held"),
+                (true, true) => answer("done", "corrected"),
+                // The field names only, never the values.
+                (true, false) => answer(
+                    "failed",
+                    format!("fields_not_held:{}", missing.into_iter().collect::<Vec<_>>().join("+")),
+                ),
+            }
+        }
         // Recorded even for someone not seen yet, so a later sync respects it.
         kind @ ("restriction" | "objection") => {
             let scopes = match kind {
@@ -294,8 +334,8 @@ pub async fn handle(intake: &Intake, tenant: Uuid, task: &Task) -> Result<Answer
 struct Found {
     ids: Vec<String>,
     subjects: Vec<String>,
-    /// Only identifiers such as an email address were given, which
-    /// PyOutreach does not hold.
+    /// Only identifiers such as an email address were given, and no stored
+    /// profile has them.
     unsearchable: bool,
 }
 
@@ -320,6 +360,11 @@ async fn find(pool: &PgPool, tenant: Uuid, task: &Task) -> Result<Found> {
         .into_iter()
         .chain(linked)
         .collect();
+    for field in ["email", "phone"] {
+        for value in given(&[field]) {
+            ids.extend(customers::find(pool, tenant, field, &value).await?);
+        }
+    }
     for s in &subjects {
         let erased = is_erased(&mut *pool.acquire().await?, tenant, s).await?;
         if erased || known(pool, tenant, s).await? {
@@ -348,6 +393,8 @@ const HELD_IN: &[&str] = &[
     "consent_state",
     "processing_restrictions",
     "customer_aliases",
+    "customers",
+    "channel_permissions",
 ];
 
 async fn known(pool: &PgPool, tenant: Uuid, id: &str) -> Result<bool> {
@@ -392,6 +439,9 @@ async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
             FROM devices WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),
         ("consent_records", "SELECT record v FROM consent_state WHERE tenant_id=$1 AND record IS NOT NULL
             AND (customer_id=ANY($2) OR subject_id=ANY($2))"),
+        ("profile", "SELECT profile v FROM customers WHERE tenant_id=$1 AND customer_id=ANY($2)"),
+        ("channel_permissions", "SELECT jsonb_build_object('channel', channel, 'allowed', allowed, 'source', source, 'decided_at', decided_at) v
+            FROM channel_permissions WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY channel"),
         ("restrictions", "SELECT jsonb_build_object('scope', scope, 'created_at', created_at) v
             FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=ANY($2)"),
     ] {

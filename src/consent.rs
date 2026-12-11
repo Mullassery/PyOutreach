@@ -2,7 +2,8 @@
 //! message. The consent platform decides; this keeps a copy and obeys it.
 //!
 //! PyCustomerHub is asked as well when it is configured, and the stricter
-//! answer wins (see `outbox`).
+//! answer wins (see `outbox`). Without it, `customers` holds permission for
+//! the channels PyConsent has no purpose for.
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use crate::canonical::{self, evaluate, parse_record, Context, Decision, Outcome, Policy, TAXONOMY};
 use crate::intake::check_id;
 use crate::privacy;
-use crate::{Error, Result};
+use crate::{customers, Error, Result};
 
 /// `t=<unix>,v1=<hex HMAC-SHA256 of "<t>." + body>`: the signature both
 /// PyConsent (`Consent-Signature`) and PyDSR (`X-DSR-Signature`) use.
@@ -358,7 +359,7 @@ async fn store(
 #[derive(Debug, PartialEq)]
 pub enum Local {
     Allowed,
-    /// No record decides this, so PyCustomerHub must.
+    /// No record decides this. Only PyCustomerHub can still allow it.
     NoOpinion,
     Blocked(Value),
     /// The record may be out of date. Wait for the current one.
@@ -386,7 +387,9 @@ pub async fn check(
     let blocking = privacy::restrictions(db, tenant, customer)
         .await?
         .into_iter()
-        .find(|scope| scope == "all" || (marketing && scope == "direct_marketing") || *scope == action);
+        .find(|scope| {
+            privacy::stops_everything(scope) || (marketing && scope == "direct_marketing") || *scope == action
+        });
     if let Some(scope) = blocking {
         return Ok(Local::Blocked(
             json!([{"kind": "processing_restricted", "scope": scope}]),
@@ -402,7 +405,7 @@ pub async fn check(
     )
     .bind(tenant)
     .bind(customer)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let mut verdict = Local::NoOpinion;
     for (raw, latest, incomplete) in states {
@@ -418,7 +421,7 @@ pub async fn check(
             latest_known_revision: incomplete.then_some(latest),
         };
         // PyConsent names one purpose for messages. For the other channels a
-        // record can only forbid; permission must come from PyCustomerHub.
+        // record can only forbid; permission comes from PyCustomerHub or `customers`.
         let named = channel == "email";
         let d = evaluate(Some(&record), "marketing_email", None, &Policy::default(), ctx);
         match d.outcome {
@@ -428,6 +431,13 @@ pub async fn check(
             Outcome::Allow | Outcome::Restrict if named && verdict == Local::NoOpinion => verdict = Local::Allowed,
             _ => {}
         }
+    }
+    // A refusal stands whatever the records say; a permission only fills in
+    // where they say nothing.
+    match customers::permission(db, tenant, customer, channel).await? {
+        Some((false, source)) => return Ok(Local::Blocked(json!([{"kind": "channel_refused", "source": source}]))),
+        Some((true, _)) if verdict == Local::NoOpinion => verdict = Local::Allowed,
+        _ => {}
     }
     Ok(verdict)
 }
