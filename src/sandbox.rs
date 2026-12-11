@@ -240,8 +240,8 @@ impl ChannelSender for Stage {
     async fn send(&self, _: &Message) -> Result<Option<String>, SendError> {
         Ok(Some("sandbox".into()))
     }
-    fn deduplicates(&self, _: &str) -> bool {
-        true
+    async fn deduplicates(&self, _: Uuid, _: &str) -> crate::Result<bool> {
+        Ok(true)
     }
 }
 

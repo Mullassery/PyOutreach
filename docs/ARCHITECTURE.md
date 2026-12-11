@@ -14,7 +14,7 @@ events, audiences ─► intake ─► executions ─► runner ─► outbox �
 
 **A message is created once.** It is queued in the same transaction as the step that caused it.
 
-**A message is not sent twice by guessing.** It is marked `sending` before the network call. If the answer is lost, it is resent only where the provider discards duplicates. Otherwise it becomes `unknown`, which is visible and never reported as sent.
+**A message is not sent twice by guessing.** It is marked `sending` before the network call. If the answer is lost, it is resent only where the route that message took discards duplicates: a delivery address with `PYOUTREACH_DELIVERY_DEDUPLICATES=1`, never an email provider or a push platform. Otherwise it becomes `unknown`, which is visible and never reported as sent.
 
 **Events are not missed.** An event that arrives just before a wait begins still counts, because each customer's events are numbered and a step looks back to where the previous one read.
 

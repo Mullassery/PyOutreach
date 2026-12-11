@@ -27,7 +27,8 @@ jobs:
       - run: cargo test --locked
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - run: pip install . git+https://github.com/Mullassery/PyConsent git+https://github.com/Mullassery/PyDSR
+      - run: pip install . git+https://github.com/Mullassery/PyConsent git+https://github.com/Mullassery/PyDSR 'pyprivacycore[yaml]'
+      - run: pyprivacycore validate privacy/
       - run: for d in package privacy; do createdb -h 127.0.0.1 -U postgres $d; done
       - run: python tests/python/test_pyoutreach.py
         env: {PYOUTREACH_TEST_DATABASE_URL: 'postgres://postgres:postgres@127.0.0.1:5432/package'}

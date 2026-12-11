@@ -718,8 +718,8 @@ impl ChannelSender for Push {
         }
     }
 
-    fn deduplicates(&self, _: &str) -> bool {
-        false
+    async fn deduplicates(&self, _: Uuid, _: &str) -> crate::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -758,8 +758,16 @@ impl ChannelSender for Senders {
     }
 
     /// Push platforms and email providers do not promise it.
-    fn deduplicates(&self, channel: &str) -> bool {
-        !["push", "email"].contains(&channel) && self.delivery.as_ref().is_some_and(|d| d.deduplicates(channel))
+    async fn deduplicates(&self, tenant: Uuid, channel: &str) -> crate::Result<bool> {
+        let own_route = match channel {
+            "push" => self.push.is_some(),
+            "email" => esp::get(&self.pool, tenant).await?.is_some(),
+            _ => false,
+        };
+        match &self.delivery {
+            Some(d) if !own_route => d.deduplicates(tenant, channel).await,
+            _ => Ok(false),
+        }
     }
 }
 

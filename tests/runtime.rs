@@ -126,8 +126,9 @@ async fn j3_an_interrupted_send_is_never_reported_as_sent(pool: PgPool) {
         w.runner().run_due(10).await.unwrap();
         w.fake.dedup.store(dedup, SeqCst);
         // The worker got as far as `sending`, then died.
-        sqlx::query("UPDATE outbox_messages SET status='sending', lease_until=now() WHERE tenant_id=$1")
+        sqlx::query("UPDATE outbox_messages SET status='sending', lease_until=now(), repeatable=$2 WHERE tenant_id=$1")
             .bind(w.tenant)
+            .bind(dedup)
             .execute(&w.pool)
             .await
             .unwrap();
@@ -691,6 +692,16 @@ async fn provider_failures(pool: PgPool) {
         w.later(Duration::hours(1)).await;
     }
     assert_eq!(w.look(id).await.messages[0].status, "failed");
+    // Giving up after a lost answer is not a failure: it may have arrived.
+    w.fake.dedup.store(true, SeqCst);
+    *w.fake.fail_with.lock().unwrap() = Some(|| SendError::NoAnswer("timeout".into()));
+    let id = entered(&w.event("cat", "go", json!({})).await);
+    w.settle().await;
+    *w.fake.fail_with.lock().unwrap() = Some(|| SendError::NotAccepted("429".into()));
+    for _ in 0..10 {
+        w.later(Duration::hours(1)).await;
+    }
+    assert_eq!(w.look(id).await.messages[0].status, "unknown");
 }
 
 // ---- Operating ----

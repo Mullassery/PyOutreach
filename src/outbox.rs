@@ -51,6 +51,8 @@ pub struct Message {
     #[serde(skip)]
     attempts: i32,
     #[serde(skip)]
+    may_have_arrived: bool,
+    #[serde(skip)]
     lease_token: Uuid,
     #[serde(skip)]
     expires_at: DateTime<Utc>,
@@ -92,8 +94,9 @@ pub enum SendError {
 #[async_trait]
 pub trait ChannelSender: Send + Sync {
     async fn send(&self, message: &Message) -> Result<Option<String>, SendError>;
-    /// Whether sending the same message id twice delivers it only once.
-    fn deduplicates(&self, channel: &str) -> bool;
+    /// Whether sending this message's id twice, on the route it takes now,
+    /// delivers it only once.
+    async fn deduplicates(&self, tenant: Uuid, channel: &str) -> crate::Result<bool>;
 }
 
 enum RenderError {
@@ -124,7 +127,7 @@ impl Outbox {
                 AND NOT EXISTS (SELECT 1 FROM outbox_messages b WHERE b.execution_id=o.execution_id AND b.channel=o.channel
                     AND b.step_no < o.step_no AND b.status IN ('queued','sending'))
                 ORDER BY next_attempt_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-             RETURNING id, tenant_id, customer_id, execution_id, node_id, channel, purpose, template, template_version, context, attempts, lease_token, expires_at",
+             RETURNING id, tenant_id, customer_id, execution_id, node_id, channel, purpose, template, template_version, context, attempts, may_have_arrived, lease_token, expires_at",
         )
         .bind(now)
         .bind(now + Duration::seconds(LEASE_SECONDS))
@@ -156,22 +159,17 @@ impl Outbox {
     /// Messages whose worker vanished after `sending` was recorded.
     async fn recover(&self) -> Result<()> {
         let now = self.clock.now();
-        let repeatable: Vec<&str> = ["email", "sms", "push", "whatsapp"]
-            .into_iter()
-            .filter(|c| self.sender.deduplicates(c))
-            .collect();
         for sql in [
-            "UPDATE outbox_messages SET status='queued', lease_token=NULL, lease_until=NULL, next_attempt_at=$1
-             WHERE channel=ANY($2)",
+            "UPDATE outbox_messages SET status='queued', lease_token=NULL, lease_until=NULL, next_attempt_at=$1, may_have_arrived=true
+             WHERE repeatable",
             "UPDATE outbox_messages SET status='unknown', lease_token=NULL, lease_until=NULL, finished_at=$1,
-                detail='{\"reason\":\"interrupted_while_sending\"}' WHERE channel<>ALL($2)",
+                detail='{\"reason\":\"interrupted_while_sending\"}' WHERE NOT repeatable",
         ] {
             sqlx::query(&format!(
                 "{sql} AND status='sending' AND lease_until < $1
-                 AND sandbox = ($3::uuid IS NOT NULL) AND ($3::uuid IS NULL OR tenant_id = $3)"
+                 AND sandbox = ($2::uuid IS NOT NULL) AND ($2::uuid IS NULL OR tenant_id = $2)"
             ))
             .bind(now)
-            .bind(&repeatable)
             .bind(self.scope.sandbox())
             .execute(&self.pool)
             .await?;
@@ -232,25 +230,28 @@ impl Outbox {
             }
             Err(RenderError::Failed(detail)) => return self.finish(&m, "failed", detail, None).await,
         }
-        if !self.reserve(&m).await? {
+        let Some(repeatable) = self.reserve(&m).await? else {
             return Ok(());
-        }
+        };
         match self.sender.send(&m).await {
             Ok(reference) => self.finish(&m, "sent", json!({}), reference).await,
             Err(SendError::Rejected(e)) => {
                 self.finish(&m, "failed", json!({"reason": "rejected", "error": e}), None)
                     .await
             }
-            Err(SendError::NoAnswer(e)) if !self.sender.deduplicates(&m.channel) => {
+            Err(SendError::NoAnswer(e)) if !repeatable => {
                 self.finish(&m, "unknown", json!({"reason": "no_answer", "error": e}), None)
                     .await
             }
             Err(e) if m.attempts + 1 >= MAX_ATTEMPTS => {
-                self.finish(&m, "failed", json!({"reason": "gave_up", "error": e.to_string()}), None)
+                let maybe = m.may_have_arrived || matches!(e, SendError::NoAnswer(_));
+                let status = if maybe { "unknown" } else { "failed" };
+                self.finish(&m, status, json!({"reason": "gave_up", "error": e.to_string()}), None)
                     .await
             }
             Err(e) => {
                 let delay = Duration::seconds(10 * (1 << m.attempts.clamp(0, 8)));
+                m.may_have_arrived |= matches!(e, SendError::NoAnswer(_));
                 self.requeue(&m, json!({"reason": "retrying", "error": e.to_string()}), delay)
                     .await
             }
@@ -301,7 +302,17 @@ impl Outbox {
 
     /// Checks contact limits and marks the message `sending`, atomically for
     /// this customer, so parallel journeys cannot both take the last slot.
-    async fn reserve(&self, m: &Message) -> Result<bool> {
+    ///
+    /// Returns whether it may be sent again if the answer is lost, or `None`
+    /// when it must not be sent now.
+    async fn reserve(&self, m: &Message) -> Result<Option<bool>> {
+        let repeatable = self.sender.deduplicates(m.tenant_id, &m.channel).await?;
+        if m.may_have_arrived && !repeatable {
+            // The route changed since, and the new one could not tell.
+            self.finish(m, "unknown", json!({"reason": "route_changed"}), None)
+                .await?;
+            return Ok(None);
+        }
         let (mut tx, customer) = lock_customer(&self.pool, m.tenant_id, &m.customer_id).await?;
         let now = self.clock.now();
         let still_ours: Option<String> = sqlx::query_scalar(
@@ -312,7 +323,7 @@ impl Outbox {
         .fetch_optional(&mut *tx)
         .await?;
         if still_ours.as_deref() != Some(m.customer_id.as_str()) || customer != m.customer_id {
-            return Ok(false);
+            return Ok(None);
         }
         // Asked again under the lock: a withdrawal or restriction that came in
         // while this message was being prepared still stops it.
@@ -321,10 +332,10 @@ impl Outbox {
                 self.suppress(&mut tx, m, json!({"reason": "consent", "detail": why}))
                     .await?;
                 tx.commit().await?;
-                return Ok(false);
+                return Ok(None);
             }
             // Tried again when this worker's lease runs out.
-            Local::Hold(_) => return Ok(false),
+            Local::Hold(_) => return Ok(None),
             _ => {}
         }
         // Messages that may have reached the customer count as sent.
@@ -352,17 +363,18 @@ impl Outbox {
                 json!({"reason": "contact_limit", "limit_id": limit, "max_messages": max, "window_seconds": window});
             self.suppress(&mut tx, m, detail).await?;
             tx.commit().await?;
-            return Ok(false);
+            return Ok(None);
         }
-        sqlx::query("UPDATE outbox_messages SET status='sending', reserved_at=$2, attempts=attempts+1, lease_until=$3, rendered=$4 WHERE id=$1")
+        sqlx::query("UPDATE outbox_messages SET status='sending', reserved_at=$2, attempts=attempts+1, lease_until=$3, rendered=$4, repeatable=$5 WHERE id=$1")
             .bind(m.id)
             .bind(now)
             .bind(now + Duration::seconds(LEASE_SECONDS))
             .bind(json!(m.content))
+            .bind(repeatable)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(repeatable))
     }
 
     async fn suppress(&self, tx: &mut Tx<'_>, m: &Message, detail: Value) -> Result<()> {
@@ -395,13 +407,14 @@ impl Outbox {
 
     async fn requeue(&self, m: &Message, detail: Value, delay: Duration) -> Result<()> {
         sqlx::query(
-            "UPDATE outbox_messages SET status='queued', detail=$3, next_attempt_at=$4, lease_token=NULL, lease_until=NULL
+            "UPDATE outbox_messages SET status='queued', detail=$3, next_attempt_at=$4, may_have_arrived=$5, lease_token=NULL, lease_until=NULL
              WHERE id=$1 AND lease_token=$2",
         )
         .bind(m.id)
         .bind(m.lease_token)
         .bind(detail)
         .bind(self.clock.now() + delay)
+        .bind(m.may_have_arrived)
         .execute(&self.pool)
         .await?;
         Ok(())

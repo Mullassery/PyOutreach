@@ -45,8 +45,14 @@ class World(ThreadingHTTPServer):
 
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        """A killed server hangs up mid-answer; that is the point."""
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
     def __init__(self):
         self.delivered = []
+        self.slow = 0
         super().__init__(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -67,6 +73,7 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         if self.path == "/deliver":
             self.server.delivered.append((self.headers["idempotency-key"], body))
+            time.sleep(self.server.slow)
             self.reply({})
         else:
             self.reply({"allowed": True, "reasons": []})
@@ -203,6 +210,9 @@ class PackageTest(unittest.TestCase):
         customers = [str(uuid.uuid4()) for _ in range(150)]
         stop = threading.Event()
         kills = []
+        # Slow to answer, so that kills land between a delivery and its answer.
+        self.world.slow = 0.1
+        self.addCleanup(setattr, self.world, "slow", 0)
 
         def killer():
             while not stop.wait(random.uniform(0.05, 0.5)):
@@ -232,20 +242,21 @@ class PackageTest(unittest.TestCase):
             time.sleep(1)
         self.assertEqual(sorted(r["customer_id"] for r in runs), sorted(customers))
         self.assertEqual({r["status"] for r in runs}, {"completed"})
-        deadline = time.time() + 90
+        deadline = time.time() + 180
         mine = set(customers)
         while time.time() < deadline:
-            ids = {i for i, m in self.world.delivered if m["customer_id"] in mine}
-            if len(ids) == 300:
+            messages = [m for r in runs for m in self.client.execution(r["id"])["messages"]]
+            if not any(m["status"] in ("queued", "sending") for m in messages):
                 break
             time.sleep(1)
-        late = [m for r in runs for m in self.client.execution(r["id"])["messages"] if m["status"] != "sent"]
+        late = [m for m in messages if m["status"] != "sent"]
         self.assertEqual(late, [], "every message is sent")
         sent = [(m["customer_id"], m["template"]) for i, m in {i: m for i, m in self.world.delivered}.items() if m["customer_id"] in mine]
         self.assertEqual(len(sent), 300, "every customer got both messages")
         self.assertEqual(len(set(sent)), 300, "and no message was created twice")
-        retried = sum(r["attempts"] for r in runs)
-        print(f"[{len(kills)} kills, {len(self.world.delivered)} deliveries for 300 messages, {retried} open retries]", end=" ")
+        repeats = len([i for i, m in self.world.delivered if m["customer_id"] in mine]) - 300
+        self.assertGreater(repeats, 0, "no kill landed mid-delivery, so this proved nothing")
+        print(f"[{len(kills)} kills, {repeats} interrupted deliveries repeated under the same id]", end=" ")
         for run in runs:
             steps = [s["node_id"] for s in self.client.execution(run["id"])["steps"] if s["phase"] == "done"]
             self.assertEqual(steps, ["a", "pause", "b", "end"])

@@ -17,7 +17,7 @@
 | | How |
 |---|---|
 | Engine, races, a crash at each step, four scenarios (abandoned cart, onboarding, renewal, frequency control) | `cargo test` on real Postgres |
-| Server killed again and again under load | 150 customers, 300 messages, 20 or more kills: every message created exactly once |
+| Server killed again and again under load | 150 customers, 300 messages, 24 kills, 83 deliveries cut off before the answer: every message created once and sent, repeats carry the same id |
 | PyCustomerHub | Its real API and worker in both directions: events, audiences, merges, consent and erasure, and with each part down in turn. Kafka was librdkafka's built-in test broker |
 | PyReverseETL | The real command, syncing incrementally from a real table |
 | PyConsent | Its 31 conformance vectors, and random histories compared with its own ledger |

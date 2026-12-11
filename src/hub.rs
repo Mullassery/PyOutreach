@@ -106,8 +106,8 @@ impl ConsentSource for Hub {
     }
 }
 
-/// Hands approved messages to one operator-configured endpoint. Email and SMS
-/// providers replace this in Stage 5.
+/// Hands approved messages to one operator-configured endpoint, for channels
+/// without a provider of their own.
 pub struct WebhookSender {
     http: reqwest::Client,
     url: String,
@@ -156,8 +156,8 @@ impl ChannelSender for WebhookSender {
         }
     }
 
-    fn deduplicates(&self, _: &str) -> bool {
-        self.deduplicates
+    async fn deduplicates(&self, _: Uuid, _: &str) -> crate::Result<bool> {
+        Ok(self.deduplicates)
     }
 }
 

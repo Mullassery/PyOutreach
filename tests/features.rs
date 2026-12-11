@@ -14,6 +14,7 @@ use pyoutreach::api::{router, App};
 use pyoutreach::auth::Keys;
 use pyoutreach::esp::{self, Config, Email};
 use pyoutreach::graph::Channel;
+use pyoutreach::hub::WebhookSender;
 use pyoutreach::outbox::Outbox;
 use pyoutreach::push::{self, Apns, Fcm, Push, Senders, WebPush, WEB_PUSH_HOSTS};
 use pyoutreach::runner::Scope;
@@ -741,6 +742,63 @@ async fn email_journey(w: &World) {
     let id = w.journeys().create("mail", &g).await.unwrap().id;
     w.journeys().publish(id).await.unwrap();
     *w.fake.profile.lock().unwrap() = json!({"core/contact@1.0": {"email": "ann@example.com"}, "core/person@1.0": {"first_name": "Ann"}, "shop/prefs@1.0": {"token": "t k"}});
+}
+
+/// Whether an interrupted email may be sent again depends on where it went.
+#[sqlx::test]
+async fn an_interrupted_email_is_resent_only_where_repeats_are_discarded(pool: PgPool) {
+    let w = World::new(pool);
+    email_journey(&w).await;
+    std::env::set_var("PYOUTREACH_SECRET_ROUTE", "s3cret");
+    // Nothing that is sent gets an answer that settles it.
+    let (base, seen) = provider(|_, _| StatusCode::INTERNAL_SERVER_ERROR.into_response()).await;
+    let outbox = |dedup| {
+        let mut email = Email::default();
+        email.api_base = Some(base.clone());
+        let mut o = outbox(&w, None, None);
+        o.sender = Arc::new(Senders {
+            pool: w.pool.clone(),
+            push: None,
+            email,
+            delivery: Some(WebhookSender::new(format!("{base}/delivery"), None, dedup)),
+        });
+        o
+    };
+    let start = || async {
+        let id = entered(&w.event("ann", "go", json!({"item": "Tea"})).await);
+        w.runner().run_due(5).await.unwrap();
+        id
+    };
+    let status = |id| {
+        let w = w.clone();
+        async move { w.look(id).await.messages.remove(0).status }
+    };
+
+    let repeats = start().await;
+    outbox(true).deliver_due(5).await.unwrap();
+    assert_eq!(
+        status(repeats).await,
+        "queued",
+        "a delivery address that discards repeats"
+    );
+    let once = start().await;
+    outbox(false).deliver_due(1).await.unwrap();
+    assert_eq!(status(once).await, "unknown", "one that does not");
+
+    // The tenant then moves to a provider, which cannot tell it is a repeat.
+    let config: Config = serde_json::from_value(
+        json!({"provider": "resend", "from": "hi@shop.example", "secret_env": "PYOUTREACH_SECRET_ROUTE"}),
+    )
+    .unwrap();
+    esp::save(&w.pool, w.tenant, &config, "t", Utc::now()).await.unwrap();
+    let before = seen.lock().unwrap().len();
+    w.clock.advance(Duration::minutes(5));
+    outbox(true).deliver_due(5).await.unwrap();
+    assert_eq!(status(repeats).await, "unknown");
+    assert_eq!(seen.lock().unwrap().len(), before, "and it was not sent again");
+    let direct = start().await;
+    outbox(true).deliver_due(5).await.unwrap();
+    assert_eq!(status(direct).await, "unknown", "a provider never gets a repeat");
 }
 
 #[sqlx::test]

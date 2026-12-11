@@ -63,8 +63,8 @@ impl ChannelSender for Fake {
             .push((m.id, m.customer_id.clone(), format!("{}:{}", m.channel, m.template)));
         Ok(Some("ref".into()))
     }
-    fn deduplicates(&self, _: &str) -> bool {
-        self.dedup.load(Ordering::SeqCst)
+    async fn deduplicates(&self, _: Uuid, _: &str) -> pyoutreach::Result<bool> {
+        Ok(self.dedup.load(Ordering::SeqCst))
     }
 }
 
