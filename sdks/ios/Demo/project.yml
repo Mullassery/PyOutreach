@@ -1,0 +1,39 @@
+# xcodegen generate
+name: PyOutreachDemo
+options: {bundleIdPrefix: io.pyoutreach, deploymentTarget: {iOS: "16.0"}}
+packages:
+  PyOutreachPush: {path: ..}
+settings:
+  base:
+    PYOUTREACH_URL: http:/$()/127.0.0.1:8088
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: "NO"
+targets:
+  PyOutreachDemo:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies: [{package: PyOutreachPush}, {target: PyOutreachDemoService}]
+    settings: {base: {PRODUCT_BUNDLE_IDENTIFIER: io.pyoutreach.demo}}
+    entitlements: {path: App/Demo.entitlements, properties: {aps-environment: development}}
+    info:
+      path: App/Info.plist
+      properties:
+        PyOutreachURL: $(PYOUTREACH_URL)
+        UILaunchScreen: {}
+        NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
+  PyOutreachDemoService:
+    type: app-extension
+    platform: iOS
+    sources: [Service]
+    dependencies: [{package: PyOutreachPush}]
+    settings: {base: {PRODUCT_BUNDLE_IDENTIFIER: io.pyoutreach.demo.service}}
+    info:
+      path: Service/Info.plist
+      properties:
+        PyOutreachURL: $(PYOUTREACH_URL)
+        NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService

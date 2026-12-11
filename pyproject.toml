@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "pyoutreach"
+dynamic = ["version"]
+description = "Self-hosted customer journey orchestration on Postgres: server, worker and Python client"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["customer-journey", "marketing-automation", "orchestration", "push-notifications", "email"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Office/Business",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/Mullassery/PyOutreach"
+
+[tool.maturin]
+bindings = "bin"
+python-source = "python"
+module-name = "pyoutreach"
+strip = true

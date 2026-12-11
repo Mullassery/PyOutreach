@@ -1,0 +1,367 @@
+"""A small client for the PyOutreach API. Standard library only."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Iterable, Mapping, Optional, Union
+
+Json = Any
+Time = Union[datetime, str]
+
+
+class OutreachError(Exception):
+    """The server refused a request or could not be reached.
+
+    ``status`` is the HTTP status, or ``None`` if there was no answer.
+    ``issues`` lists what is wrong with a journey that cannot be published.
+    """
+
+    def __init__(self, message: str, status: Optional[int] = None, issues: Optional[list] = None):
+        super().__init__(message)
+        self.status = status
+        self.issues = issues or []
+
+
+def _time(value: Optional[Time]) -> Optional[str]:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ValueError("give the time a timezone, for example datetime.now(timezone.utc)")
+        return value.isoformat()
+    return value
+
+
+class Client:
+    """Talks to one PyOutreach server.
+
+    ``url`` and ``api_key`` default to ``PYOUTREACH_URL`` and
+    ``PYOUTREACH_API_KEY``. Use :meth:`in_sandbox` to work in a sandbox.
+    """
+
+    def __init__(
+        self,
+        url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        *,
+        timeout: float = 30.0,
+        retries: int = 3,
+        sandbox: Optional[str] = None,
+    ):
+        self.url = (url or os.environ.get("PYOUTREACH_URL", "http://127.0.0.1:8088")).rstrip("/")
+        if not self.url.startswith(("http://", "https://")):
+            raise ValueError("the server url must start with http:// or https://")
+        key = api_key or os.environ.get("PYOUTREACH_API_KEY")
+        if not key:
+            raise ValueError("give an api_key or set PYOUTREACH_API_KEY")
+        self._key = key
+        self.timeout = timeout
+        self.retries = retries
+        self.sandbox = sandbox
+
+    def __repr__(self) -> str:  # never shows the key
+        return f"Client(url={self.url!r}, sandbox={self.sandbox!r})"
+
+    def in_sandbox(self, sandbox_id: str) -> "Client":
+        """The same client, with every call made inside this sandbox."""
+        return Client(
+            self.url, self._key, timeout=self.timeout, retries=self.retries, sandbox=sandbox_id
+        )
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Json = None,
+        *,
+        query: Optional[Mapping[str, Any]] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        csv: Optional[bytes] = None,
+        retry: bool = False,
+    ) -> Json:
+        """Any API call; the methods below cover the common ones.
+
+        Set ``retry`` only for calls that are safe to repeat.
+        """
+        url = self.url + path
+        if query:
+            given = {k: str(v).lower() if isinstance(v, bool) else v for k, v in query.items() if v is not None}
+            url += "?" + urllib.parse.urlencode(given)
+        all_headers = {"authorization": f"Bearer {self._key}", **(headers or {})}
+        if self.sandbox and not path.startswith("/v1/sandboxes"):
+            all_headers["x-sandbox"] = self.sandbox
+        if csv is not None:
+            data, all_headers["content-type"] = csv, "text/csv"
+        elif method == "GET":
+            data = None
+        else:
+            data, all_headers["content-type"] = json.dumps({} if body is None else body).encode(), "application/json"
+        attempts = 1 + (self.retries if retry or method == "GET" else 0)
+        for attempt in range(attempts):
+            last = attempt == attempts - 1
+            try:
+                request = urllib.request.Request(url, data=data, headers=all_headers, method=method)
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    raw = response.read()
+                    return json.loads(raw) if raw else None
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                if e.code in (429, 502, 503, 504) and not last:
+                    time.sleep(0.2 * 2**attempt)
+                    continue
+                try:
+                    reply = json.loads(raw)
+                    message, issues = reply["error"], reply.get("issues")
+                except (ValueError, KeyError, TypeError):
+                    message, issues = raw.decode(errors="replace")[:500] or str(e), None
+                raise OutreachError(message, e.code, issues) from None
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                if last:
+                    raise OutreachError(f"could not reach {self.url}: {e}") from e
+                time.sleep(0.2 * 2**attempt)
+        raise AssertionError("unreachable")
+
+    # ---- Data in ----
+
+    def send_event(
+        self,
+        event_type: str,
+        customer_id: str,
+        data: Optional[Mapping[str, Json]] = None,
+        *,
+        event_id: Optional[str] = None,
+        occurred_at: Optional[Time] = None,
+        batch_id: Optional[str] = None,
+    ) -> Json:
+        """Send one event. Retried safely: the event id stays the same.
+
+        Check ``result["status"]``: ``quarantined`` means it looked wrong and
+        had no effect; ``result["problems"]`` says why.
+        """
+        body = {
+            "event_id": event_id or str(uuid.uuid4()),
+            "event_type": event_type,
+            "customer_id": customer_id,
+            "occurred_at": _time(occurred_at) or datetime.now(timezone.utc).isoformat(),
+            "data": dict(data or {}),
+        }
+        headers = {"x-batch-id": batch_id} if batch_id else None
+        return self.request("POST", "/v1/events", body, headers=headers, retry=True)
+
+    def import_audience(
+        self,
+        audience_id: str,
+        customer_ids: Optional[Iterable[str]] = None,
+        *,
+        csv: Optional[bytes] = None,
+        name: Optional[str] = None,
+        mode: str = "add",
+        dry_run: bool = False,
+        start_journeys: bool = False,
+        skip_invalid: bool = False,
+        confirm_removals: bool = False,
+    ) -> Json:
+        """Upload a list of customers, or CSV with a ``customer_id`` column.
+
+        ``mode="replace"`` makes the list the whole audience. Nothing starts
+        unless ``start_journeys`` is set; try ``dry_run`` first.
+        """
+        if (customer_ids is None) == (csv is None):
+            raise ValueError("give either customer_ids or csv")
+        options = {
+            "audience_id": audience_id,
+            "name": name,
+            "mode": mode,
+            "dry_run": dry_run,
+            "start_journeys": start_journeys,
+            "skip_invalid": skip_invalid,
+            "confirm_removals": confirm_removals,
+        }
+        path = "/v1/audiences/import"
+        if csv is not None:
+            return self.request("POST", path, csv=csv, query=options)
+        assert customer_ids is not None
+        return self.request("POST", path, {**options, "customer_ids": list(customer_ids)})
+
+    def audiences(self) -> Json:
+        return self.request("GET", "/v1/audiences")
+
+    def retire_audience(self, audience_id: str, *, force: bool = False, cancel_executions: bool = False) -> Json:
+        body = {"force": force, "cancel_executions": cancel_executions}
+        return self.request("POST", f"/v1/audiences/{_q(audience_id)}/retire", body)
+
+    def reactivate_audience(self, audience_id: str) -> Json:
+        return self.request("POST", f"/v1/audiences/{_q(audience_id)}/reactivate")
+
+    def set_event_contract(self, event_type: str, fields: Iterable[Mapping[str, Json]]) -> None:
+        """Say what an event must look like; anything else is quarantined."""
+        self.request("PUT", f"/v1/event-contracts/{_q(event_type)}", {"fields": list(fields)})
+
+    def quarantine(self, status: str = "open", limit: int = 100) -> Json:
+        return self.request("GET", "/v1/quarantine", query={"status": status, "limit": limit})
+
+    def release(self, quarantine_id: str, payload: Json = None, *, force: bool = False) -> Json:
+        """Let a quarantined item through, optionally corrected."""
+        return self.request("POST", f"/v1/quarantine/{_q(quarantine_id)}/release", {"payload": payload, "force": force})
+
+    def discard(self, quarantine_id: str) -> None:
+        self.request("POST", f"/v1/quarantine/{_q(quarantine_id)}/discard")
+
+    def cancel_batch(self, batch_id: str) -> Json:
+        """Undo a bad load: stop what it started, withdraw what is unsent."""
+        return self.request("POST", f"/v1/batches/{_q(batch_id)}/cancel")
+
+    def data_health(self) -> Json:
+        return self.request("GET", "/v1/data-health")
+
+    # ---- Journeys ----
+
+    def journeys(self) -> Json:
+        return self.request("GET", "/v1/journeys")
+
+    def create_journey(self, name: str, graph: Mapping[str, Json]) -> Json:
+        return self.request("POST", "/v1/journeys", {"name": name, "graph": graph})
+
+    def save_draft(self, journey_id: str, graph: Mapping[str, Json], expected_revision: int) -> Json:
+        body = {"graph": graph, "expected_revision": expected_revision}
+        return self.request("PUT", f"/v1/journeys/{_q(journey_id)}/draft", body)
+
+    def validate(self, graph: Mapping[str, Json]) -> Json:
+        return self.request("POST", "/v1/journeys/validate", graph)
+
+    def publish(self, journey_id: str) -> Json:
+        """Raises :class:`OutreachError` with ``issues`` if it is not valid."""
+        return self.request("POST", f"/v1/journeys/{_q(journey_id)}/publish")
+
+    def unpublish(self, journey_id: str) -> Json:
+        return self.request("POST", f"/v1/journeys/{_q(journey_id)}/unpublish")
+
+    def trigger(
+        self, journey_id: str, customer_id: str, entry_key: str, variables: Optional[Mapping[str, Json]] = None
+    ) -> Json:
+        """Start a journey. Repeating the same ``entry_key`` starts it once."""
+        body = {"customer_id": customer_id, "entry_key": entry_key, "vars": dict(variables or {})}
+        return self.request("POST", f"/v1/journeys/{_q(journey_id)}/trigger", body, retry=True)
+
+    def executions(
+        self,
+        *,
+        journey_id: Optional[str] = None,
+        customer_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> Json:
+        query = {"journey_id": journey_id, "customer_id": customer_id, "status": status, "limit": limit}
+        return self.request("GET", "/v1/executions", query=query)
+
+    def execution(self, execution_id: str) -> Json:
+        """Every step, decision and message of one customer's journey."""
+        return self.request("GET", f"/v1/executions/{_q(execution_id)}")
+
+    def control(self, execution_id: str, action: str) -> Json:
+        """``action``: pause, resume, cancel or retry."""
+        return self.request("POST", f"/v1/executions/{_q(execution_id)}/{_q(action)}")
+
+    # ---- Templates and delivery ----
+
+    def save_template(
+        self,
+        key: str,
+        channel: str,
+        body: str,
+        *,
+        subject: Optional[str] = None,
+        text: Optional[str] = None,
+        link: Optional[str] = None,
+    ) -> Json:
+        """Save a Liquid template as a new version."""
+        content = {"channel": channel, "subject": subject, "body": body, "text": text, "link": link}
+        return self.request("PUT", f"/v1/templates/{_q(key)}", content)
+
+    def templates(self) -> Json:
+        return self.request("GET", "/v1/templates")
+
+    def preview_template(self, template: Mapping[str, Json], **data: Json) -> Json:
+        """Render without saving. ``data``: profile, event, vars."""
+        return self.request("POST", "/v1/templates/preview", {"template": template, **data})
+
+    def set_email_provider(self, provider: str, sender: str, **settings: Json) -> Json:
+        """``provider``: sendgrid, postmark, mailgun, resend or smtp."""
+        return self.request("PUT", "/v1/email-provider", {"provider": provider, "from": sender, **settings})
+
+    def client_token(self, customer_id: str) -> Json:
+        """A one-hour token for the push SDK of this signed-in customer."""
+        return self.request("POST", "/v1/push/client-tokens", {"customer_id": customer_id})
+
+    # ---- Consent and privacy ----
+
+    def set_consent(self, customer_id: str, record: Mapping[str, Json]) -> Json:
+        """Store a PyConsent ``consent.v1`` record for this customer."""
+        return self.request("PUT", f"/v1/customers/{_q(customer_id)}/consent", record, retry=True)
+
+    def link_consent_subject(self, subject_id: str, customer_id: str) -> Json:
+        """Say which customer the consent platform's ``subject_id`` is."""
+        return self.request("PUT", f"/v1/consent/subjects/{_q(subject_id)}", {"customer_id": customer_id}, retry=True)
+
+    def privacy(self, customer_id: str) -> Json:
+        """Consent records, restrictions, and what may be sent, by channel."""
+        return self.request("GET", f"/v1/customers/{_q(customer_id)}/privacy")
+
+    def restrict(self, customer_id: str, scope: str = "all") -> None:
+        """``all`` stops all processing, ``direct_marketing`` only marketing."""
+        self.request("PUT", f"/v1/customers/{_q(customer_id)}/restrictions/{_q(scope)}", retry=True)
+
+    def lift_restriction(self, customer_id: str, scope: str = "all") -> None:
+        self.request("DELETE", f"/v1/customers/{_q(customer_id)}/restrictions/{_q(scope)}")
+
+    def erase_customer(self, customer_id: str) -> Json:
+        """Delete everything about this customer, and ignore later data."""
+        return self.request("DELETE", f"/v1/customers/{_q(customer_id)}")
+
+    def lift_erasure(self, customer_id: str) -> None:
+        """Accept data again for someone who was erased and came back."""
+        self.request("DELETE", f"/v1/customers/{_q(customer_id)}/erasure")
+
+    # ---- Sandboxes ----
+
+    def create_sandbox(self, name: str) -> Json:
+        return self.request("POST", "/v1/sandboxes", {"name": name})
+
+    def sandboxes(self) -> Json:
+        return self.request("GET", "/v1/sandboxes")
+
+    def delete_sandbox(self, sandbox_id: str) -> None:
+        self.request("DELETE", f"/v1/sandboxes/{_q(sandbox_id)}")
+
+    def add_test_customer(
+        self,
+        sandbox_id: str,
+        customer_id: str,
+        profile: Optional[Mapping[str, Json]] = None,
+        opted_out: Iterable[str] = (),
+    ) -> None:
+        body = {"customer_id": customer_id, "profile": dict(profile or {}), "opted_out": list(opted_out)}
+        self.request("POST", f"/v1/sandboxes/{_q(sandbox_id)}/customers", body)
+
+    def copy_to_sandbox(self, sandbox_id: str, journey_id: str) -> Json:
+        return self.request("POST", f"/v1/sandboxes/{_q(sandbox_id)}/copy-journey", {"journey_id": journey_id})
+
+    def advance(self, sandbox_id: str, seconds: int = 0) -> Json:
+        """Move the sandbox's clock forward, running what falls due."""
+        return self.request("POST", f"/v1/sandboxes/{_q(sandbox_id)}/advance", {"seconds": seconds})
+
+    def promote(
+        self, sandbox_id: str, journey_id: str, *, skip_rehearsal: bool = False, overwrite: bool = False
+    ) -> Json:
+        """Publish to live exactly what was rehearsed."""
+        body = {"journey_id": journey_id, "skip_rehearsal": skip_rehearsal, "overwrite": overwrite}
+        return self.request("POST", f"/v1/sandboxes/{_q(sandbox_id)}/promote", body)
+
+
+def _q(part: str) -> str:
+    return urllib.parse.quote(str(part), safe="")

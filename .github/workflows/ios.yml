@@ -1,0 +1,15 @@
+name: iOS SDK
+on:
+  push: {branches: [main], paths: ['sdks/ios/**', .github/workflows/ios.yml]}
+  pull_request: {paths: ['sdks/ios/**', .github/workflows/ios.yml]}
+permissions: {contents: read}
+
+jobs:
+  ios-sdk:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+        working-directory: sdks/ios
+      - run: brew install xcodegen && xcodegen generate && xcodebuild -scheme PyOutreachDemo -destination 'generic/platform=iOS Simulator' build
+        working-directory: sdks/ios/Demo

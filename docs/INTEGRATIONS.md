@@ -1,0 +1,103 @@
+# Integrations
+
+```
+Squid-CRM ─► PyCustomerHub ─► PyReverseETL ─► PyOutreach ─► email, push, SMS, WhatsApp
+                  │   signed webhook              ▲  ▲
+                  └───────────────────────────────┘  └── PyConsent events, PyDSR tasks
+```
+
+PyCustomerHub owns profiles, identity, events, audiences and consent decisions. PyOutreach owns journeys. A `customer_id` here is a PyCustomerHub profile id.
+
+## PyCustomerHub
+
+Set `PYOUTREACH_HUB_URL` and `PYOUTREACH_HUB_API_KEY`. PyOutreach calls:
+
+| Call | Used for |
+|---|---|
+| `GET /profiles/{id}?tenant_id=` | Conditions, templates and the email address. Read when needed, never stored |
+| `POST /consent/decisions` `{"tenant_id", "profile_id", "action"}` → `{"allowed", "reasons"}` | Before every message. `action` is `EMAIL_MARKETING`, `SMS_MARKETING`, `PUSH_MARKETING`, `WHATSAPP_MARKETING` or `TRANSACTIONAL` |
+
+If PyCustomerHub does not answer, the message is held and tried again. It is never sent on a guess.
+
+PyCustomerHub calls `POST /v1/webhooks/pycustomerhub`, signed with `PYOUTREACH_HUB_WEBHOOK_SECRET`:
+
+```
+x-pch-signature-version: v1
+x-pch-delivery: <id>
+x-pch-timestamp: <unix seconds>
+x-pch-signature: sha256=<hex HMAC-SHA256 of "<delivery>.<timestamp>.<body>">
+```
+
+| `type` | Other fields |
+|---|---|
+| `event.resolved` | `tenant_id`, `profile_id`, `event: {event_id, event_type, timestamp, data}` |
+| `audience.entered`, `audience.exited` | `tenant_id`, `profile_id`, `audience_id`, `occurred_at` |
+| `profile.merged` | `tenant_id`, `profile_id` (survivor), `merged_profile_id` |
+| `profile.erased` | `tenant_id`, `profile_id` |
+
+## PyReverseETL
+
+This is the incremental route for audiences. Create the view in [pyreverseetl_source.sql](pyreverseetl_source.sql) in PyCustomerHub's database, then:
+
+```bash
+pyreverseetl create-workflow audiences "Audience changes" postgres pyoutreach_audience_changes \
+  --source-config '{"host": "db", "port": 5432, "database": "pch", "username": "reader", "password": "..."}'
+pyreverseetl create-activation to_pyoutreach audiences webhook \
+  --dest-config '{"url": "https://outreach.example/v1/sources/pyreverseetl/audience-changes", "auth": {"type": "bearer", "token": "<ingest key>"}}'
+pyreverseetl execute to_pyoutreach --idempotency-store sent.db --dlq-store dlq.db
+```
+
+Run `execute` on a schedule. The idempotency store is what makes each run send only new changes. If it is lost, everything is sent again and nobody enters twice. For the first load of an existing audience, add `?seed=true` to the URL: members are recorded and no journey starts.
+
+A row needs `audience_id` (or `?audience_id=`) and `profile_id` or `customer_id`. `kind` is `entered` or `exited`, and `created_at` orders changes. Other columns are ignored and not stored.
+
+## PyConsent
+
+PyOutreach applies PyConsent's shared `evaluate` rules to the `consent.v1` records it holds. Send changes as signed `consent-event.v1` to:
+
+```
+POST /v1/webhooks/pyconsent?tenant_id=<uuid>
+Consent-Signature: t=<unix>,v1=<hex>      # pyconsent.sign(PYOUTREACH_CONSENT_SECRET, body)
+```
+
+An event names a `subject_id`, not a customer. Link the two once, with `PUT /v1/consent/subjects/:subject` or by storing the first record with `PUT /v1/customers/:id/consent`. Until then, a subject whose id equals a customer id applies to that customer.
+
+Before every message, in this order:
+
+1. A restriction or objection stops it.
+2. A PyConsent record that denies, or was withdrawn, stops it. A record with a missing revision holds it.
+3. PyCustomerHub is asked, and must allow it.
+
+The strictest answer wins. Steps 1 and 2 run again under the customer's lock just before sending, so a withdrawal stops a message already being prepared. Without PyCustomerHub, only a granted record permits a message, and a message with no record is held.
+
+PyConsent's taxonomy has a purpose for marketing email, but none for SMS, push or WhatsApp. For those, a full withdrawal stops the message, and permission must come from PyCustomerHub.
+
+## PyDSR
+
+In PyDSR's `connectors.json`:
+
+```json
+{"PyOutreach": {"url": "https://outreach.example/v1/dsr/tasks?tenant_id=<uuid>", "secret_env": "PYOUTREACH_DSR_SECRET"}}
+```
+
+| Request | What happens |
+|---|---|
+| `access`, `portability` | Journeys, messages with their content, events, audiences, devices, consent records, restrictions and quarantined data |
+| `erasure` | All of it is deleted, sandboxes included. A fingerprint of the id stays, so later events, syncs and push registrations are ignored |
+| `restriction` | Journeys stop, unsent messages are withdrawn, and none start |
+| `objection` | No more marketing. Transactional messages continue |
+| `rectification` | `not_found`: profiles are corrected in PyCustomerHub. Past events are a record of what happened |
+| `automated_decision_review` | `not_found` |
+
+Include the PyCustomerHub `profile_id` in `identifiers`. A person linked to a PyConsent subject is also found by `subject_id`. PyOutreach holds no searchable email address, so a task with only an email address is answered `failed` (`needs_profile_id`) rather than `not_found`.
+
+## Messages without their own provider
+
+Email goes to the configured provider and push to its platform. Everything else is posted to `PYOUTREACH_DELIVERY_URL` with an `Idempotency-Key` header that is stable across retries:
+
+```json
+{"id": "...", "tenant_id": "...", "customer_id": "...", "execution_id": "...", "node_id": "n1", "channel": "sms",
+ "purpose": "marketing", "template": "reminder", "template_version": 2, "content": {"subject": null, "body": "Hi Ann", "link": null}}
+```
+
+Answer 2xx once accepted, 429 or 503 to be asked again, and 4xx to refuse. Set `PYOUTREACH_DELIVERY_DEDUPLICATES=1` only if a repeated key is delivered once. Otherwise a lost answer leaves the message `unknown` instead of risking a second copy.

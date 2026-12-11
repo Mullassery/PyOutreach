@@ -1,0 +1,1126 @@
+//! Data safeguards, audiences, sandboxes, providers and the HTTP API, against
+//! a real Postgres and, for providers, real HTTP and SMTP connections.
+
+mod support;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use chrono::{Duration, Utc};
+use pyoutreach::api::{router, App};
+use pyoutreach::auth::Keys;
+use pyoutreach::esp::{self, Config, Email};
+use pyoutreach::graph::Channel;
+use pyoutreach::outbox::Outbox;
+use pyoutreach::push::{self, Apns, Fcm, Push, Senders, WebPush, WEB_PUSH_HOSTS};
+use pyoutreach::runner::Scope;
+use pyoutreach::templates::{self, NewTemplate};
+use pyoutreach::{sandbox, Error};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use support::*;
+use uuid::Uuid;
+
+const ADMIN: &str = "admin-key-for-tests";
+const INGEST: &str = "ingest-key-for-tests";
+const READER: &str = "reader-key-for-tests";
+const HUB_SECRET: &str = "hub-signing-secret";
+const CLIENT_SECRET: &str = "client-secret-for-tests-0123456789";
+
+struct Http {
+    w: World,
+    base: String,
+    http: reqwest::Client,
+}
+
+impl Http {
+    async fn start(pool: PgPool) -> Self {
+        let w = World::new(pool.clone());
+        let key = |name: &str, tenant, role: &str| json!({"name": name, "tenant_id": tenant, "role": role});
+        let keys = json!({
+            ADMIN: key("ops", w.tenant, "admin"), INGEST: key("warehouse", w.tenant, "ingest"),
+            READER: key("viewer", w.tenant, "read_only"), "someone-elses-key-123": key("other", Uuid::new_v4(), "admin"),
+        });
+        let app = App {
+            pool,
+            keys: Keys::parse(&keys.to_string()).unwrap(),
+            hub_secret: Some(HUB_SECRET.into()),
+            consent_secret: None,
+            dsr_secret: None,
+            client_secret: Some(CLIENT_SECRET.into()),
+            push_hosts: WEB_PUSH_HOSTS.iter().map(|h| h.to_string()).collect(),
+            vapid_public_key: Some("vapid".into()),
+        };
+        let base = serve(router(app)).await;
+        Http {
+            w,
+            base,
+            http: reqwest::Client::new(),
+        }
+    }
+    async fn call(&self, key: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+        self.send(self.request(method, path).bearer_auth(key).json(&body)).await
+    }
+    fn request(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(method.parse().unwrap(), format!("{}{path}", self.base))
+    }
+    async fn send(&self, r: reqwest::RequestBuilder) -> (u16, Value) {
+        let r = r.send().await.unwrap();
+        (
+            r.status().as_u16(),
+            serde_json::from_str(&r.text().await.unwrap()).unwrap_or(Value::Null),
+        )
+    }
+    /// Expects success.
+    async fn ok(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, reply) = self.call(ADMIN, method, path, body).await;
+        assert!(status < 300, "{method} {path}: {status} {reply}");
+        reply
+    }
+    async fn hub(&self, message: Value, secret: &str, at: i64) -> (u16, Value) {
+        use hmac::Mac;
+        let (body, id, at) = (message.to_string(), Uuid::new_v4().to_string(), at.to_string());
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{id}.{at}.{body}").as_bytes());
+        let r = self
+            .request("POST", "/v1/webhooks/pycustomerhub")
+            .header("x-pch-delivery", id)
+            .header("x-pch-timestamp", at)
+            .header("x-pch-signature-version", "v1")
+            .header(
+                "x-pch-signature",
+                format!("sha256={}", hex::encode(mac.finalize().into_bytes())),
+            )
+            .body(body);
+        self.send(r).await
+    }
+}
+
+async fn serve(r: Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    base
+}
+
+fn simple(event: &str) -> Value {
+    on(event, "mail", json!([msg("mail", "email", "end"), end()]))
+}
+fn audience_journey(audience: &str) -> Value {
+    json!({"trigger": {"kind": "audience_entered", "audience_id": audience}, "entry": "d",
+        "nodes": [{"id": "d", "kind": "delay", "seconds": 60, "next": "end"}, end()]})
+}
+
+// ---- Wrong data ----
+
+#[sqlx::test]
+async fn wrong_events_are_quarantined_and_can_be_fixed(pool: PgPool) {
+    let h = Http::start(pool).await;
+    h.w.publish("j", simple("order")).await;
+    let fields = json!({"fields": [
+        {"path": ["total"], "type": "number", "required": true, "min": 0},
+        {"path": ["currency"], "type": "string", "one_of": ["EUR", "USD"]}]});
+    h.ok("PUT", "/v1/event-contracts/order", fields).await;
+    let now = Utc::now();
+    let event = |customer: &str, at, data| json!({"event_id": Uuid::new_v4(), "event_type": "order", "customer_id": customer, "occurred_at": at, "data": data});
+    for (body, code) in [
+        (event("null", now, json!({"total": 1})), "customer_id"),
+        (event("ann@example.com", now, json!({"total": 1})), "customer_id"),
+        (event(" ann", now, json!({"total": 1})), "customer_id"),
+        (event("ann\u{0}", now, json!({"total": 1})), "customer_id"),
+        (event("ann", now, json!({})), "missing_field"),
+        (event("ann", now, json!({"total": "12"})), "wrong_type"),
+        (event("ann", now, json!({"total": -1})), "out_of_range"),
+        (event("ann", now, json!({"total": 1, "currency": "XXX"})), "not_allowed"),
+        (event("ann", now, json!([1])), "data"),
+        (event("ann", now - Duration::days(400), json!({"total": 1})), "too_old"),
+        (event("ann", now + Duration::days(1), json!({"total": 1})), "in_future"),
+    ] {
+        let (status, r) = h.call(INGEST, "POST", "/v1/events", body).await;
+        assert_eq!(
+            (status, r["status"].as_str()),
+            (202, Some("quarantined")),
+            "{code}: {r}"
+        );
+        assert_eq!(r["problems"][0]["code"], code);
+    }
+    let spoof = json!({"event_id": Uuid::new_v4(), "event_type": "audience.entered", "customer_id": "ann", "data": {"audience_id": "vip"}});
+    assert_eq!(
+        h.call(INGEST, "POST", "/v1/events", spoof).await.0,
+        202,
+        "audience changes cannot be faked as events"
+    );
+    let started: i64 = sqlx::query_scalar("SELECT count(*) FROM executions")
+        .fetch_one(&h.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(started, 0);
+
+    // Sending it again neither applies nor duplicates it.
+    let mut bad = event("ann", now, json!({"total": "12"}));
+    let id = h.call(INGEST, "POST", "/v1/events", bad.clone()).await.1["quarantine_id"].clone();
+    assert_eq!(
+        h.call(INGEST, "POST", "/v1/events", bad.clone()).await.1["quarantine_id"],
+        id
+    );
+    let path = format!("/v1/quarantine/{}/release", id.as_str().unwrap());
+    assert_eq!(h.call(ADMIN, "POST", &path, json!({})).await.0, 422, "still wrong");
+    assert_eq!(h.call(INGEST, "POST", &path, json!({})).await.0, 403);
+    bad["data"]["total"] = json!(12);
+    let r = h.ok("POST", &path, json!({"payload": bad})).await;
+    assert_eq!(r["entries"][0]["result"], "entered");
+    assert_eq!(h.call(ADMIN, "POST", &path, json!({})).await.0, 409, "only once");
+
+    let health = h.ok("GET", "/v1/data-health", json!({})).await;
+    assert_eq!(
+        health["accepted_last_24h"][0],
+        json!({"event_type": "order", "count": 1, "last_received_at": health["accepted_last_24h"][0]["last_received_at"]})
+    );
+    assert!(!health["quarantined_by_source"]["warehouse"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // A placeholder id is refused even when forced.
+    let open = h.ok("GET", "/v1/quarantine", json!({})).await;
+    let null = open
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["customer_id"] == "null")
+        .unwrap();
+    let path = format!("/v1/quarantine/{}/release", null["id"].as_str().unwrap());
+    assert_eq!(h.call(ADMIN, "POST", &path, json!({"force": true})).await.0, 422);
+    h.ok("POST", &path.replace("release", "discard"), json!({})).await;
+
+    h.ok("PUT", "/v1/settings", json!({"unknown_events": "quarantine"}))
+        .await;
+    let odd = json!({"event_id": Uuid::new_v4(), "event_type": "ordr", "customer_id": "ann"});
+    assert_eq!(
+        h.call(INGEST, "POST", "/v1/events", odd).await.1["problems"][0]["code"],
+        "unknown_event"
+    );
+}
+
+#[sqlx::test]
+async fn a_bad_load_is_braked_and_can_be_undone(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let mut g = simple("signup");
+    g["entry_limit"] = json!({"max_entries": 3, "window_seconds": 3600});
+    h.w.publish("limited", g).await;
+    h.w.publish(
+        "open",
+        on(
+            "signup",
+            "d",
+            json!([{"id": "d", "kind": "delay", "seconds": 60, "next": "end"}, end()]),
+        ),
+    )
+    .await;
+    let mut tasks = vec![];
+    for i in 0..10 {
+        let body = json!({"event_id": Uuid::new_v4(), "event_type": "signup", "customer_id": format!("c{i}")});
+        let r = h
+            .request("POST", "/v1/events")
+            .bearer_auth(INGEST)
+            .header("x-batch-id", "monday-load")
+            .json(&body);
+        tasks.push(tokio::spawn(r.send()));
+    }
+    for t in tasks {
+        assert_eq!(t.await.unwrap().unwrap().status(), 200);
+    }
+    let held = h.ok("GET", "/v1/quarantine", json!({})).await;
+    assert_eq!(held.as_array().unwrap().len(), 7, "3 in, 7 held, even in parallel");
+    let path = format!("/v1/quarantine/{}/release", held[0]["id"].as_str().unwrap());
+    assert_eq!(h.ok("POST", &path, json!({})).await["result"], "entered");
+
+    h.w.runner().run_due(1).await.unwrap();
+    h.w.outbox().deliver_due(1).await.unwrap();
+    let sent = h.w.sent().len();
+    let r = h.ok("POST", "/v1/batches/monday-load/cancel", json!({})).await;
+    assert_eq!(r["messages_already_sent"], sent);
+    h.w.later(Duration::days(2)).await;
+    assert_eq!(h.w.sent().len(), sent, "nothing more goes out");
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM executions WHERE finished_at IS NULL")
+        .fetch_one(&h.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(active, 0);
+    assert_eq!(h.call(ADMIN, "POST", "/v1/batches/nope/cancel", json!({})).await.0, 404);
+}
+
+// ---- Audiences ----
+
+#[sqlx::test]
+async fn audiences_are_imported_reused_and_retired(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let csv = |query: &str, body: &str| {
+        let r = h.request("POST", &format!("/v1/audiences/import?audience_id=vip&{query}"));
+        h.send(
+            r.bearer_auth(ADMIN)
+                .header("content-type", "text/csv; charset=utf-8")
+                .body(body.to_string()),
+        )
+    };
+    let list = "\u{feff}Profile_ID,email\nc1,a@x.example\nc2,\nc2,\nnull,\nc3,b@x.example\n";
+    let (_, r) = csv("dry_run=true", list).await;
+    assert_eq!(
+        (
+            &r["to_add"],
+            &r["duplicates"],
+            &r["invalid"],
+            &r["invalid_rows"][0]["row"]
+        ),
+        (&json!(3), &json!(1), &json!(1), &json!(4))
+    );
+    assert_eq!(
+        h.ok("GET", "/v1/audiences", json!({})).await,
+        json!([]),
+        "a dry run changes nothing"
+    );
+    assert_eq!(csv("", list).await.0, 422, "bad rows stop the import");
+
+    // One audience, three journeys: two start from it, one tests for it.
+    for name in ["welcome", "survey"] {
+        h.w.publish(name, audience_journey("vip")).await;
+    }
+    h.w.publish("perk", on("visit", "c", json!([
+        {"id": "c", "kind": "condition", "condition": {"in_audience": {"audience_id": "vip"}}, "if_true": "yes", "if_false": "end"},
+        {"id": "yes", "kind": "exit", "reason": "vip"}, end()]))).await;
+    let (_, r) = csv("name=VIPs&skip_invalid=true", list).await;
+    assert_eq!(
+        (&r["to_add"], &r["journeys_started"]),
+        (&json!(3), &json!(0)),
+        "importing starts nothing unless asked"
+    );
+    let (_, r) = csv("start_journeys=true", "customer_id\nc3\nc4\n").await;
+    assert_eq!(
+        (&r["to_add"], &r["already_members"], &r["journeys_started"]),
+        (&json!(1), &json!(1), &json!(2))
+    );
+
+    let a = h.ok("GET", "/v1/audiences/vip", json!({})).await;
+    assert_eq!(
+        (&a["members"], &a["origin"], &a["name"]),
+        (&json!(4), &json!("import"), &json!("VIPs"))
+    );
+    let users: Vec<_> = a["used_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["name"].clone())
+        .collect();
+    assert_eq!(users, ["perk", "survey", "welcome"]);
+    let reason = || async {
+        let id = entered(&h.w.event("c1", "visit", json!({})).await);
+        h.w.settle().await;
+        h.w.look(id).await.execution.exit_reason
+    };
+    assert_eq!(reason().await.as_deref(), Some("vip"));
+
+    // Replacing: a truncated file must not empty the audience.
+    assert_eq!(csv("mode=replace", "customer_id\nc1\n").await.0, 409);
+    let (_, r) = csv("mode=replace&confirm_removals=true", "customer_id\nc1\nc9\n").await;
+    assert_eq!((&r["to_add"], &r["to_remove"]), (&json!(1), &json!(3)));
+
+    // A sync may not write to an uploaded list, nor an upload to a synced one.
+    let row = |a: &str, kind: &str| json!({"audience_id": a, "profile_id": "c5", "kind": kind, "created_at": Utc::now(), "email": "secret@x.example"});
+    let sync = "/v1/sources/pyreverseetl/audience-changes";
+    assert_eq!(h.call(INGEST, "POST", sync, row("vip", "entered")).await.0, 202);
+    assert_eq!(
+        h.call(INGEST, "POST", sync, row("synced", "entered")).await.1["result"],
+        "changed"
+    );
+    let import = json!({"audience_id": "synced", "customer_ids": ["c1"]});
+    assert_eq!(
+        h.call(ADMIN, "POST", "/v1/audiences/import", import.clone()).await.0,
+        409
+    );
+    assert_eq!(h.call(INGEST, "POST", "/v1/audiences/import", import).await.0, 403);
+
+    // Retiring.
+    let retire = "/v1/audiences/vip/retire";
+    let (status, r) = h.call(ADMIN, "POST", retire, json!({})).await;
+    assert!(
+        status == 409 && r["error"].as_str().unwrap().contains("perk, survey, welcome"),
+        "{r}"
+    );
+    let r = h
+        .ok("POST", retire, json!({"force": true, "cancel_executions": true}))
+        .await;
+    assert_eq!(r["executions_cancelled"], 2);
+    assert_eq!(reason().await, None, "a retired audience has no members");
+    assert_eq!(csv("", "customer_id\nc8\n").await.0, 409);
+    let j = h.w.journeys().create("late", &audience_journey("vip")).await.unwrap();
+    assert!(matches!(h.w.journeys().publish(j.id).await, Err(Error::Issues(i)) if i[0].code == "audience"));
+    h.ok("POST", "/v1/audiences/synced/retire", json!({})).await;
+    assert_eq!(
+        h.call(INGEST, "POST", sync, row("synced", "exited")).await.1["result"],
+        "retired"
+    );
+    h.ok("POST", "/v1/audiences/vip/reactivate", json!({})).await;
+    assert_eq!(reason().await.as_deref(), Some("vip"), "membership was kept");
+
+    let stored: String = sqlx::query_scalar("SELECT string_agg(payload::text, '') FROM quarantine")
+        .fetch_one(&h.w.pool)
+        .await
+        .unwrap();
+    assert!(!stored.contains("secret@"), "extra columns are never stored");
+}
+
+// ---- Sandboxes ----
+
+#[sqlx::test]
+async fn journeys_are_rehearsed_in_a_sandbox_and_promoted(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let template = |key: &str, subject: &str| {
+        let body = json!({"channel": "email", "subject": subject, "body": "<p>Hi {{ profile[\"core/person@1.0\"].first_name }}</p>"});
+        (format!("/v1/templates/{key}"), body)
+    };
+    let (path, body) = template("hello", "First");
+    h.ok("PUT", &path, body).await;
+    h.ok("PUT", "/v1/settings", json!({"require_sandbox": true})).await;
+    h.ok(
+        "POST",
+        "/v1/contact-limits",
+        json!({"channel": "email", "max_messages": 1, "window_seconds": 86400}),
+    )
+    .await;
+    let graph = on(
+        "signup",
+        "wait",
+        json!([
+        {"id": "wait", "kind": "delay", "seconds": 14 * 86400, "next": "hello"},
+        msg("hello", "email", "again"), msg("again", "email", "end"), end()]),
+    );
+    let mut graph = graph;
+    graph["nodes"][2]["template"] = json!("hello");
+    let live = h
+        .ok("POST", "/v1/journeys", json!({"name": "onboarding", "graph": graph}))
+        .await;
+    let live_id = live["id"].as_str().unwrap().to_string();
+    let publish = format!("/v1/journeys/{live_id}/publish");
+    assert_eq!(
+        h.call(ADMIN, "POST", &publish, json!({})).await.0,
+        409,
+        "this tenant requires a rehearsal"
+    );
+
+    let s = h.ok("POST", "/v1/sandboxes", json!({"name": "plan"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let in_sandbox = |method: &str, path: &str, body: Value| {
+        let r = h
+            .request(method, path)
+            .bearer_auth(ADMIN)
+            .header("x-sandbox", &s)
+            .json(&body);
+        h.send(r)
+    };
+    let copy = h
+        .ok(
+            "POST",
+            &format!("/v1/sandboxes/{s}/copy-journey"),
+            json!({"journey_id": live_id}),
+        )
+        .await;
+    let id = copy["id"].as_str().unwrap().to_string();
+    let promote = format!("/v1/sandboxes/{s}/promote");
+    let body = json!({"journey_id": id});
+    assert_eq!(
+        h.call(ADMIN, "POST", &promote, body.clone()).await.0,
+        409,
+        "not published in the sandbox"
+    );
+    // The sandbox edits its own copy of the template.
+    let (path, changed) = template("hello", "Rehearsed");
+    assert_eq!(in_sandbox("PUT", &path, changed).await.1["version"], 2);
+    assert_eq!(
+        in_sandbox("POST", &format!("/v1/journeys/{id}/publish"), json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        h.call(ADMIN, "POST", &promote, body.clone()).await.0,
+        409,
+        "not rehearsed"
+    );
+
+    for (c, profile, out) in [
+        ("ann", json!({"core/person@1.0": {"first_name": "Ann"}}), json!([])),
+        ("bob", json!({}), json!(["email"])),
+    ] {
+        let c = json!({"customer_id": c, "profile": profile, "opted_out": out});
+        h.ok("POST", &format!("/v1/sandboxes/{s}/customers"), c).await;
+    }
+    let mut runs = vec![];
+    for c in ["ann", "bob"] {
+        let (_, r) = in_sandbox(
+            "POST",
+            "/v1/events",
+            json!({"event_id": Uuid::new_v4(), "event_type": "signup", "customer_id": c}),
+        )
+        .await;
+        runs.push(r["entries"][0]["execution_id"].as_str().unwrap().to_string());
+    }
+    // Live workers must not see any of it, however late it is.
+    h.w.later(Duration::days(60)).await;
+    let status = |id: String| async move { in_sandbox("GET", &format!("/v1/executions/{id}"), json!({})).await.1 };
+    assert_eq!(status(runs[0].clone()).await["status"], "pending");
+    assert_eq!(
+        h.call(ADMIN, "GET", &format!("/v1/executions/{}", runs[0]), json!({}))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        h.call(ADMIN, "POST", &format!("/v1/executions/{}/cancel", runs[0]), json!({}))
+            .await
+            .0,
+        404
+    );
+
+    let advance = format!("/v1/sandboxes/{s}/advance");
+    h.ok("POST", &advance, json!({"seconds": 13 * 86400})).await;
+    assert_eq!(status(runs[0].clone()).await["status"], "waiting");
+    assert_eq!(
+        h.ok("POST", &advance, json!({"seconds": 2 * 86400})).await["reached"],
+        true
+    );
+    let ann = status(runs[0].clone()).await;
+    assert_eq!(ann["status"], "completed");
+    assert_eq!(ann["messages"][0]["rendered"]["subject"], "Rehearsed");
+    assert_eq!(ann["messages"][0]["rendered"]["body"], "<p>Hi Ann</p>");
+    assert_eq!(
+        ann["messages"][1]["detail"]["reason"], "contact_limit",
+        "live's limits apply in the rehearsal"
+    );
+    assert_eq!(
+        status(runs[1].clone()).await["messages"][0]["detail"]["reason"],
+        "consent"
+    );
+    assert!(h.w.sent().is_empty(), "nothing left the sandbox");
+
+    let r = h.ok("POST", &promote, body.clone()).await;
+    assert_eq!(
+        (r["journey_id"].as_str(), &r["version"], &r["templates"]),
+        (Some(live_id.as_str()), &json!(1), &json!(["hello"]))
+    );
+    assert!(r["warnings"][0].as_str().unwrap().contains("signup"), "{r}");
+    let v = &h
+        .ok("GET", &format!("/v1/journeys/{live_id}/versions"), json!({}))
+        .await[0];
+    assert_eq!((&v["graph"], &v["template_versions"]["hello"]), (&graph, &json!(2)));
+
+    // Live customers now get exactly what was rehearsed, whatever happens to the template later.
+    let (path, later) = template("hello", "Edited afterwards");
+    h.ok("PUT", &path, later).await;
+    *h.w.fake.profile.lock().unwrap() = json!({"core/person@1.0": {"first_name": "Cid"}});
+    let id = entered(&h.w.event("cid", "signup", json!({})).await);
+    h.w.settle().await;
+    h.w.later(Duration::days(15)).await;
+    let m = h.w.look(id).await.messages.remove(0);
+    assert_eq!(
+        (m.status.as_str(), m.rendered.unwrap()["subject"].as_str()),
+        ("sent", Some("Rehearsed"))
+    );
+
+    // Someone edits live; promoting again must not silently discard that.
+    let edit = json!({"graph": graph, "expected_revision": 2});
+    h.ok("PUT", &format!("/v1/journeys/{live_id}/draft"), edit).await;
+    assert_eq!(h.call(ADMIN, "POST", &promote, body.clone()).await.0, 409);
+    let mut body = body;
+    body["overwrite"] = json!(true);
+    assert_eq!(h.ok("POST", &promote, body).await["version"], 2);
+
+    // Another tenant cannot name this sandbox, and a typo never means live.
+    let r = h
+        .request("GET", "/v1/journeys")
+        .bearer_auth("someone-elses-key-123")
+        .header("x-sandbox", &s);
+    assert_eq!(h.send(r).await.0, 404);
+    let r = h
+        .request("GET", "/v1/journeys")
+        .bearer_auth(ADMIN)
+        .header("x-sandbox", "plan");
+    assert_eq!(h.send(r).await.0, 400);
+
+    h.ok("DELETE", &format!("/v1/sandboxes/{s}"), json!({})).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM executions WHERE sandbox")
+        .fetch_one(&h.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(h.w.look(id).await.execution.status, "completed", "live is untouched");
+}
+
+#[sqlx::test]
+async fn a_looping_rehearsal_stops(pool: PgPool) {
+    let w = World::new(pool);
+    let s = sandbox::create(&w.pool, w.tenant, "s", "t").await.unwrap();
+    let staged = World {
+        tenant: s.id,
+        ..w.clone()
+    };
+    let d = json!({"id": "d", "kind": "wait_for_event", "timeout_seconds": 1, "on_timeout": "d",
+        "branches": [{"event_type": "stop", "next": "end"}]});
+    staged.publish("loop", on("go", "d", json!([d, end()]))).await;
+    staged.event("ann", "go", json!({})).await;
+    let r = sandbox::advance(&w.pool, w.tenant, s.id, 30).await.unwrap();
+    assert!(r.reached);
+    let n: i64 = sqlx::query_scalar("SELECT max(step_no)::bigint FROM execution_steps WHERE phase='done'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap_or(0);
+    assert!((25..=31).contains(&n), "{n}");
+}
+
+// ---- API and the two integrations ----
+
+#[sqlx::test]
+async fn keys_roles_and_tenants(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let id = h.ok("POST", "/v1/journeys", json!({"name": "j", "graph": {}})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/v1/journeys/{id}");
+    for (key, method, path, expected) in [
+        ("wrong-key-entirely", "GET", path.as_str(), 401),
+        ("someone-elses-key-123", "GET", path.as_str(), 404),
+        (READER, "GET", path.as_str(), 200),
+        (READER, "POST", "/v1/sandboxes", 403),
+        (INGEST, "GET", path.as_str(), 403),
+        (INGEST, "POST", "/v1/journeys", 403),
+    ] {
+        assert_eq!(
+            h.call(key, method, path, json!({"name": "x"})).await.0,
+            expected,
+            "{key} {method} {path}"
+        );
+    }
+    assert_eq!(h.send(h.request("GET", "/v1/journeys")).await.0, 401);
+    assert_eq!(h.send(h.request("GET", "/healthz")).await.0, 200);
+    let (status, r) = h.call(ADMIN, "POST", &format!("{path}/publish"), json!({})).await;
+    assert_eq!((status, r["issues"][0]["code"].as_str()), (422, Some("invalid_graph")));
+    let r = h.ok("POST", "/v1/journeys/validate", simple("x")).await;
+    assert_eq!(
+        (&r["valid"], &r["issues"][0]["code"]),
+        (&json!(false), &json!("template"))
+    );
+}
+
+#[sqlx::test]
+async fn pyreverseetl_rows(pool: PgPool) {
+    let h = Http::start(pool).await;
+    h.w.publish("j", audience_journey("7")).await;
+    let path = "/v1/sources/pyreverseetl/audience-changes";
+    let row = json!({"id": "1", "tenant_id": h.w.tenant, "audience_id": "7", "profile_id": "c1", "kind": "entered", "created_at": Utc::now()});
+    assert_eq!(
+        h.call(INGEST, "POST", path, row.clone()).await.1["entries"][0]["result"],
+        "entered"
+    );
+    assert_eq!(h.call(INGEST, "POST", path, row.clone()).await.1["result"], "unchanged");
+    let with = |k: &str, v: Value| {
+        let mut r = row.clone();
+        r[k] = v;
+        r
+    };
+    for (bad, status) in [
+        (with("tenant_id", json!(Uuid::new_v4())), 422),
+        (with("profile_id", Value::Null), 422),
+        (with("kind", json!("moved")), 422),
+        (with("created_at", json!("yesterday")), 422),
+        (with("profile_id", json!("undefined")), 202),
+    ] {
+        assert_eq!(h.call(INGEST, "POST", path, bad.clone()).await.0, status, "{bad}");
+    }
+    let seeded = with("profile_id", json!("c2"));
+    assert_eq!(
+        h.call(INGEST, "POST", &format!("{path}?seed=true"), seeded).await.1["result"],
+        "seeded"
+    );
+}
+
+#[sqlx::test]
+async fn pycustomerhub_webhook(pool: PgPool) {
+    let h = Http::start(pool).await;
+    h.w.publish("j", audience_journey("5d6a6a2e-6f0c-4b4a-9c86-0d4a3a1c1a11"))
+        .await;
+    h.w.publish("e", simple("order")).await;
+    let (person, old, now) = (Uuid::new_v4(), Uuid::new_v4(), Utc::now());
+    let t = h.w.tenant;
+    let event = json!({"type": "event.resolved", "tenant_id": t, "profile_id": person, "event": {
+        "event_id": Uuid::new_v4(), "event_type": "order", "timestamp": now, "data": {}, "schema_version": "1.0", "identities": []}});
+    assert_eq!(h.hub(event.clone(), "wrong", now.timestamp()).await.0, 401);
+    assert_eq!(
+        h.hub(event.clone(), HUB_SECRET, now.timestamp() - 301).await.0,
+        401,
+        "replayed later"
+    );
+    assert_eq!(
+        h.hub(event.clone(), HUB_SECRET, now.timestamp()).await.1["entries"][0]["result"],
+        "entered"
+    );
+    assert_eq!(h.hub(event, HUB_SECRET, now.timestamp()).await.1["duplicate"], true);
+    let audience = json!({"type": "audience.entered", "tenant_id": t, "profile_id": old, "audience_id": "5d6a6a2e-6f0c-4b4a-9c86-0d4a3a1c1a11", "occurred_at": now});
+    assert_eq!(
+        h.hub(audience, HUB_SECRET, now.timestamp()).await.1["result"],
+        "changed"
+    );
+    let merged = json!({"type": "profile.merged", "tenant_id": t, "profile_id": person, "merged_profile_id": old});
+    assert_eq!(h.hub(merged, HUB_SECRET, now.timestamp()).await.1["result"], "merged");
+    let erased = json!({"type": "profile.erased", "tenant_id": t, "profile_id": person});
+    assert_eq!(h.hub(erased, HUB_SECRET, now.timestamp()).await.1["executions"], 2);
+    assert_eq!(
+        h.hub(json!({"type": "new.thing"}), HUB_SECRET, now.timestamp()).await.0,
+        422
+    );
+}
+
+// ---- Providers ----
+
+type Seen = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
+type Reply = fn(&str, &Bytes) -> Response;
+
+/// Records requests and answers like the provider would.
+async fn provider(reply: Reply) -> (String, Seen) {
+    let seen = Seen::default();
+    let r = Router::new().fallback(
+        move |State(seen): State<Seen>, uri: Uri, headers: HeaderMap, body: Bytes| async move {
+            let r = reply(uri.path(), &body);
+            seen.lock().unwrap().push((uri.path().into(), headers, body));
+            r
+        },
+    );
+    (serve(r.with_state(seen.clone())).await, seen)
+}
+
+fn outbox(w: &World, push: Option<Push>, email_base: Option<String>) -> Outbox {
+    let mut email = Email::default();
+    email.api_base = email_base;
+    let sender = Arc::new(Senders {
+        pool: w.pool.clone(),
+        push,
+        email,
+        delivery: None,
+    });
+    Outbox {
+        pool: w.pool.clone(),
+        clock: w.clock.clone(),
+        profiles: w.fake.clone(),
+        consent: w.fake.clone(),
+        sender,
+        scope: Scope::Live,
+    }
+}
+
+async fn email_journey(w: &World) {
+    let t = NewTemplate {
+        channel: Channel::Email,
+        subject: Some("Hi {{ profile[\"core/person@1.0\"].first_name }}".into()),
+        body: "<b>{{ event.item }}</b>".into(),
+        text: Some("{{ event.item }}".into()),
+        link: None,
+    };
+    templates::save(&w.pool, w.tenant, "offer", &t, "t", Utc::now())
+        .await
+        .unwrap();
+    let g = on(
+        "go",
+        "m",
+        json!([{"id": "m", "kind": "message", "channel": "email", "template": "offer", "next": "end"}, end()]),
+    );
+    let id = w.journeys().create("mail", &g).await.unwrap().id;
+    w.journeys().publish(id).await.unwrap();
+    *w.fake.profile.lock().unwrap() = json!({"core/contact@1.0": {"email": "ann@example.com"}, "core/person@1.0": {"first_name": "Ann"}, "shop/prefs@1.0": {"token": "t k"}});
+}
+
+#[sqlx::test]
+async fn email_providers(pool: PgPool) {
+    let w = World::new(pool);
+    email_journey(&w).await;
+    std::env::set_var("PYOUTREACH_SECRET_MAIL", "s3cret");
+    let (base, seen) = provider(|path, _| match path {
+        "/v3/mail/send" => (StatusCode::ACCEPTED, [("x-message-id", "sg-1")]).into_response(),
+        "/email" => axum::Json(json!({"MessageID": "pm-1"})).into_response(),
+        _ => axum::Json(json!({"id": "x-1"})).into_response(),
+    })
+    .await;
+    let unsubscribe = "https://shop.example/u?t={{ profile[\"shop/prefs@1.0\"].token | url_encode }}";
+    for (settings, reference, must_contain) in [
+        (
+            json!({"provider": "sendgrid"}),
+            "sg-1",
+            r#""to":[{"email":"ann@example.com"}]"#,
+        ),
+        (
+            json!({"provider": "postmark"}),
+            "pm-1",
+            r#""MessageStream":"broadcast""#,
+        ),
+        (
+            json!({"provider": "mailgun", "domain": "mg.shop.example"}),
+            "x-1",
+            "to=ann%40example.com",
+        ),
+        (json!({"provider": "resend"}), "x-1", r#""to":["ann@example.com"]"#),
+    ] {
+        let mut c = settings.clone();
+        c["from"] = json!("Shop <hi@shop.example>");
+        c["secret_env"] = json!("PYOUTREACH_SECRET_MAIL");
+        c["unsubscribe_url"] = json!(unsubscribe);
+        let c: Config = serde_json::from_value(c).unwrap();
+        esp::save(&w.pool, w.tenant, &c, "t", Utc::now()).await.unwrap();
+        let id = entered(&w.event("ann", "go", json!({"item": "Tea & <cake>"})).await);
+        w.runner().run_due(5).await.unwrap();
+        outbox(&w, None, Some(base.clone())).deliver_due(5).await.unwrap();
+        let m = w.look(id).await.messages.remove(0);
+        assert_eq!(
+            (m.status.as_str(), m.provider_ref.as_deref()),
+            ("sent", Some(reference)),
+            "{settings} {:?}",
+            m.detail
+        );
+        let (_, headers, body) = seen.lock().unwrap().pop().unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains(must_contain), "{body}");
+        assert!(body.contains("Hi Ann") || body.contains("Hi+Ann"), "{body}");
+        assert!(
+            body.contains("List-Unsubscribe") && (body.contains("t%20k") || body.contains("t%2520k")),
+            "{body}"
+        );
+        assert!(
+            body.contains("Tea &amp; &lt;cake&gt;") || body.contains("Tea+%26amp%3B+%26lt%3Bcake%26gt%3B"),
+            "{body}"
+        );
+        let keyed = headers.iter().any(|(_, v)| {
+            v.to_str().unwrap_or("").contains("s3cret") || v.to_str().unwrap_or("").starts_with("Basic ")
+        });
+        assert!(keyed, "the key is sent");
+    }
+
+    // Errors never store the address; bad settings are refused.
+    let (base, _) =
+        provider(|_, _| (StatusCode::BAD_REQUEST, "ann@example.com is on the blocklist").into_response()).await;
+    let id = entered(&w.event("ann", "go", json!({"item": "x"})).await);
+    w.runner().run_due(5).await.unwrap();
+    outbox(&w, None, Some(base)).deliver_due(5).await.unwrap();
+    let m = w.look(id).await.messages.remove(0);
+    let detail = m.detail.unwrap().to_string();
+    assert!(
+        m.status == "failed" && detail.contains("blocklist") && !detail.contains("ann@"),
+        "{detail}"
+    );
+    for bad in [
+        json!({"provider": "resend", "from": "a@b.example", "secret_env": "DATABASE_URL"}),
+        json!({"provider": "resend", "from": "a@b.example", "secret_env": "PYOUTREACH_SECRET_UNSET"}),
+        json!({"provider": "resend", "from": "nobody", "secret_env": "PYOUTREACH_SECRET_MAIL"}),
+        json!({"provider": "smtp", "host": "mail.example", "port": 25, "tls": "none", "from": "a@b.example"}),
+        json!({"provider": "mailgun", "domain": "x/../y", "from": "a@b.example", "secret_env": "PYOUTREACH_SECRET_MAIL"}),
+    ] {
+        let c: Config = serde_json::from_value(bad.clone()).unwrap();
+        assert!(
+            matches!(
+                esp::save(&w.pool, w.tenant, &c, "t", Utc::now()).await,
+                Err(Error::Invalid(_))
+            ),
+            "{bad}"
+        );
+    }
+
+    // No address, or one that would add a second recipient.
+    for address in [
+        json!(null),
+        json!("ann@example.com, eve@example.com"),
+        json!("a@b.example\r\nBcc: eve@example.com"),
+    ] {
+        w.fake.profile.lock().unwrap()["core/contact@1.0"]["email"] = address;
+        let id = entered(&w.event("ann", "go", json!({"item": "x"})).await);
+        w.runner().run_due(5).await.unwrap();
+        outbox(&w, None, None).deliver_due(5).await.unwrap();
+        assert_eq!(w.look(id).await.messages[0].status, "failed");
+    }
+}
+
+#[sqlx::test]
+async fn smtp(pool: PgPool) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let w = World::new(pool);
+    email_journey(&w).await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    // Just enough of a mail server: accepts the first message, rejects the second.
+    let server = tokio::spawn(async move {
+        let mut log = String::new();
+        for accept in [true, false] {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut out) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            out.write_all(b"220 test\r\n").await.unwrap();
+            let mut in_data = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                log += &format!("{line}\n");
+                let reply: &[u8] = match line.as_str() {
+                    "." if in_data => {
+                        in_data = false;
+                        b"250 ok\r\n"
+                    }
+                    _ if in_data => continue,
+                    "DATA" => {
+                        in_data = true;
+                        b"354 go\r\n"
+                    }
+                    "QUIT" => {
+                        out.write_all(b"221 bye\r\n").await.ok();
+                        break;
+                    }
+                    l if l.starts_with("RCPT") && !accept => b"550 no such user\r\n",
+                    _ => b"250 ok\r\n",
+                };
+                out.write_all(reply).await.unwrap();
+            }
+        }
+        log
+    });
+    let c = json!({"provider": "smtp", "host": "127.0.0.1", "port": port, "tls": "none", "from": "Shop <hi@shop.example>",
+        "unsubscribe_url": "https://shop.example/u"});
+    esp::save(&w.pool, w.tenant, &serde_json::from_value(c).unwrap(), "t", Utc::now())
+        .await
+        .unwrap();
+    for status in ["sent", "failed"] {
+        let id = entered(&w.event("ann", "go", json!({"item": "Tea"})).await);
+        w.runner().run_due(5).await.unwrap();
+        outbox(&w, None, None).deliver_due(5).await.unwrap();
+        let m = w.look(id).await.messages.remove(0);
+        assert_eq!(m.status, status, "{:?}", m.detail);
+    }
+    let log = server.await.unwrap();
+    for part in [
+        "RCPT TO:<ann@example.com>",
+        "Subject: Hi Ann",
+        "List-Unsubscribe: <https://shop.example/u>",
+        "text/plain",
+        "<b>Tea</b>",
+    ] {
+        assert!(log.contains(part), "{part} missing from:\n{log}");
+    }
+}
+
+/// A key made for this test only.
+fn rsa_key() -> String {
+    let out = std::process::Command::new("openssl")
+        .args(["genrsa", "2048"])
+        .output()
+        .expect("openssl is installed");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[sqlx::test]
+async fn push_reaches_every_platform_and_reports_back(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let w = &h.w;
+    let t = NewTemplate {
+        channel: Channel::Push,
+        subject: Some("Your cart".into()),
+        body: "{{ event.item }} is waiting".into(),
+        text: None,
+        link: Some("https://shop.example/cart".into()),
+    };
+    templates::save(&w.pool, w.tenant, "nudge", &t, "t", Utc::now())
+        .await
+        .unwrap();
+    let g = on(
+        "cart",
+        "n",
+        json!([
+        {"id": "n", "kind": "message", "channel": "push", "template": "nudge", "next": "w"},
+        {"id": "w", "kind": "wait_for_event", "timeout_seconds": 3600, "on_timeout": "end",
+         "branches": [{"event_type": "push.clicked", "next": "hit"}]},
+        {"id": "hit", "kind": "exit", "reason": "clicked"}, end()]),
+    );
+    let j = w.journeys().create("push", &g).await.unwrap().id;
+    w.journeys().publish(j).await.unwrap();
+
+    // The app's backend gets a token; the SDK registers with it.
+    let person = Uuid::new_v4().to_string();
+    let token = h
+        .ok("POST", "/v1/push/client-tokens", json!({"customer_id": person}))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let browser = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let point = p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&browser.public_key(), false);
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let keys = json!({"p256dh": b64.encode(point.as_bytes()), "auth": b64.encode([7u8; 16])});
+    let device =
+        |body: Value, token: &str| h.send(h.request("PUT", "/v1/client/device").bearer_auth(token).json(&body));
+    let web = json!({"platform": "web", "token": "https://fcm.googleapis.com/fcm/send/x", "keys": keys});
+    assert_eq!(device(web.clone(), &token).await.0, 200);
+    assert_eq!(device(web.clone(), "forged.token").await.0, 401);
+    assert_eq!(
+        device(web.clone(), ADMIN).await.0,
+        401,
+        "an API key is not a client token"
+    );
+    let ssrf = json!({"platform": "web", "token": "https://169.254.169.254/latest", "keys": keys});
+    assert_eq!(device(ssrf, &token).await.0, 422);
+    for (platform, token_value) in [
+        ("android", "good-android"),
+        ("android", "gone-android"),
+        ("ios", "a1b2c3"),
+    ] {
+        assert_eq!(
+            device(json!({"platform": platform, "token": token_value}), &token)
+                .await
+                .0,
+            200
+        );
+    }
+    let preflight = h
+        .request("OPTIONS", "/v1/client/device")
+        .header("origin", "https://shop.example")
+        .header("access-control-request-method", "PUT");
+    assert!(preflight
+        .send()
+        .await
+        .unwrap()
+        .headers()
+        .contains_key("access-control-allow-origin"));
+
+    let (base, seen) = provider(|path, body| match path {
+        "/token" => axum::Json(json!({"access_token": "at", "expires_in": 3600})).into_response(),
+        "/v1/projects/p/messages:send" if String::from_utf8_lossy(body).contains("gone-android") => (
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"details":[{"errorCode":"UNREGISTERED"}]}}"#,
+        )
+            .into_response(),
+        "/v1/projects/p/messages:send" => axum::Json(json!({"name": "fcm-1"})).into_response(),
+        _ => (StatusCode::OK, [("apns-id", "apns-1")]).into_response(),
+    })
+    .await;
+    // The browser's push service is a fixed https host, so point that one device at the fake.
+    sqlx::query("UPDATE devices SET token=$1 WHERE platform='web'")
+        .bind(format!("{base}/web/x"))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let account = json!({"project_id": "p", "client_email": "a@p.example", "private_key": rsa_key(), "token_uri": format!("{base}/token")});
+    let p8 = p256::pkcs8::EncodePrivateKey::to_pkcs8_pem(&browser, Default::default()).unwrap();
+    let sender = || {
+        let mut p = Push::new(w.pool.clone(), CLIENT_SECRET.into());
+        p.web = Some(WebPush::new(&push::new_vapid_keys().0, "mailto:a@shop.example".into()).unwrap());
+        p.fcm = Some(Fcm::new(&account.to_string(), Some(base.clone())).unwrap());
+        p.apns = Some(Apns::new(&p8, "KID".into(), "TEAM".into(), "com.shop.app".into(), base.clone()).unwrap());
+        outbox(w, Some(p), None)
+    };
+    let id = entered(&w.event(&person, "cart", json!({"item": "Tea"})).await);
+    w.runner().run_due(5).await.unwrap();
+    sender().deliver_due(5).await.unwrap();
+    let i = w.look(id).await;
+    assert_eq!(
+        (i.messages[0].status.as_str(), i.messages[0].provider_ref.as_deref()),
+        ("sent", Some("3 device(s)")),
+        "{:?}",
+        i.push
+    );
+    assert_eq!(i.push.iter().filter(|d| d.status == "accepted").count(), 3);
+    assert!(
+        i.push.iter().all(|d| d.displayed_at.is_none()),
+        "accepted is not the same as displayed"
+    );
+
+    let requests = seen.lock().unwrap().clone();
+    let find = |path: &str| {
+        requests
+            .iter()
+            .find(|r| r.0 == path)
+            .unwrap_or_else(|| panic!("no request to {path}"))
+    };
+    let web = find("/web/x");
+    assert!(
+        web.1["authorization"].to_str().unwrap().starts_with("vapid t=") && web.1["content-encoding"] == "aes128gcm"
+    );
+    assert!(
+        !String::from_utf8_lossy(&web.2).contains("Tea"),
+        "the web payload is encrypted"
+    );
+    let ios: Value = serde_json::from_slice(&find("/3/device/a1b2c3").2).unwrap();
+    assert_eq!(
+        ios["aps"]["alert"],
+        json!({"title": "Your cart", "body": "Tea is waiting"})
+    );
+    assert_eq!(find("/3/device/a1b2c3").1["apns-topic"], "com.shop.app");
+    let devices = h.ok("GET", &format!("/v1/customers/{person}/devices"), json!({})).await;
+    assert_eq!(
+        devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| !d["disabled_at"].is_null())
+            .count(),
+        1,
+        "the uninstalled app is dropped"
+    );
+    assert!(!devices.to_string().contains("a1b2c3"), "tokens are not shown");
+
+    // The phone reports that it showed the push, and that it was tapped.
+    w.runner().run_due(5).await.unwrap();
+    let receipt = |kind: &str, r: &Value| {
+        h.send(
+            h.request("POST", "/v1/client/receipts")
+                .json(&json!({"receipt": r, "kind": kind})),
+        )
+    };
+    let proof = &ios["pyoutreach"]["receipt"];
+    assert_eq!(receipt("displayed", proof).await.0, 204);
+    assert_eq!(receipt("clicked", proof).await.0, 204);
+    assert_eq!(receipt("clicked", proof).await.0, 204, "repeats are harmless");
+    assert_eq!(receipt("clicked", &json!("made.up")).await.0, 422);
+    w.settle().await;
+    let i = w.look(id).await;
+    let phone = i.push.iter().find(|d| json!(d.platform) == "ios").unwrap();
+    assert!(phone.displayed_at.is_some() && phone.clicked_at.is_some());
+    assert_eq!(
+        i.execution.exit_reason.as_deref(),
+        Some("clicked"),
+        "a journey can react to a tap"
+    );
+
+    // The next person to sign in on that phone takes it over.
+    let other = h
+        .ok("POST", "/v1/push/client-tokens", json!({"customer_id": Uuid::new_v4()}))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let phone = json!({"platform": "ios", "token": "a1b2c3"});
+    device(phone.clone(), &other).await;
+    let mine = h.ok("GET", &format!("/v1/customers/{person}/devices"), json!({})).await;
+    assert!(!mine.as_array().unwrap().iter().any(|d| d["platform"] == "ios"));
+    assert_eq!(
+        h.send(
+            h.request("DELETE", "/v1/client/device")
+                .bearer_auth(&other)
+                .json(&phone)
+        )
+        .await
+        .0,
+        204
+    );
+
+    // Nobody to reach.
+    let id = entered(&w.event("no-devices", "cart", json!({"item": "Tea"})).await);
+    w.runner().run_due(5).await.unwrap();
+    sender().deliver_due(5).await.unwrap();
+    assert_eq!(w.look(id).await.messages[0].status, "failed");
+}

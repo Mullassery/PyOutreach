@@ -1,0 +1,36 @@
+# Processing declaration (PyPrivacyCore format).
+#
+# This states what the software does with personal data as shipped. Values
+# starting with TODO are decisions for whoever deploys it. A clean validation
+# means the declaration is complete, not that the processing is lawful.
+
+processing_activities:
+  - id: prx_journey_orchestration
+    repository: PyOutreach
+    controller: "TODO(controller): who deploys PyOutreach"
+    description: >-
+      Moves customers through journeys and sends them email, push, SMS and
+      WhatsApp messages. Every message passes one gate just before sending:
+      restrictions, PyConsent records held here, PyCustomerHub's decision and
+      contact limits. Profiles and email addresses are read from PyCustomerHub
+      when needed and not stored, but rendered message content and event data
+      are. PyDSR access, portability, erasure, restriction and objection tasks
+      are handled at POST /v1/dsr/tasks; an erased person is remembered only
+      as a fingerprint.
+    data_categories: [direct_identifier, online_identifier, inferred]
+    data_subject_categories: [customers, prospects]
+    purposes: [marketing_email, personalization]
+    legal_basis: {type: consent}
+    sources: [PyCustomerHub, PyReverseETL]
+    destinations: [email provider, Web Push services, Firebase Cloud Messaging, Apple Push Notification service, webhooks]
+    processors:
+      - {name: "TODO(controller): email provider, Google, Apple, hosting provider", dpa_reference: "TODO(controller)"}
+    retention: {policy: prx_journey_history}
+    international_transfers:
+      possible: true
+      destination: "TODO(controller): depends on the providers configured"
+      mechanism: "TODO(controller)"
+    profiling: {enabled: true}
+    security:
+      access_control: API keys with admin, ingest and read_only roles per tenant
+      encryption_at_rest: "TODO(controller): encrypt the Postgres volume"

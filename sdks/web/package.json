@@ -1,0 +1,10 @@
+{
+  "name": "pyoutreach-web",
+  "version": "0.1.0",
+  "description": "Web push for PyOutreach",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" }, "./service-worker.js": "./service-worker.js" },
+  "files": ["index.js", "index.d.ts", "service-worker.js"],
+  "scripts": { "test": "node --test" }
+}

@@ -1,0 +1,286 @@
+use std::env;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use pyoutreach::api::{router, App};
+use pyoutreach::auth::Keys;
+use pyoutreach::clock::Clock;
+use pyoutreach::esp::Email;
+use pyoutreach::hub::{Hub, WebhookSender};
+use pyoutreach::outbox::Outbox;
+use pyoutreach::push::{new_vapid_keys, Apns, Fcm, Push, Senders, WebPush, WEB_PUSH_HOSTS};
+use pyoutreach::quality;
+use pyoutreach::runner::{Runner, Scope};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use tokio::sync::watch;
+
+const HELP: &str = "PyOutreach: customer journey orchestration on Postgres
+
+Usage: pyoutreach <command>
+
+  serve     Run the API and the workers in one process
+  api       Run only the API
+  worker    Run only the workers (start as many as you need)
+  migrate   Create or update the database tables, then stop
+  vapid-keys  Print a new key pair for web push
+
+Settings (environment variables):
+  DATABASE_URL                     Postgres connection (required)
+  PYOUTREACH_API_KEYS              JSON: {\"<key>\": {\"name\", \"tenant_id\", \"role\"}} (required by the API)
+                                   role: admin, ingest or read_only
+  PYOUTREACH_BIND                  Address to listen on (default 127.0.0.1:8088)
+  PYOUTREACH_HUB_URL               PyCustomerHub address, for profiles and consent
+  PYOUTREACH_HUB_API_KEY           API key for PyCustomerHub
+  PYOUTREACH_HUB_WEBHOOK_SECRET    Secret that signs PyCustomerHub's webhook
+  PYOUTREACH_CONSENT_SECRET        Secret that signs PyConsent's events
+  PYOUTREACH_DSR_SECRET            Secret that signs PyDSR's tasks
+  PYOUTREACH_DELIVERY_URL          Where messages without their own provider are posted
+  PYOUTREACH_DELIVERY_TOKEN        Bearer token for that address
+  PYOUTREACH_DELIVERY_DEDUPLICATES Set to 1 if it honours Idempotency-Key
+  PYOUTREACH_SECRET_<NAME>         Keys that an email provider's settings can refer to
+  PYOUTREACH_CLIENT_SECRET         Turns on push; at least 32 random characters
+  PYOUTREACH_VAPID_PRIVATE_KEY     Web push key, from 'pyoutreach vapid-keys'
+  PYOUTREACH_VAPID_SUBJECT         Your contact, mailto:... or https://...
+  PYOUTREACH_FCM_KEY_FILE          Firebase service account file, for Android
+  PYOUTREACH_APNS_KEY_FILE         Apple .p8 key file, for iOS, with:
+  PYOUTREACH_APNS_KEY_ID, PYOUTREACH_APNS_TEAM_ID, PYOUTREACH_APNS_TOPIC (bundle id)
+  PYOUTREACH_APNS_SANDBOX          Set to 1 for development builds
+  PYOUTREACH_APNS_URL              Another address to use instead of Apple's, for tests
+  PYOUTREACH_POLL_MS               Worker poll interval (default 500)
+  RUST_LOG                         Log level (default info)";
+
+fn var(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let command = env::args().nth(1).unwrap_or_default();
+    let (api, worker) = match command.as_str() {
+        "serve" => (true, true),
+        "api" => (true, false),
+        "worker" => (false, true),
+        "migrate" => (false, false),
+        "vapid-keys" => {
+            let (private, public) = new_vapid_keys();
+            println!("PYOUTREACH_VAPID_PRIVATE_KEY={private}\n# public key, for reference: {public}");
+            return Ok(());
+        }
+        "--version" | "-V" => {
+            println!("pyoutreach {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        "" | "--help" | "-h" | "help" => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        other => anyhow::bail!("unknown command '{other}'\n\n{HELP}"),
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .init();
+
+    // Check settings before touching the database.
+    let database = var("DATABASE_URL").context("set DATABASE_URL")?;
+    let keys = if api {
+        let raw = var("PYOUTREACH_API_KEYS").context("set PYOUTREACH_API_KEYS")?;
+        Some(Keys::parse(&raw).context("PYOUTREACH_API_KEYS is not valid")?)
+    } else {
+        None
+    };
+    let client_secret = var("PYOUTREACH_CLIENT_SECRET");
+    if client_secret.as_ref().is_some_and(|s| s.len() < 32) {
+        anyhow::bail!("PYOUTREACH_CLIENT_SECRET must be at least 32 characters");
+    }
+    let web_push = match var("PYOUTREACH_VAPID_PRIVATE_KEY") {
+        Some(key) => {
+            let subject = var("PYOUTREACH_VAPID_SUBJECT").context("set PYOUTREACH_VAPID_SUBJECT")?;
+            Some(WebPush::new(&key, subject)?)
+        }
+        None => None,
+    };
+    let vapid_public_key = web_push.as_ref().map(WebPush::public_key);
+    let pool = PgPoolOptions::new()
+        .max_connections(20)
+        .connect(&database)
+        .await
+        .context("could not connect to DATABASE_URL")?;
+    pyoutreach::MIGRATIONS.run(&pool).await?;
+    if !api && !worker {
+        println!("database is up to date");
+        return Ok(());
+    }
+
+    let clock = Clock::default();
+    let (stop, stopped) = watch::channel(false);
+    let mut tasks = vec![];
+    if worker {
+        let poll = Duration::from_millis(var("PYOUTREACH_POLL_MS").map_or(Ok(500), |v| v.parse())?);
+        let hub = Arc::new(Hub::new(
+            var("PYOUTREACH_HUB_URL"),
+            var("PYOUTREACH_HUB_API_KEY").unwrap_or_default(),
+        ));
+        let runner = Runner {
+            pool: pool.clone(),
+            clock: clock.clone(),
+            profiles: hub.clone(),
+            scope: Scope::Live,
+        };
+        tasks.push(tokio::spawn(poll_loop(
+            "journeys",
+            50,
+            poll,
+            stopped.clone(),
+            move |n| {
+                let r = runner.clone();
+                async move { r.run_due(n).await }
+            },
+        )));
+        let delivery = var("PYOUTREACH_DELIVERY_URL").map(|url| {
+            let dedup = var("PYOUTREACH_DELIVERY_DEDUPLICATES").as_deref() == Some("1");
+            WebhookSender::new(url, var("PYOUTREACH_DELIVERY_TOKEN"), dedup)
+        });
+        let outbox = Outbox {
+            pool: pool.clone(),
+            clock: clock.clone(),
+            profiles: hub.clone(),
+            consent: hub,
+            sender: Arc::new(Senders {
+                pool: pool.clone(),
+                push: push_platforms(&pool, client_secret.clone(), web_push)?,
+                email: Email::default(),
+                delivery,
+            }),
+            scope: Scope::Live,
+        };
+        tasks.push(tokio::spawn(poll_loop(
+            "messages",
+            20,
+            poll,
+            stopped.clone(),
+            move |n| {
+                let o = outbox.clone();
+                async move { o.deliver_due(n).await }
+            },
+        )));
+        let db = pool.clone();
+        let hourly = Duration::from_secs(3600);
+        tasks.push(tokio::spawn(poll_loop(
+            "cleanup",
+            i64::MAX,
+            hourly,
+            stopped.clone(),
+            move |_| {
+                let db = db.clone();
+                async move { Ok(quality::purge(&db, chrono::Utc::now()).await? as usize) }
+            },
+        )));
+        if var("PYOUTREACH_HUB_URL").is_none() {
+            tracing::warn!("PYOUTREACH_HUB_URL is not set: profile conditions will fail, and messages are held unless a PyConsent record decides");
+        }
+    }
+    if let Some(keys) = keys {
+        let app = App {
+            pool,
+            keys,
+            hub_secret: var("PYOUTREACH_HUB_WEBHOOK_SECRET"),
+            consent_secret: var("PYOUTREACH_CONSENT_SECRET"),
+            dsr_secret: var("PYOUTREACH_DSR_SECRET"),
+            client_secret,
+            push_hosts: WEB_PUSH_HOSTS.iter().map(|h| h.to_string()).collect(),
+            vapid_public_key,
+        };
+        let bind = var("PYOUTREACH_BIND").unwrap_or_else(|| "127.0.0.1:8088".into());
+        let listener = tokio::net::TcpListener::bind(&bind)
+            .await
+            .with_context(|| format!("could not listen on {bind}"))?;
+        tracing::info!("listening on http://{}", listener.local_addr()?);
+        axum::serve(listener, router(app))
+            .with_graceful_shutdown(shutdown())
+            .await?;
+    } else {
+        shutdown().await;
+    }
+    tracing::info!("stopping after current work");
+    stop.send(true).ok();
+    for t in tasks {
+        t.await?;
+    }
+    Ok(())
+}
+
+fn push_platforms(pool: &PgPool, secret: Option<String>, web: Option<WebPush>) -> anyhow::Result<Option<Push>> {
+    let read = |name: &str| -> anyhow::Result<Option<String>> {
+        var(name)
+            .map(|path| std::fs::read_to_string(&path).with_context(|| format!("could not read {name} at {path}")))
+            .transpose()
+    };
+    let need = |name: &str| var(name).with_context(|| format!("set {name}"));
+    let fcm = read("PYOUTREACH_FCM_KEY_FILE")?
+        .map(|f| Fcm::new(&f, None))
+        .transpose()?;
+    let apns = match read("PYOUTREACH_APNS_KEY_FILE")? {
+        None => None,
+        Some(key) => {
+            let sandbox = var("PYOUTREACH_APNS_SANDBOX").as_deref() == Some("1");
+            let apple = if sandbox {
+                "https://api.sandbox.push.apple.com"
+            } else {
+                "https://api.push.apple.com"
+            };
+            let base = var("PYOUTREACH_APNS_URL").unwrap_or_else(|| apple.into());
+            let topic = need("PYOUTREACH_APNS_TOPIC")?;
+            let (key_id, team_id) = (need("PYOUTREACH_APNS_KEY_ID")?, need("PYOUTREACH_APNS_TEAM_ID")?);
+            Some(Apns::new(&key, key_id, team_id, topic, base)?)
+        }
+    };
+    if web.is_none() && fcm.is_none() && apns.is_none() {
+        return Ok(None);
+    }
+    let mut push = Push::new(
+        pool.clone(),
+        secret.context("set PYOUTREACH_CLIENT_SECRET to use push")?,
+    );
+    (push.web, push.fcm, push.apns) = (web, fcm, apns);
+    Ok(Some(push))
+}
+
+async fn poll_loop<F, Fut>(what: &str, batch: i64, poll: Duration, mut stopped: watch::Receiver<bool>, work: F)
+where
+    F: Fn(i64) -> Fut,
+    Fut: Future<Output = pyoutreach::Result<usize>>,
+{
+    while !*stopped.borrow() {
+        let busy = match work(batch).await {
+            Ok(n) => n as i64 == batch,
+            Err(e) => {
+                tracing::error!(error = %e, "{what} worker error");
+                false
+            }
+        };
+        if !busy {
+            tokio::select! {
+                _ = tokio::time::sleep(poll) => {}
+                _ = stopped.changed() => {}
+            }
+        }
+    }
+}
+
+async fn shutdown() {
+    let interrupt = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler can be installed");
+        tokio::select! { _ = interrupt => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    interrupt.await;
+}

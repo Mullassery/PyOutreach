@@ -1,0 +1,402 @@
+//! Data-subject requests from PyDSR (`dsr-task.v1`), restrictions, and the
+//! memory of who was erased.
+//!
+//! `POST /v1/dsr/tasks?tenant_id=` answers with PyDSR's outcomes, like the
+//! other repositories in the stack:
+//!
+//! * `erasure`: everything about the person is deleted, and their id is kept
+//!   as a fingerprint so a late event or a repeated sync is ignored.
+//! * `access`, `portability`: what is held, in `data`.
+//! * `restriction` (Art. 18): journeys stop, nothing is sent, none starts.
+//! * `objection` (Art. 21): no more marketing; transactional messages go on.
+//! * `rectification`: PyOutreach keeps no profile, so PyCustomerHub does it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::intake::{check_id, lock_customer, Intake};
+use crate::{audit, Error, Result, Tx};
+
+#[derive(Debug, Deserialize)]
+pub struct Task {
+    schema: String,
+    task_id: String,
+    request_id: String,
+    request_type: String,
+    subject_id: String,
+    #[serde(default)]
+    identifiers: BTreeMap<String, String>,
+    #[serde(default)]
+    scope: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Answer {
+    pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+fn answer(outcome: &'static str, detail: impl Into<String>) -> Answer {
+    Answer {
+        outcome,
+        detail: Some(detail.into()),
+        data: None,
+    }
+}
+
+fn fingerprint(tenant: Uuid, id: &str) -> String {
+    hex::encode(Sha256::digest(format!("pyoutreach-erased:{tenant}:{id}")))
+}
+
+pub async fn is_erased(db: &mut PgConnection, tenant: Uuid, id: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM erased_customers WHERE tenant_id=$1 AND fingerprint=$2)")
+            .bind(tenant)
+            .bind(fingerprint(tenant, id))
+            .fetch_one(db)
+            .await?,
+    )
+}
+
+pub(crate) async fn remember_erased(tx: &mut Tx<'_>, tenant: Uuid, ids: &[String], now: DateTime<Utc>) -> Result<()> {
+    let prints: Vec<String> = ids.iter().map(|id| fingerprint(tenant, id)).collect();
+    sqlx::query("INSERT INTO erased_customers SELECT $1, f, $3 FROM unnest($2::text[]) f ON CONFLICT DO NOTHING")
+        .bind(tenant)
+        .bind(prints)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// The person came back: accept their data again.
+pub async fn forget_erasure(pool: &PgPool, tenant: Uuid, id: &str, actor: &str, now: DateTime<Utc>) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let n = sqlx::query("DELETE FROM erased_customers WHERE tenant_id=$1 AND fingerprint=$2")
+        .bind(tenant)
+        .bind(fingerprint(tenant, id))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound("erasure"));
+    }
+    audit(
+        &mut tx,
+        now,
+        tenant,
+        actor,
+        "customer.erasure_lifted",
+        "customer",
+        json!({}),
+    )
+    .await?;
+    Ok(tx.commit().await?)
+}
+
+pub async fn restrictions(db: &mut PgConnection, tenant: Uuid, customer: &str) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT scope FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2 ORDER BY scope",
+    )
+    .bind(tenant)
+    .bind(customer)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Scope `all` also ends the customer's journeys. The gate in `outbox` takes
+/// the same customer lock, so nothing is sent after this returns.
+pub async fn restrict(
+    pool: &PgPool,
+    tenant: Uuid,
+    customer: &str,
+    scopes: &[String],
+    request_id: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    check_id("customer_id", customer)?;
+    let (mut tx, customer) = lock_customer(pool, tenant, customer).await?;
+    for scope in scopes {
+        check_id("scope", scope)?;
+        sqlx::query("INSERT INTO processing_restrictions VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
+            .bind(tenant)
+            .bind(&customer)
+            .bind(scope)
+            .bind(request_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if scopes.iter().any(|s| s == "all") {
+        let active = "SELECT id FROM executions WHERE tenant_id=$1 AND customer_id=$2 AND finished_at IS NULL";
+        for sql in [
+            format!("DELETE FROM event_subscriptions WHERE execution_id IN ({active}) AND $3::timestamptz IS NOT NULL"),
+            "UPDATE outbox_messages SET status='suppressed', finished_at=$3, lease_token=NULL, lease_until=NULL,
+                detail='{\"reason\":\"processing_restricted\"}' WHERE tenant_id=$1 AND customer_id=$2 AND status='queued'"
+                .into(),
+            "UPDATE executions SET status='exited', exit_reason='processing_restricted', wake_at=NULL, lease_token=NULL,
+                lease_until=NULL, finished_at=$3, updated_at=$3 WHERE tenant_id=$1 AND customer_id=$2 AND finished_at IS NULL"
+                .into(),
+        ] {
+            sqlx::query(&sql).bind(tenant).bind(&customer).bind(now).execute(&mut *tx).await?;
+        }
+    }
+    Ok(tx.commit().await?)
+}
+
+pub async fn lift(
+    pool: &PgPool,
+    tenant: Uuid,
+    customer: &str,
+    scope: &str,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let (mut tx, customer) = lock_customer(pool, tenant, customer).await?;
+    let n = sqlx::query("DELETE FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2 AND scope=$3")
+        .bind(tenant)
+        .bind(&customer)
+        .bind(scope)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound("restriction"));
+    }
+    audit(
+        &mut tx,
+        now,
+        tenant,
+        actor,
+        "restriction.lift",
+        "customer",
+        json!({"scope": scope}),
+    )
+    .await?;
+    Ok(tx.commit().await?)
+}
+
+/// Consent and restrictions for one customer, for support staff.
+pub async fn overview(pool: &PgPool, tenant: Uuid, customer: &str) -> Result<Value> {
+    let (mut tx, id) = lock_customer(pool, tenant, customer).await?;
+    let consent: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('subject_id', subject_id, 'record', record, 'latest_revision', latest_revision,
+            'needs_reconciliation', needs_reconciliation, 'updated_at', updated_at)
+         FROM consent_state WHERE tenant_id=$1 AND (customer_id=$2 OR (customer_id IS NULL AND subject_id=$2)) ORDER BY subject_id",
+    )
+    .bind(tenant)
+    .bind(&id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut allowed = json!({});
+    for channel in ["email", "sms", "push", "whatsapp"] {
+        let local = crate::consent::check(&mut tx, tenant, &id, channel, "marketing", Utc::now()).await?;
+        allowed[channel] = match local {
+            crate::consent::Local::Allowed => json!("allowed"),
+            crate::consent::Local::NoOpinion => json!("decided_by_pycustomerhub"),
+            crate::consent::Local::Blocked(why) => json!({"blocked": why}),
+            crate::consent::Local::Hold(why) => json!({"held": why}),
+        };
+    }
+    Ok(json!({
+        "customer_id": id, "consent": consent, "marketing": allowed,
+        "restrictions": restrictions(&mut tx, tenant, &id).await?,
+        "erased": is_erased(&mut tx, tenant, customer).await?,
+    }))
+}
+
+pub async fn handle(intake: &Intake, tenant: Uuid, task: &Task) -> Result<Answer> {
+    if task.schema != "dsr-task.v1" {
+        return Err(Error::Invalid("unsupported schema, expected dsr-task.v1".into()));
+    }
+    let now = intake.clock.now();
+    let found = find(&intake.pool, tenant, task).await?;
+    let result = match task.request_type.as_str() {
+        // These two do not depend on finding the person.
+        "rectification" => answer("not_found", "profiles_are_in_pycustomerhub"),
+        "automated_decision_review" => answer("not_found", "no_automated_decisions"),
+        // Never report "not found" for someone who could not be looked up.
+        _ if found.unsearchable => answer("failed", "needs_profile_id"),
+        "erasure" => {
+            let mut deleted = false;
+            for id in &found.ids {
+                deleted |= known(&intake.pool, tenant, id).await?;
+                intake.erase_customer(tenant, id, "pydsr").await?;
+            }
+            let mut tx = intake.pool.begin().await?;
+            sqlx::query("DELETE FROM consent_state WHERE tenant_id=$1 AND subject_id=ANY($2)")
+                .bind(tenant)
+                .bind(&found.subjects)
+                .execute(&mut *tx)
+                .await?;
+            remember_erased(&mut tx, tenant, &found.subjects, now).await?;
+            tx.commit().await?;
+            if deleted {
+                answer("done", "erased")
+            } else {
+                answer("not_found", "tombstoned")
+            }
+        }
+        "access" | "portability" => {
+            let data = export(&intake.pool, tenant, &found.ids).await?;
+            let empty = data
+                .as_object()
+                .is_some_and(|o| o.values().all(|v| v.as_array().is_some_and(Vec::is_empty)));
+            if empty {
+                answer("not_found", "nothing_held")
+            } else {
+                Answer {
+                    outcome: "done",
+                    detail: None,
+                    data: Some(data),
+                }
+            }
+        }
+        // Recorded even for someone not seen yet, so a later sync respects it.
+        kind @ ("restriction" | "objection") => {
+            let scopes = match kind {
+                "restriction" => vec!["all".to_string()],
+                _ if task.scope.is_empty() => vec!["direct_marketing".to_string()],
+                _ => task.scope.clone(),
+            };
+            for id in &found.ids {
+                restrict(&intake.pool, tenant, id, &scopes, &task.request_id, now).await?;
+            }
+            answer("done", format!("{kind}:{}", scopes.join("+")))
+        }
+        _ => answer("failed", "unsupported_request_type"),
+    };
+    sqlx::query(
+        "INSERT INTO dsr_task_log (tenant_id, request_id, task_id, request_type, outcome, detail, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(tenant)
+    .bind(&task.request_id)
+    .bind(&task.task_id)
+    .bind(&task.request_type)
+    .bind(result.outcome)
+    .bind(&result.detail)
+    .bind(now)
+    .execute(&intake.pool)
+    .await?;
+    Ok(result)
+}
+
+struct Found {
+    ids: Vec<String>,
+    subjects: Vec<String>,
+    /// Only identifiers such as an email address were given, which
+    /// PyOutreach does not hold.
+    unsearchable: bool,
+}
+
+async fn find(pool: &PgPool, tenant: Uuid, task: &Task) -> Result<Found> {
+    let given = |names: &[&str]| -> Vec<String> {
+        let values = names.iter().filter_map(|n| task.identifiers.get(*n));
+        values.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
+    };
+    let mut subjects = given(&["subject_id"]);
+    subjects.push(task.subject_id.clone());
+    for id in &subjects {
+        check_id("subject_id", id)?;
+    }
+    let linked: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT customer_id FROM consent_state WHERE tenant_id=$1 AND subject_id=ANY($2) AND customer_id IS NOT NULL",
+    )
+    .bind(tenant)
+    .bind(&subjects)
+    .fetch_all(pool)
+    .await?;
+    let mut ids: BTreeSet<String> = given(&["profile_id", "customer_id"])
+        .into_iter()
+        .chain(linked)
+        .collect();
+    for s in &subjects {
+        let erased = is_erased(&mut *pool.acquire().await?, tenant, s).await?;
+        if erased || known(pool, tenant, s).await? {
+            ids.insert(s.clone());
+        }
+    }
+    let others = task.identifiers.keys().any(|k| k != "subject_id");
+    let unsearchable = ids.is_empty() && others;
+    if ids.is_empty() {
+        // The subject id is all there is to go by, and it may be our id.
+        ids.extend(subjects.iter().cloned());
+    }
+    Ok(Found {
+        ids: ids.into_iter().collect(),
+        subjects,
+        unsearchable,
+    })
+}
+
+const HELD_IN: &[&str] = &[
+    "executions",
+    "event_inbox",
+    "audience_members",
+    "devices",
+    "quarantine",
+    "consent_state",
+    "processing_restrictions",
+    "customer_aliases",
+];
+
+async fn known(pool: &PgPool, tenant: Uuid, id: &str) -> Result<bool> {
+    let any: Vec<String> = HELD_IN
+        .iter()
+        .map(|t| format!("EXISTS (SELECT 1 FROM {t} WHERE tenant_id=$1 AND customer_id=$2)"))
+        .collect();
+    let alias = "EXISTS (SELECT 1 FROM customer_aliases WHERE tenant_id=$1 AND alias_id=$2)";
+    Ok(sqlx::query_scalar(&format!("SELECT {} OR {alias}", any.join(" OR ")))
+        .bind(tenant)
+        .bind(id)
+        .fetch_one(pool)
+        .await?)
+}
+
+async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
+    let mut all: Vec<String> = sqlx::query_scalar(
+        "SELECT customer_id FROM customer_aliases WHERE tenant_id=$1 AND alias_id=ANY($2)
+         UNION SELECT alias_id FROM customer_aliases WHERE tenant_id=$1 AND customer_id=ANY($2)",
+    )
+    .bind(tenant)
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    all.extend_from_slice(ids);
+    let mut out = json!({});
+    for (name, sql) in [
+        ("journeys", "SELECT jsonb_build_object('journey', j.name, 'version', e.version, 'status', e.status, 'started_at', e.created_at,
+            'finished_at', e.finished_at, 'event', e.event, 'variables', e.vars) v
+            FROM executions e JOIN journeys j ON j.id=e.journey_id WHERE e.tenant_id=$1 AND e.customer_id=ANY($2) ORDER BY e.created_at"),
+        ("messages", "SELECT jsonb_build_object('channel', channel, 'purpose', purpose, 'template', template, 'content', rendered,
+            'status', status, 'created_at', created_at, 'finished_at', finished_at) v
+            FROM outbox_messages WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),
+        ("events", "SELECT jsonb_build_object('event_type', event_type, 'occurred_at', occurred_at, 'data', data) v
+            FROM event_inbox WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY seq"),
+        ("unprocessed", "SELECT jsonb_build_object('kind', kind, 'payload', payload, 'received_at', created_at) v
+            FROM quarantine WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),
+        ("audiences", "SELECT jsonb_build_object('audience', a.name, 'member', m.is_member, 'changed_at', m.changed_at) v
+            FROM audience_members m JOIN audiences a USING (tenant_id, audience_id) WHERE m.tenant_id=$1 AND m.customer_id=ANY($2)"),
+        // Device tokens are keys for sending to the device, so they stay out.
+        ("devices", "SELECT jsonb_build_object('platform', platform, 'registered_at', created_at, 'last_seen_at', last_seen_at) v
+            FROM devices WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),
+        ("consent_records", "SELECT record v FROM consent_state WHERE tenant_id=$1 AND record IS NOT NULL
+            AND (customer_id=ANY($2) OR subject_id=ANY($2))"),
+        ("restrictions", "SELECT jsonb_build_object('scope', scope, 'created_at', created_at) v
+            FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=ANY($2)"),
+    ] {
+        let rows: Vec<Value> = sqlx::query_scalar(sql).bind(tenant).bind(&all).fetch_all(pool).await?;
+        out[name] = Value::Array(rows);
+    }
+    Ok(out)
+}

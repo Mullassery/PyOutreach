@@ -1,0 +1,6 @@
+.build/
+DerivedData/
+*.xcodeproj
+Demo/App/Info.plist
+Demo/App/Demo.entitlements
+Demo/Service/Info.plist

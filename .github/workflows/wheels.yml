@@ -1,0 +1,41 @@
+name: Wheels
+# Builds a wheel for each system and installs it there. Nothing is published:
+# the wheels are run artifacts.
+on:
+  push: {tags: ['v*']}
+  pull_request: {paths: [.github/workflows/wheels.yml, pyproject.toml]}
+  workflow_dispatch:
+permissions: {contents: read}
+concurrency: {group: "wheels-${{ github.ref }}", cancel-in-progress: true}
+
+jobs:
+  wheel:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64, manylinux: '2_28'}
+          - {runner: ubuntu-24.04-arm, target: aarch64, manylinux: '2_28'}
+          - {runner: macos-15, target: aarch64-apple-darwin}
+          - {runner: macos-15-intel, target: x86_64-apple-darwin}
+          - {runner: windows-2022, target: x64}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist
+      - uses: actions/upload-artifact@v4
+        with: {name: 'wheel-${{ matrix.target }}-${{ runner.os }}', path: dist}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.9'}
+      - name: Install with pip and uv
+        shell: bash
+        run: |
+          pip install uv dist/*.whl
+          pyoutreach --version
+          python -c "from pyoutreach import Client; print(Client(api_key='k'))"
+          uv tool install dist/*.whl
+          uvx --from dist/*.whl pyoutreach --version

@@ -1,0 +1,409 @@
+//! The only way a message leaves PyOutreach. Every message passes the same
+//! gate immediately before sending: restrictions and PyConsent records held
+//! here, then PyCustomerHub's decision, then contact limits under the
+//! per-customer lock. The strictest answer wins, and no step can go around it.
+//!
+//! A message is marked `sending` before the network call. If the worker dies
+//! or the provider's answer is lost, whether it was delivered is unknown: it
+//! is resent only when the transport deduplicates, and otherwise reported as
+//! `unknown`, never as sent.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::clock::Clock;
+use crate::consent::{self, Local};
+use crate::intake::lock_customer;
+use crate::runner::{ProfileSource, Scope};
+use crate::templates::{self, Data, Rendered};
+use crate::{Result, Tx};
+
+const LEASE_SECONDS: i64 = 60;
+const MAX_ATTEMPTS: i32 = 6;
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Message {
+    /// Stable across retries; transports use it as the idempotency key.
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub customer_id: String,
+    pub execution_id: Uuid,
+    pub node_id: String,
+    pub channel: String,
+    pub purpose: String,
+    pub template: String,
+    pub template_version: Option<i32>,
+    /// What the customer will see.
+    #[sqlx(skip)]
+    pub content: Option<Rendered>,
+    #[serde(skip)]
+    pub context: Value,
+    /// Fetched just before sending and never stored.
+    #[serde(skip)]
+    #[sqlx(skip)]
+    pub profile: Value,
+    #[serde(skip)]
+    attempts: i32,
+    #[serde(skip)]
+    lease_token: Uuid,
+    #[serde(skip)]
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub allowed: bool,
+    /// PyCustomerHub's structured reasons, kept for the operator.
+    pub reasons: Value,
+}
+
+#[async_trait]
+pub trait ConsentSource: Send + Sync {
+    /// An error means "could not find out", and the message is then held.
+    /// `None` means this source is not set up.
+    async fn decide(
+        &self,
+        tenant: Uuid,
+        customer: &str,
+        channel: &str,
+        purpose: &str,
+    ) -> anyhow::Result<Option<Decision>>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SendError {
+    /// The provider refused this message; retrying will not help.
+    #[error("rejected: {0}")]
+    Rejected(String),
+    /// Certainly not accepted, e.g. connection refused or rate limited.
+    #[error("not accepted: {0}")]
+    NotAccepted(String),
+    /// It may or may not have been accepted, e.g. a timeout.
+    #[error("no answer: {0}")]
+    NoAnswer(String),
+}
+
+#[async_trait]
+pub trait ChannelSender: Send + Sync {
+    async fn send(&self, message: &Message) -> Result<Option<String>, SendError>;
+    /// Whether sending the same message id twice delivers it only once.
+    fn deduplicates(&self, channel: &str) -> bool;
+}
+
+enum RenderError {
+    Retry(String),
+    Failed(Value),
+}
+
+#[derive(Clone)]
+pub struct Outbox {
+    pub pool: PgPool,
+    pub clock: Clock,
+    pub profiles: Arc<dyn ProfileSource>,
+    pub consent: Arc<dyn ConsentSource>,
+    pub scope: Scope,
+    pub sender: Arc<dyn ChannelSender>,
+}
+
+impl Outbox {
+    pub async fn deliver_due(&self, limit: i64) -> Result<usize> {
+        self.recover().await?;
+        let now = self.clock.now();
+        let messages: Vec<Message> = sqlx::query_as(
+            "UPDATE outbox_messages SET lease_token=gen_random_uuid(), lease_until=$2
+             WHERE id IN (SELECT id FROM outbox_messages o WHERE status='queued' AND next_attempt_at <= $1
+                AND (lease_until IS NULL OR lease_until < $1)
+                AND sandbox = ($4::uuid IS NOT NULL) AND ($4::uuid IS NULL OR tenant_id = $4)
+                -- In order per journey run and channel: a later message never overtakes.
+                AND NOT EXISTS (SELECT 1 FROM outbox_messages b WHERE b.execution_id=o.execution_id AND b.channel=o.channel
+                    AND b.step_no < o.step_no AND b.status IN ('queued','sending'))
+                ORDER BY next_attempt_at LIMIT $3 FOR UPDATE SKIP LOCKED)
+             RETURNING id, tenant_id, customer_id, execution_id, node_id, channel, purpose, template, template_version, context, attempts, lease_token, expires_at",
+        )
+        .bind(now)
+        .bind(now + Duration::seconds(LEASE_SECONDS))
+        .bind(limit)
+        .bind(self.scope.sandbox())
+        .fetch_all(&self.pool)
+        .await?;
+        let n = messages.len();
+        let tasks: Vec<_> = messages
+            .into_iter()
+            .map(|m| {
+                let outbox = self.clone();
+                tokio::spawn(async move {
+                    let id = m.id;
+                    if let Err(e) = outbox.deliver(m).await {
+                        tracing::error!(message = %id, error = %e, "delivery bookkeeping failed");
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            if let Err(e) = t.await {
+                tracing::error!(error = %e, "delivery task crashed");
+            }
+        }
+        Ok(n)
+    }
+
+    /// Messages whose worker vanished after `sending` was recorded.
+    async fn recover(&self) -> Result<()> {
+        let now = self.clock.now();
+        let repeatable: Vec<&str> = ["email", "sms", "push", "whatsapp"]
+            .into_iter()
+            .filter(|c| self.sender.deduplicates(c))
+            .collect();
+        for sql in [
+            "UPDATE outbox_messages SET status='queued', lease_token=NULL, lease_until=NULL, next_attempt_at=$1
+             WHERE channel=ANY($2)",
+            "UPDATE outbox_messages SET status='unknown', lease_token=NULL, lease_until=NULL, finished_at=$1,
+                detail='{\"reason\":\"interrupted_while_sending\"}' WHERE channel<>ALL($2)",
+        ] {
+            sqlx::query(&format!(
+                "{sql} AND status='sending' AND lease_until < $1
+                 AND sandbox = ($3::uuid IS NOT NULL) AND ($3::uuid IS NULL OR tenant_id = $3)"
+            ))
+            .bind(now)
+            .bind(&repeatable)
+            .bind(self.scope.sandbox())
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn deliver(&self, mut m: Message) -> Result<()> {
+        if self.clock.now() >= m.expires_at {
+            return self
+                .finish(&m, "expired", json!({"reason": "too_old_to_send"}), None)
+                .await;
+        }
+        let local = self.local_consent(&mut *self.pool.acquire().await?, &m).await?;
+        let asked = match &local {
+            Local::Blocked(why) => Ok(Some(Decision {
+                allowed: false,
+                reasons: why.clone(),
+            })),
+            Local::Hold(why) => Err(anyhow::anyhow!("{why}")),
+            _ => {
+                self.consent
+                    .decide(m.tenant_id, &m.customer_id, &m.channel, &m.purpose)
+                    .await
+            }
+        };
+        let decision = match asked {
+            Ok(None) if local == Local::NoOpinion => Err(anyhow::anyhow!(
+                "no consent record, and PyCustomerHub is not configured"
+            )),
+            other => other,
+        };
+        match decision {
+            Err(e) => {
+                let detail = json!({"reason": "consent_unavailable", "error": format!("{e:#}")});
+                return self.requeue(&m, detail, Duration::seconds(60)).await;
+            }
+            Ok(Some(d)) if !d.allowed => {
+                return self
+                    .finish(
+                        &m,
+                        "suppressed",
+                        json!({"reason": "consent", "detail": d.reasons}),
+                        None,
+                    )
+                    .await
+            }
+            Ok(_) => {}
+        }
+        match self.render(&m).await? {
+            Ok((content, profile)) => {
+                m.content = Some(content);
+                m.profile = profile;
+            }
+            Err(RenderError::Retry(e)) => {
+                let detail = json!({"reason": "profile_unavailable", "error": e});
+                return self.requeue(&m, detail, Duration::seconds(60)).await;
+            }
+            Err(RenderError::Failed(detail)) => return self.finish(&m, "failed", detail, None).await,
+        }
+        if !self.reserve(&m).await? {
+            return Ok(());
+        }
+        match self.sender.send(&m).await {
+            Ok(reference) => self.finish(&m, "sent", json!({}), reference).await,
+            Err(SendError::Rejected(e)) => {
+                self.finish(&m, "failed", json!({"reason": "rejected", "error": e}), None)
+                    .await
+            }
+            Err(SendError::NoAnswer(e)) if !self.sender.deduplicates(&m.channel) => {
+                self.finish(&m, "unknown", json!({"reason": "no_answer", "error": e}), None)
+                    .await
+            }
+            Err(e) if m.attempts + 1 >= MAX_ATTEMPTS => {
+                self.finish(&m, "failed", json!({"reason": "gave_up", "error": e.to_string()}), None)
+                    .await
+            }
+            Err(e) => {
+                let delay = Duration::seconds(10 * (1 << m.attempts.clamp(0, 8)));
+                self.requeue(&m, json!({"reason": "retrying", "error": e.to_string()}), delay)
+                    .await
+            }
+        }
+    }
+
+    async fn local_consent(&self, db: &mut PgConnection, m: &Message) -> Result<Local> {
+        consent::check(
+            db,
+            m.tenant_id,
+            &m.customer_id,
+            &m.channel,
+            &m.purpose,
+            self.clock.now(),
+        )
+        .await
+    }
+
+    async fn render(&self, m: &Message) -> Result<Result<(Rendered, Value), RenderError>> {
+        let template = match templates::get(&self.pool, m.tenant_id, &m.template, m.template_version).await {
+            Ok(t) => t,
+            Err(crate::Error::NotFound(_)) => {
+                return Ok(Err(RenderError::Failed(json!({"reason": "template_missing"}))));
+            }
+            Err(e) => return Err(e),
+        };
+        // An email also needs the address, which only PyCustomerHub has.
+        let template = template.content;
+        let profile = if m.channel == "email" || template.needs_profile() {
+            match self.profiles.profile(m.tenant_id, &m.customer_id).await {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(RenderError::Retry(format!("{e:#}")))),
+            }
+        } else {
+            Value::Null
+        };
+        let data = Data {
+            customer_id: &m.customer_id,
+            profile: &profile,
+            event: m.context.pointer("/event/data").unwrap_or(&Value::Null),
+            vars: m.context.get("vars").unwrap_or(&Value::Null),
+        };
+        Ok(match template.render(&data) {
+            Ok(content) => Ok((content, profile)),
+            Err(e) => Err(RenderError::Failed(json!({"reason": "cannot_render", "error": e}))),
+        })
+    }
+
+    /// Checks contact limits and marks the message `sending`, atomically for
+    /// this customer, so parallel journeys cannot both take the last slot.
+    async fn reserve(&self, m: &Message) -> Result<bool> {
+        let (mut tx, customer) = lock_customer(&self.pool, m.tenant_id, &m.customer_id).await?;
+        let now = self.clock.now();
+        let still_ours: Option<String> = sqlx::query_scalar(
+            "SELECT customer_id FROM outbox_messages WHERE id=$1 AND lease_token=$2 AND status='queued' FOR UPDATE",
+        )
+        .bind(m.id)
+        .bind(m.lease_token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if still_ours.as_deref() != Some(m.customer_id.as_str()) || customer != m.customer_id {
+            return Ok(false);
+        }
+        // Asked again under the lock: a withdrawal or restriction that came in
+        // while this message was being prepared still stops it.
+        match self.local_consent(&mut tx, m).await? {
+            Local::Blocked(why) => {
+                self.suppress(&mut tx, m, json!({"reason": "consent", "detail": why}))
+                    .await?;
+                tx.commit().await?;
+                return Ok(false);
+            }
+            // Tried again when this worker's lease runs out.
+            Local::Hold(_) => return Ok(false),
+            _ => {}
+        }
+        // Messages that may have reached the customer count as sent.
+        // Transactional ones are neither limited nor counted.
+        let hit: Option<(Uuid, i32, i64)> = sqlx::query_as(
+            "SELECT l.id, l.max_messages, l.window_seconds FROM contact_limits l
+             WHERE l.tenant_id=$1 AND $6='marketing' AND (l.channel IS NULL OR l.channel=$3)
+               AND l.max_messages <= (SELECT count(*) FROM outbox_messages o
+                    WHERE o.tenant_id=$1 AND o.customer_id=$2 AND o.id<>$5 AND o.purpose='marketing'
+                      AND (l.channel IS NULL OR o.channel=l.channel)
+                      AND o.status IN ('sending','sent','unknown')
+                      AND o.reserved_at > $4 - make_interval(secs => l.window_seconds::double precision))
+             ORDER BY l.created_at LIMIT 1",
+        )
+        .bind(m.tenant_id)
+        .bind(&customer)
+        .bind(&m.channel)
+        .bind(now)
+        .bind(m.id)
+        .bind(&m.purpose)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((limit, max, window)) = hit {
+            let detail =
+                json!({"reason": "contact_limit", "limit_id": limit, "max_messages": max, "window_seconds": window});
+            self.suppress(&mut tx, m, detail).await?;
+            tx.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query("UPDATE outbox_messages SET status='sending', reserved_at=$2, attempts=attempts+1, lease_until=$3, rendered=$4 WHERE id=$1")
+            .bind(m.id)
+            .bind(now)
+            .bind(now + Duration::seconds(LEASE_SECONDS))
+            .bind(json!(m.content))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn suppress(&self, tx: &mut Tx<'_>, m: &Message, detail: Value) -> Result<()> {
+        sqlx::query(
+            "UPDATE outbox_messages SET status='suppressed', detail=$2, finished_at=$3, lease_token=NULL, lease_until=NULL WHERE id=$1",
+        )
+        .bind(m.id)
+        .bind(detail)
+        .bind(self.clock.now())
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn finish(&self, m: &Message, status: &str, detail: Value, reference: Option<String>) -> Result<()> {
+        sqlx::query(
+            "UPDATE outbox_messages SET status=$3, detail=$4, provider_ref=$5, finished_at=$6, lease_token=NULL, lease_until=NULL
+             WHERE id=$1 AND lease_token=$2",
+        )
+        .bind(m.id)
+        .bind(m.lease_token)
+        .bind(status)
+        .bind(detail)
+        .bind(reference)
+        .bind(self.clock.now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn requeue(&self, m: &Message, detail: Value, delay: Duration) -> Result<()> {
+        sqlx::query(
+            "UPDATE outbox_messages SET status='queued', detail=$3, next_attempt_at=$4, lease_token=NULL, lease_until=NULL
+             WHERE id=$1 AND lease_token=$2",
+        )
+        .bind(m.id)
+        .bind(m.lease_token)
+        .bind(detail)
+        .bind(self.clock.now() + delay)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
