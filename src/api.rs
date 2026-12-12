@@ -120,6 +120,8 @@ pub fn router(app: App) -> Router {
         .route("/v1/journeys/:id/duplicate", post(duplicate))
         .route("/v1/journeys/:id/versions", get(versions))
         .route("/v1/journeys/:id/trigger", post(trigger))
+        .route("/v1/journeys/:id/hook", post(new_hook).delete(remove_hook))
+        .route("/v1/journeys/:id/schedule", get(get_schedule))
         .route("/v1/executions", get(list_executions))
         .route("/v1/executions/:id", get(inspect))
         .route("/v1/executions/:id/:action", post(control))
@@ -209,6 +211,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/webhooks/pyconsent", post(pyconsent))
         .route("/v1/dsr/tasks", post(dsr_task))
         // Signed links in email.
+        .route("/v1/hooks/:token", post(hooked))
         .route("/v1/t/c/:token", get(clicked))
         .route("/v1/t/o/:token", get(opened))
         .route("/v1/t/u/:token", get(unsubscribe_page).post(unsubscribe))
@@ -305,6 +308,37 @@ async fn trigger(
         .trigger(c.tenant_id, id, &b.customer_id, &b.entry_key, b.vars)
         .await?;
     Ok(Json(entry).into_response())
+}
+
+/// A new secret address for the journey; the old one stops working.
+async fn new_hook(State(app): State<App>, c: Caller, Path(id): Path<Uuid>) -> Result<Response, Error> {
+    let token = crate::schedules::new_hook(&app.pool, c.tenant_id, id, &c.name, c.clock().now()).await?;
+    let body = json!({"path": format!("/v1/hooks/{token}"), "token": token,
+        "note": "keep this secret: anyone with it can start the journey. It is not shown again."});
+    Ok((axum::http::StatusCode::CREATED, Json(body)).into_response())
+}
+async fn remove_hook(State(app): State<App>, c: Caller, Path(id): Path<Uuid>) -> Result<Response, Error> {
+    if !crate::schedules::remove_hook(&app.pool, c.tenant_id, id, &c.name, c.clock().now()).await? {
+        return Err(Error::NotFound("hook"));
+    }
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+async fn get_schedule(State(app): State<App>, c: Caller, Path(id): Path<Uuid>) -> Result<Response, Error> {
+    let s = crate::schedules::get(&app.pool, c.tenant_id, id)
+        .await?
+        .ok_or(Error::NotFound("schedule"))?;
+    Ok(Json(s).into_response())
+}
+/// Another system starts a journey by posting to its secret address.
+async fn hooked(
+    State(app): State<App>,
+    Path(token): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, Error> {
+    let key = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    let entry = crate::schedules::hooked(&app.intake_at(Clock::default()), &token, body, key).await?;
+    Ok((axum::http::StatusCode::ACCEPTED, Json(entry)).into_response())
 }
 
 async fn list_executions(State(app): State<App>, c: Caller, Query(f): Query<Filter>) -> Result<Response, Error> {

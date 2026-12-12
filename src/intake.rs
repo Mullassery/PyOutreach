@@ -253,6 +253,21 @@ impl Intake {
         let mut entries = vec![];
         for (journey_id, version, raw) in published {
             let graph = stored_graph(raw)?;
+            if let Trigger::JourneyFinished {
+                journey_id: after,
+                status,
+            } = &graph.trigger
+            {
+                let finished = event.data.get("journey_id").and_then(Value::as_str);
+                let how = event.data.get("status").and_then(Value::as_str);
+                // Never by its own finish, which would start it over and over.
+                if finished != Some(after.to_string().as_str())
+                    || *after == journey_id
+                    || status.as_deref().is_some_and(|s| Some(s) != how)
+                {
+                    continue;
+                }
+            }
             if let Trigger::Event { condition: Some(c), .. } = &graph.trigger {
                 let mut mentioned = Default::default();
                 c.audiences(&mut mentioned);
@@ -324,8 +339,33 @@ impl Intake {
         entry_key: &str,
         vars: Value,
     ) -> Result<Entry> {
-        check_id("customer_id", customer_id)?;
         check_id("entry_key", entry_key)?;
+        self.start(
+            tenant,
+            journey_id,
+            customer_id,
+            "api",
+            &format!("api:{entry_key}"),
+            None,
+            vars,
+        )
+        .await
+    }
+
+    /// Starts one journey for one customer, from any route that names the
+    /// journey: the API, its own webhook, or its schedule.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(
+        &self,
+        tenant: Uuid,
+        journey_id: Uuid,
+        customer_id: &str,
+        source: &str,
+        entry_key: &str,
+        event: Option<Value>,
+        vars: Value,
+    ) -> Result<Entry> {
+        check_id("customer_id", customer_id)?;
         if !vars.is_object() {
             return Err(Error::Invalid("vars must be an object".into()));
         }
@@ -354,10 +394,10 @@ impl Intake {
                 version,
                 graph: &graph,
                 customer: &customer,
-                source: "api",
-                entry_key: &format!("api:{entry_key}"),
+                source,
+                entry_key,
                 instance_key: "",
-                event: None,
+                event,
                 vars,
                 batch_id: None,
                 released: false,
@@ -643,6 +683,7 @@ impl Intake {
             "DELETE FROM customers WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM channel_permissions WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM topic_choices WHERE tenant_id=$1 AND customer_id=$2",
+            "DELETE FROM journey_signals WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM quarantine WHERE tenant_id=$1 AND (customer_id=$2 OR customer_id IN
                 (SELECT alias_id FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2))",
             "DELETE FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2",

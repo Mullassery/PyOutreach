@@ -1,6 +1,14 @@
 # API
 
-Send `Authorization: Bearer <key>`. Keys have at least 16 characters. Each key belongs to one tenant and has a role: `admin` (everything), `ingest` (only sends events and audience changes) or `read_only` (only `GET`). Errors are `{"error": "..."}`. Times are RFC 3339.
+Send `Authorization: Bearer <key>`. Keys have at least 16 characters. Each key belongs to one tenant and has a role:
+
+| Role | May |
+|---|---|
+| `admin` | Everything |
+| `ingest` | Send events, audience changes, products and customers' topic choices |
+| `designer` | Read everything, and build emails in the Email Studio. Brands, approving and publishing stay with admins |
+| `read_only` | Only `GET` |
+ Errors are `{"error": "..."}`. Times are RFC 3339.
 
 To work inside a sandbox, add `X-Sandbox: <id>` or `?sandbox=<id>` to any call.
 
@@ -16,6 +24,9 @@ To work inside a sandbox, add `X-Sandbox: <id>` or `?sandbox=<id>` to any call.
 | `POST /v1/journeys/:id/duplicate` | `{"name"}` |
 | `GET /v1/journeys/:id/versions` | Published versions, which never change |
 | `POST /v1/journeys/:id/trigger` | `{"customer_id", "entry_key", "vars"}`. The same `entry_key` enters once |
+| `POST`, `DELETE /v1/journeys/:id/hook` | Make, or remove, the journey's own secret address. Making a new one stops the old one |
+| `GET /v1/journeys/:id/schedule` | For a scheduled journey: `next_run_at`, a run under way, `last_run_at`, and how many it has `entered` |
+| `POST /v1/hooks/:token` | No key: the secret is in the address. Starts the journey for the customer named in the JSON body. Send `Idempotency-Key` so a retry enters once; without it, the same body twice enters once |
 
 ### The graph
 
@@ -34,18 +45,53 @@ To work inside a sandbox, add `X-Sandbox: <id>` or `?sandbox=<id>` to any call.
 | `event` | `event_type`, and optionally a `condition`. With `key`, each value in the event gets its own run, and waits only react to events with the same value |
 | `audience_entered` | `audience_id` |
 | `api` | Only the trigger call |
+| `webhook` | Any system posting to the journey's address. `customer_path` says where the customer's id is in the body, by default `["customer_id"]`. The body is the journey's `event` |
+| `schedule` | `audience_id`, or `"everyone": true` for every customer kept here. `start` is the first run; `every` and `unit` (`hours`, `days`, `weeks`, `months`) repeat it, at most hourly, until `until` |
+| `journey_finished` | `journey_id`, and optionally `status`: `completed`, `exited` or `failed`. Starts when a customer finishes that journey |
+
+A schedule starts everyone in pages of 500, and runs missed while the server was down become one run. `everyone` means the customers kept in PyOutreach: with PyCustomerHub, use an audience. Journeys that start one another as they finish stop after 20 in a row.
 
 `reentry.mode` is `once`, `after_exit` (the default) or `always`. Entries beyond `entry_limit` are held in quarantine for review.
 
 | Node `kind` | Fields |
 |---|---|
-| `delay` | `seconds`, `next` |
+| `delay` | A wait (below), `next` |
 | `condition` | `condition`, `if_true`, `if_false` |
 | `split` | `branches: [{"weight", "next"}]`. A customer always takes the same branch |
 | `wait_for_event` | `branches: [{"event_type", "condition"?, "next"}]`, `timeout_seconds`, `on_timeout` |
-| `message` | `channel` (`email`, `push`, `sms`, `whatsapp`), `template`, `purpose`, `next` |
+| `message` | `channel` (`email`, `push`, `sms`, `whatsapp`), `template`, `purpose`, `topic`, `next`. To go on only once it got somewhere: `wait_for`, `within`, `on_timeout` (below) |
+| `digest` | `event_type`, `window` (a wait), `max` (default 100), `next`. Collects the customer's events of that type, then goes on once with them in `vars.digest` |
+| `webhook` | `url`, `method` (`POST`, `PUT`, `PATCH`), `headers`, `body`, `signing_secret`, `save_as`, `on_failure`, `next` |
 | `end` | |
 | `exit` | `reason` |
+
+#### Time between steps
+
+Any step can have a `wait`, which passes before it runs. A `delay` step is a wait on its own. A wait is one of:
+
+```json
+{"amount": 2, "unit": "days"}
+{"amount": 1, "unit": "days", "at": "09:00", "weekdays": ["mon", "tue", "wed", "thu", "fri"]}
+{"until": "event.appointment_at", "offset": -1, "unit": "days"}
+{"until": "customer.renewal_date", "offset": -7, "unit": "days", "at": "10:00", "timezone": "Europe/Berlin"}
+```
+
+`unit` is `minutes`, `hours`, `days`, `weeks` or `months`; `seconds` also works. `at` and `weekdays` are in the customer's time zone, from `timezone` in their profile, then the wait's `timezone`, then UTC. `until` names a time in `event.`, `customer.` or `vars.`; when it is empty or not a time, the step goes on at once and its history says why. A wait is at most 400 days.
+
+#### Going on once a message got somewhere
+
+```json
+{"id": "invite", "kind": "message", "channel": "email", "template": "invite",
+ "wait_for": "opened", "within": {"amount": 3, "unit": "days"}, "on_timeout": "reminder", "next": "thanks"}
+```
+
+`wait_for` is `sent`, `delivered`, `opened` or `clicked`. A click counts as an open, and either as delivery. A message that is not sent at all (no consent, a restriction, a limit, an error) takes `on_timeout` at once. `delivered` needs your provider's delivery reports, sent as `email.delivered` events with the `message_id`.
+
+#### Calling another system
+
+`url`, header values and strings in `body` may use Liquid, with `customer`, `event`, `vars` and `journey`. Without a `body`, the customer id, event and variables are sent. Each call carries `Idempotency-Key: <execution>:<step>`, the same on a retry. With `signing_secret: "CRM"`, the body is signed with `PYOUTREACH_SECRET_CRM` in `X-PyOutreach-Signature: t=<unix time>,v1=<hex HMAC-SHA256 of "t.body">`.
+
+A JSON answer of up to 64 KB is kept in `vars.<save_as>`, for conditions and templates after it. Timeouts (15 seconds), 408, 429 and 5xx are retried with backoff; other answers, and running out of retries, take `on_failure`, or fail the run without it. Only public addresses are called, unless `PYOUTREACH_PRIVATE_WEBHOOKS=1`. A customer with an `all` or `third_party_sharing` restriction is not sent, and takes `on_failure` (or `next`).
 
 A message's `purpose` is `marketing` (the default) or `transactional`. Transactional messages, such as receipts, need no marketing consent and do not count against contact limits. **Marking marketing as transactional sends it to people who refused it.**
 
@@ -88,7 +134,7 @@ The `event_id` is a UUID, and sending it twice has no further effect. The reply'
 | | |
 |---|---|
 | `PUT /v1/event-contracts/:type` | `{"fields": [{"path": ["total"], "type": "number", "required": true, "min": 0}]}`. Anything else is quarantined |
-| `GET`, `PUT /v1/settings` | `unknown_events` (`accept` or `quarantine`), `max_event_age_seconds`, `require_sandbox` |
+| `GET`, `PUT /v1/settings` | `unknown_events` (`accept` or `quarantine`), `max_event_age_seconds`, `require_sandbox`, `quiet_hours` (`{"start": "21:00", "end": "08:00", "timezone", "timezone_path"}`), `require_email_approval`, `test_recipients` (addresses or `@domain`) |
 | `GET /v1/quarantine` | Held items, kept for 30 days |
 | `POST /v1/quarantine/:id/release` | `{"payload": <corrected>, "force": false}` |
 | `POST /v1/quarantine/:id/discard` | |
@@ -119,6 +165,57 @@ Publishing a journey fixes the template versions it uses. Editing a template lat
 
 Templates are Liquid with `profile`, `event`, `vars` and `customer_id`. A value that is missing and has no `| default:` stops the message. Guard a list that may be absent with `{% if event.items %}`. In an email body, values are HTML-escaped.
 
+## The Email Studio
+
+The editor is at `/studio` on the server. Everything it does is also an API call.
+
+| | |
+|---|---|
+| `GET /v1/studio/schema` | Blocks, their settings, starters and the default brand |
+| `GET /v1/studio/fields` | Fields to personalise with, from contracts and recent data |
+| `GET`, `POST /v1/studio/emails` | List, or create `{"key", "name", "starter"?, "copy_of"?, "template"?, "design"?, "brand"?}` |
+| `GET`, `PUT /v1/studio/emails/:key` | `PUT {"design", "expected_revision"}`. Locked sections stay as they were for designers |
+| `GET /v1/studio/emails/:key/versions` | Published versions |
+| `GET /v1/studio/emails/:key/translation` | Text to translate, by block |
+| `POST /v1/studio/emails/:key/:action` | `check`, `check-links`, `preview`, `test`, `submit`, `approve`, `reject` (with a note), `publish` (`{"target": "live"}`), `keep-variant`, `archive`, `unarchive`, `restore` |
+| `POST /v1/studio/render`, `/convert` | Render a design without saving it, or turn HTML into one |
+| `GET /v1/studio/brands`, `PUT`, `DELETE /:key` | Colours, fonts, logo, header and footer. A brand in use cannot be removed |
+| `GET /v1/studio/components`, `GET`, `PUT /:key`, `/versions`, `/usage`, `POST /roll-out` | Shared sections. Each save is a new version; `roll-out` moves emails onto it |
+| `GET`, `POST /v1/studio/assets`, `DELETE /:id` | Images, up to 5 MB, checked by content. Served at `/v1/media/:id/:name` |
+| `GET`, `PUT /v1/products`, `DELETE /:id` | The catalogue for product blocks |
+
+Approval, when `require_email_approval` is on, needs someone other than the submitter. Publishing makes an ordinary template version, so journeys use studio emails like any other. Test sends go only to `test_recipients`, at most 5 at a time, and never from a sandbox. Variants are chosen per customer, the same every time; the `experiment` report says which wins.
+
+## Topics and preferences
+
+| | |
+|---|---|
+| `GET /v1/topics`, `PUT`, `DELETE /v1/topics/:key` | `{"name", "description", "opt_in"}`. Delete retires it. An opt-in topic cannot become opt-out |
+| `GET`, `PUT /v1/customers/:id/preferences` | `{"channels": {"email": false}, "topics": {"news": true}}` |
+
+A marketing message with a `topic` goes only to customers who have not declined it, and for an opt-in topic only to those who chose it. Every email can link to a preference page for its customer, at `/v1/t/p/:token`.
+
+## Customers
+
+Without PyCustomerHub, PyOutreach keeps its own customers.
+
+| | |
+|---|---|
+| `GET`, `PATCH /v1/customers/:id` | `{"profile": {...}, "changed_at", "marketing": {"email": true}, "source", "decided_at"}`. Profile keys merge; `null` removes one. An older change than the last is ignored |
+| `DELETE /v1/customers/:id` | Erase, as below |
+
+With PyCustomerHub set, profiles come from it, and only marketing answers can be changed here.
+
+## Analytics
+
+| | |
+|---|---|
+| `POST /v1/analytics/events` | Website and app events, with an anonymous id until the person is known |
+| `GET /v1/analytics/goals`, `PUT`, `DELETE /:key` | `{"name", "event", "match", "unique_by", "revenue_path", "revenue_scale", "currency_path"}` |
+| `GET /v1/analytics/:report` | `overview`, `funnel`, `paths`, `cohorts`, `retention`, `velocity`, `attribution`, `journeys`, `steps`, `lift`, `overlap`, `frequency`, `experiment` |
+
+Reports take `goal`, `from`, `to` (90 days by default), `by` (up to three dimensions), `where`, `journey_id`, `version`, `template`, and their own options: `steps` for funnels, `touch`, `lookback_days`, `half_life_days` and `weights` for attribution, `window_days` and `start` for cohorts. `lift` compares a journey's holdout with the rest. Differences come with a confidence interval, and none is called a winner below the minimum sample.
+
 ## Sandboxes
 
 | | |
@@ -143,7 +240,7 @@ Nothing in a sandbox reaches a real customer or provider. Promotion needs a fini
 | `GET /v1/customers/:id/privacy` | Consent records, restrictions, and what may be sent by channel |
 | `PUT /v1/customers/:id/consent` | A PyConsent `consent.v1` record; links its subject to this customer |
 | `PUT /v1/consent/subjects/:subject` | `{"customer_id"}`: link only |
-| `PUT`, `DELETE /v1/customers/:id/restrictions/:scope` | `all` or `direct_marketing` |
+| `PUT`, `DELETE /v1/customers/:id/restrictions/:scope` | `all`, `direct_marketing`, or `third_party_sharing` (no webhook steps) |
 | `DELETE /v1/customers/:id` | Erase everything, and ignore later data |
 | `DELETE /v1/customers/:id/erasure` | The person came back: accept their data again |
 

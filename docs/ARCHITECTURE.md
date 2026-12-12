@@ -3,9 +3,9 @@
 One Rust binary and one Postgres database. There is no Kafka, Redis or separate workflow engine: Postgres already provides the transactions, locks and queues that a journey needs, and one system is easier to run and to recover.
 
 ```
-events, audiences ─► intake ─► executions ─► runner ─► outbox ─► gate ─► email, push, webhook
-                       │                                          │
-                   quarantine                     restrictions, PyConsent, PyCustomerHub, limits
+events, audiences,          ─► intake ─► executions ─► runner ─► outbox ─► gate ─► email, push, webhook
+journey addresses, schedules,    │                       │                   │
+finished journeys            quarantine             webhook steps   restrictions, consent, topics, limits, quiet hours
 ```
 
 ## Guarantees
@@ -20,6 +20,12 @@ events, audiences ─► intake ─► executions ─► runner ─► outbox �
 
 **Published versions never change.** The database refuses updates to them. Customers finish on the version they entered.
 
+**A wait is decided once.** The time a step's own wait ends is stored when it begins, so a change to the profile or a restart does not move it.
+
+**A follow-on journey is never missed.** Finishing a journey records a signal in the same transaction, and the signal is only removed once the journeys that follow it have been offered the customer.
+
+**A call to another system is made outside the transaction.** It carries the same idempotency key on every retry, so the receiver can drop repeats, and its answer is only kept if the step then commits.
+
 **One customer is handled in order.** Intake, entry, merges, contact limits, restrictions and erasure take the same per-customer lock.
 
 ## Decisions
@@ -32,10 +38,12 @@ events, audiences ─► intake ─► executions ─► runner ─► outbox �
 | PyConsent's rules run here too | A withdrawal works even if PyCustomerHub is slow, and the stack gives one answer. The Rust port must pass PyConsent's own conformance vectors |
 | Erased people are kept as fingerprints | Without this, the next sync would bring them back |
 | Suspicious data is kept aside, not refused | A sender that gets an error retries or drops the data. Quarantine lets someone fix it |
+| Schedules page through customers in the worker | No cron service to run, and a run that stops part way carries on where it stopped |
+| Journey addresses are random secrets, stored hashed | Another system needs no API key, and a leaked database does not leak the addresses |
 | Missing template values are errors | "Hi ," reaches customers; a failed message reaches you |
 
-Dittofeed, Adobe Journey Optimizer, Braze Canvas, Iterable and Customer.io were studied for concepts. No code was taken from any of them.
+Dittofeed, Adobe Journey Optimizer, Braze Canvas, Iterable, Customer.io, Laudspeaker and Novu were studied for concepts. No code was taken from any of them.
 
 ## Code
 
-`src/lib.rs` describes each module. `migrations/` holds the schema. `tests/runtime.rs` covers the engine, `tests/features.rs` data safety, audiences, sandboxes, templates and delivery, `tests/privacy.rs` consent and erasure, `tests/python` the installed package, and `tests/integration` the other repositories' real packages.
+`src/lib.rs` describes each module. `migrations/` holds the schema. `tests/runtime.rs` covers the engine, `tests/features.rs` data safety, audiences, sandboxes, templates and delivery, `tests/privacy.rs` consent and erasure, `tests/studio.rs` the Email Studio, `tests/analytics.rs` the reports, `tests/timing.rs` waits, digests, webhook steps and the scheduled, webhook and journey-finished triggers, `tests/python` the installed package, and `tests/integration` the other repositories' real packages.

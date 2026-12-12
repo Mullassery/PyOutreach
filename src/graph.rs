@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::condition::{Condition, Source};
+use crate::timing::Wait;
+use uuid::Uuid;
 
 pub const MAX_NODES: usize = 500;
 /// Longest single delay or event timeout: one year.
@@ -54,7 +56,43 @@ pub enum Trigger {
     AudienceEntered { audience_id: String },
     /// Only the trigger API starts this journey.
     Api,
+    /// Any system posts to this journey's own secret address. The body is
+    /// the event; the customer's id is at `customer_path` in it.
+    Webhook {
+        #[serde(default = "customer_id_path")]
+        customer_path: Vec<String>,
+    },
+    /// At a time, and again every so often, for everyone in an audience, or
+    /// every customer kept here.
+    Schedule {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audience_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        everyone: bool,
+        /// The first run.
+        start: chrono::DateTime<chrono::Utc>,
+        /// Then every `every` `unit`s, until `until` if given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every: Option<i64>,
+        #[serde(default)]
+        unit: crate::timing::Unit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// When a customer finishes another journey: `completed`, `exited` or
+    /// `failed`, or any of them.
+    JourneyFinished {
+        journey_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+    },
 }
+
+fn customer_id_path() -> Vec<String> {
+    vec!["customer_id".into()]
+}
+
+pub const JOURNEY_FINISHED: &str = "journey.finished";
 
 impl Trigger {
     pub fn key_path(&self) -> Option<&[String]> {
@@ -70,6 +108,9 @@ impl Trigger {
             Trigger::Event { event_type, .. } => ("event", event_type),
             Trigger::AudienceEntered { audience_id } => ("audience_entered", audience_id),
             Trigger::Api => ("api", ""),
+            Trigger::Webhook { .. } => ("webhook", ""),
+            Trigger::Schedule { .. } => ("schedule", ""),
+            Trigger::JourneyFinished { .. } => ("event", JOURNEY_FINISHED),
         }
     }
 }
@@ -97,15 +138,65 @@ impl Default for Reentry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
+    /// Time to let pass before this step runs, on any step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
     #[serde(flatten)]
     pub kind: NodeKind,
+}
+
+/// How far a message must get before the journey goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reached {
+    Sent,
+    /// Needs the provider's delivery reports, posted as `<channel>.delivered`.
+    Delivered,
+    Opened,
+    Clicked,
+}
+
+impl Reached {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reached::Sent => "sent",
+            Reached::Delivered => "delivered",
+            Reached::Opened => "opened",
+            Reached::Clicked => "clicked",
+        }
+    }
+    /// Events that show it, for a message on `channel`. A click shows an
+    /// open, and an open shows delivery.
+    pub fn events(self, channel: Channel) -> Vec<String> {
+        let shows: &[&str] = match self {
+            Reached::Sent => &[],
+            Reached::Delivered => &["delivered", "opened", "clicked"],
+            Reached::Opened => &["opened", "clicked"],
+            Reached::Clicked => &["clicked"],
+        };
+        shows.iter().map(|s| format!("{}.{s}", channel.as_str())).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Method {
+    #[default]
+    Post,
+    Put,
+    Patch,
+}
+
+fn hundred() -> usize {
+    100
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeKind {
     Delay {
-        seconds: i64,
+        #[serde(flatten)]
+        wait: Wait,
         next: String,
     },
     Condition {
@@ -114,9 +205,7 @@ pub enum NodeKind {
         if_false: String,
     },
     /// The same customer always takes the same branch of a given split.
-    Split {
-        branches: Vec<SplitBranch>,
-    },
+    Split { branches: Vec<SplitBranch> },
     /// Takes the first branch matched by an incoming event, or `on_timeout`.
     WaitForEvent {
         branches: Vec<EventBranch>,
@@ -132,14 +221,51 @@ pub enum NodeKind {
         /// preferences allow it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         topic: Option<String>,
+        /// Go on only once the message got this far...
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_for: Option<Reached>,
+        /// ...within this long, or take `on_timeout`. Also taken at once if
+        /// the message is not sent at all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<Wait>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_timeout: Option<String>,
+        next: String,
+    },
+    /// Collects events of a type for a while, then goes on once with all of
+    /// them in `vars.digest`, so many become one message.
+    Digest {
+        event_type: String,
+        window: Wait,
+        #[serde(default = "hundred")]
+        max: usize,
+        next: String,
+    },
+    /// Calls another system. Strings in `url`, `headers` and `body` may use
+    /// Liquid. A JSON answer can be kept in `vars.<save_as>`.
+    Webhook {
+        url: String,
+        #[serde(default)]
+        method: Method,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<Value>,
+        /// `PYOUTREACH_SECRET_<NAME>`: signs the body, so the receiver knows it is us.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signing_secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_as: Option<String>,
+        /// Where to go when the call is refused or keeps failing. Without it,
+        /// the execution fails and shows why.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_failure: Option<String>,
         next: String,
     },
     /// Finished normally.
     End,
     /// Left early, with a reason operators can filter on.
-    Exit {
-        reason: String,
-    },
+    Exit { reason: String },
 }
 
 /// Why a message is sent, which decides what permission it needs.
@@ -218,6 +344,8 @@ impl NodeKind {
             NodeKind::Split { .. } => "split",
             NodeKind::WaitForEvent { .. } => "wait_for_event",
             NodeKind::Message { .. } => "message",
+            NodeKind::Digest { .. } => "digest",
+            NodeKind::Webhook { .. } => "webhook",
             NodeKind::End => "end",
             NodeKind::Exit { .. } => "exit",
         }
@@ -225,7 +353,17 @@ impl NodeKind {
 
     pub fn targets(&self) -> Vec<&str> {
         match self {
-            NodeKind::Delay { next, .. } | NodeKind::Message { next, .. } => vec![next],
+            NodeKind::Delay { next, .. } | NodeKind::Digest { next, .. } => vec![next],
+            NodeKind::Message { next, on_timeout, .. } => [Some(next), on_timeout.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect(),
+            NodeKind::Webhook { next, on_failure, .. } => [Some(next), on_failure.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect(),
             NodeKind::Condition { if_true, if_false, .. } => vec![if_true, if_false],
             NodeKind::Split { branches } => branches.iter().map(|b| b.next.as_str()).collect(),
             NodeKind::WaitForEvent {
@@ -249,12 +387,24 @@ impl NodeKind {
 
     pub fn needs_profile(&self) -> bool {
         self.conditions().iter().any(|c| c.uses(Source::Profile))
+            || match self {
+                NodeKind::Delay { wait, .. } | NodeKind::Digest { window: wait, .. } => wait.needs_profile(),
+                NodeKind::Message { within: Some(w), .. } => w.needs_profile(),
+                NodeKind::Webhook { .. } => true,
+                _ => false,
+            }
     }
 
     /// Passing through always takes time or uses up an event, so a loop
     /// containing one of these cannot spin.
     fn is_wait(&self) -> bool {
-        matches!(self, NodeKind::Delay { .. } | NodeKind::WaitForEvent { .. })
+        matches!(
+            self,
+            NodeKind::Delay { .. }
+                | NodeKind::WaitForEvent { .. }
+                | NodeKind::Digest { .. }
+                | NodeKind::Message { wait_for: Some(_), .. }
+        )
     }
 }
 
@@ -296,14 +446,17 @@ impl Graph {
             out.insert(event_type.clone());
         }
         for n in &self.nodes {
-            if let NodeKind::WaitForEvent { branches, .. } = &n.kind {
-                out.extend(branches.iter().map(|b| b.event_type.clone()));
+            match &n.kind {
+                NodeKind::WaitForEvent { branches, .. } => out.extend(branches.iter().map(|b| b.event_type.clone())),
+                NodeKind::Digest { event_type, .. } => {
+                    out.insert(event_type.clone());
+                }
+                _ => {}
             }
         }
         out
     }
 
-    /// Template key to the steps and channels that use it.
     /// Topics, and the steps that send about each.
     pub fn topics(&self) -> BTreeMap<&str, Vec<&str>> {
         let mut out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -315,6 +468,7 @@ impl Graph {
         out
     }
 
+    /// Template key to the steps and channels that use it.
     pub fn templates(&self) -> BTreeMap<&str, Vec<(&str, Channel)>> {
         let mut out: BTreeMap<&str, Vec<(&str, Channel)>> = BTreeMap::new();
         for n in &self.nodes {
@@ -404,6 +558,43 @@ impl Graph {
             Trigger::AudienceEntered { audience_id } if audience_id.trim().is_empty() => {
                 add("trigger", None, "choose the audience that starts this journey".into())
             }
+            Trigger::Webhook { customer_path }
+                if customer_path.is_empty() || customer_path.iter().any(|p| p.is_empty()) =>
+            {
+                add(
+                    "trigger",
+                    None,
+                    "say where the customer's id is in what is posted".into(),
+                )
+            }
+            Trigger::Schedule {
+                audience_id,
+                everyone,
+                start,
+                every,
+                until,
+                unit,
+            } => {
+                match (audience_id.as_deref().map(str::trim), everyone) {
+                    (Some(""), _) | (None, false) => add("trigger", None, "choose an audience, or everyone".into()),
+                    (Some(_), true) => add("trigger", None, "choose an audience or everyone, not both".into()),
+                    _ => {}
+                }
+                if let Some(n) = every {
+                    let next = unit.add(*start, *n);
+                    if *n < 1 || next.is_none_or(|t| t - *start < chrono::Duration::hours(1)) {
+                        add("trigger", None, "a schedule repeats at most every hour".into());
+                    }
+                }
+                if until.is_some_and(|u| u < *start) {
+                    add("trigger", None, "the schedule ends before it starts".into());
+                }
+            }
+            Trigger::JourneyFinished { status: Some(s), .. }
+                if !["completed", "exited", "failed"].contains(&s.as_str()) =>
+            {
+                add("trigger", None, "the status is completed, exited or failed".into())
+            }
             _ => {}
         }
         if matches!(self.reentry, Reentry::AfterExit { cooldown_seconds } if cooldown_seconds < 0) {
@@ -444,9 +635,98 @@ impl Graph {
         for n in &self.nodes {
             let id = Some(n.id.as_str());
             let bad_wait = |s: i64| !(1..=MAX_WAIT_SECONDS).contains(&s);
+            if let Some(w) = &n.wait {
+                if w.is_empty() {
+                    add(
+                        "wait",
+                        id,
+                        "say how long to wait before this step, or take the wait out".into(),
+                    );
+                }
+                w.problems().into_iter().for_each(|m| add("wait", id, m));
+            }
+            if let NodeKind::Message {
+                wait_for,
+                within,
+                on_timeout,
+                ..
+            } = &n.kind
+            {
+                match (wait_for, within, on_timeout) {
+                    (None, None, None) => {}
+                    (Some(_), Some(w), Some(_)) => {
+                        if w.is_empty() {
+                            add("wait_for", id, "say how long to wait for the message".into());
+                        }
+                        w.problems().into_iter().for_each(|m| add("wait_for", id, m));
+                    }
+                    _ => add(
+                        "wait_for",
+                        id,
+                        "waiting for a message needs wait_for, within and on_timeout together".into(),
+                    ),
+                }
+            }
             match &n.kind {
-                NodeKind::Delay { seconds, .. } if bad_wait(*seconds) => {
-                    add("wait_length", id, "a delay must be between 1 second and 1 year".into())
+                NodeKind::Delay { wait, .. } => {
+                    if wait.is_empty() {
+                        add("wait_length", id, "say how long to wait".into());
+                    }
+                    wait.problems().into_iter().for_each(|m| add("wait_length", id, m));
+                }
+                NodeKind::Digest {
+                    event_type,
+                    window,
+                    max,
+                    ..
+                } => {
+                    if event_type.trim().is_empty() {
+                        add("digest", id, "choose which events to collect".into());
+                    }
+                    if window.is_empty() {
+                        add("digest", id, "say how long to collect for".into());
+                    }
+                    window.problems().into_iter().for_each(|m| add("digest", id, m));
+                    if !(1..=1000).contains(max) {
+                        add("digest", id, "collect 1 to 1000 events".into());
+                    }
+                }
+                NodeKind::Webhook {
+                    url,
+                    headers,
+                    save_as,
+                    signing_secret,
+                    ..
+                } => {
+                    let fixed = url.split("{{").next().unwrap_or_default();
+                    if !(fixed.starts_with("https://") || fixed.starts_with("http://")) || fixed.len() < 10 {
+                        add(
+                            "webhook",
+                            id,
+                            "the address must start with https:// and name a host".into(),
+                        );
+                    }
+                    if headers
+                        .keys()
+                        .any(|h| h.parse::<reqwest::header::HeaderName>().is_err())
+                    {
+                        add("webhook", id, "a header name is not valid".into());
+                    }
+                    let good = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if save_as.as_deref().is_some_and(|s| !good(s) || s == "digest") {
+                        add(
+                            "webhook",
+                            id,
+                            "save_as is a name of letters, digits and _, other than digest".into(),
+                        );
+                    }
+                    if signing_secret.as_deref().is_some_and(|s| !good(s)) {
+                        add(
+                            "webhook",
+                            id,
+                            "signing_secret names PYOUTREACH_SECRET_<NAME>: give the NAME".into(),
+                        );
+                    }
                 }
                 NodeKind::Split { branches } => {
                     if branches.iter().map(|b| b.weight as u64).sum::<u64>() == 0 {
@@ -548,7 +828,7 @@ impl Graph {
             } else if !finishes.contains(id) {
                 issue("no_exit", "customers who reach this step can never leave the journey");
             }
-            if !n.kind.is_wait() && self.loops_without_waiting(id, &by_id) {
+            if !n.waits() && self.loops_without_waiting(id, &by_id) {
                 issue(
                     "endless_loop",
                     "this step loops back to itself without a delay or event wait",
@@ -566,11 +846,20 @@ impl Graph {
                 return true;
             }
             let node = by_id[id];
-            if !node.kind.is_wait() && seen.insert(node.id.as_str()) {
+            if !node.waits() && seen.insert(node.id.as_str()) {
                 todo.extend(node.kind.targets());
             }
         }
         false
+    }
+}
+
+impl Node {
+    fn waits(&self) -> bool {
+        self.kind.is_wait() || self.wait.as_ref().is_some_and(|w| !w.is_empty())
+    }
+    pub fn needs_profile(&self) -> bool {
+        self.kind.needs_profile() || self.wait.as_ref().is_some_and(Wait::needs_profile)
     }
 }
 

@@ -16,13 +16,17 @@ processing_activities:
       when needed and not stored, but rendered message content and event data
       are. PyDSR access, portability, erasure, restriction and objection tasks
       are handled at POST /v1/dsr/tasks; an erased person is remembered only
-      as a fingerprint.
+      as a fingerprint. Webhook steps send the customer id, event data,
+      journey variables and any profile values the journey names to the
+      addresses the journey sets, unless the customer has an all or
+      third_party_sharing restriction; their answers are kept in the journey's
+      variables. Topic choices from the preference page are stored here.
     data_categories: [direct_identifier, online_identifier, inferred]
     data_subject_categories: [customers, prospects]
     purposes: [marketing_email, personalization]
     legal_basis: {type: consent}
-    sources: [PyCustomerHub, PyReverseETL]
-    destinations: [email provider, Web Push services, Firebase Cloud Messaging, Apple Push Notification service, webhooks]
+    sources: [PyCustomerHub, PyReverseETL, systems posting to a journey's own address]
+    destinations: [email provider, Web Push services, Firebase Cloud Messaging, Apple Push Notification service, webhooks, addresses called by journey webhook steps]
     processors:
       - {name: "TODO(controller): email provider, Google, Apple, hosting provider", dpa_reference: "TODO(controller)"}
     retention: {policy: prx_journey_history}
@@ -32,5 +36,5 @@ processing_activities:
       mechanism: "TODO(controller)"
     profiling: {enabled: true}
     security:
-      access_control: API keys with admin, ingest and read_only roles per tenant
+      access_control: API keys with admin, ingest, designer and read_only roles per tenant
       encryption_at_rest: "TODO(controller): encrypt the Postgres volume"

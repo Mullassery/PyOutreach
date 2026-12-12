@@ -1,0 +1,525 @@
+//! Waits between steps, going on only once a message got somewhere,
+//! digests, calls to other systems, and journeys that start on a schedule,
+//! from their own address, or when another journey finishes.
+
+mod support;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex};
+
+use chrono::{Duration, Utc};
+use pyoutreach::intake::Entry;
+use pyoutreach::schedules;
+use pyoutreach::Error;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use support::*;
+use uuid::Uuid;
+
+async fn status(w: &World, id: Uuid) -> String {
+    w.look(id).await.execution.status.clone()
+}
+async fn vars(w: &World, id: Uuid) -> Value {
+    sqlx::query_scalar("SELECT vars FROM executions WHERE id=$1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+async fn message_id(w: &World, customer: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM outbox_messages WHERE customer_id=$1")
+        .bind(customer)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn any_step_can_wait_first(pool: PgPool) {
+    let w = World::new(pool);
+    let graph = on(
+        "go",
+        "mail",
+        json!([
+            {"id": "mail", "kind": "message", "channel": "email", "template": "mail", "next": "end",
+             "wait": {"amount": 2, "unit": "hours"}},
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let id = entered(&w.event("ann", "go", json!({})).await);
+    w.settle().await;
+    assert!(w.sent().is_empty());
+    assert_eq!(status(&w, id).await, "waiting");
+    w.later(Duration::minutes(119)).await;
+    assert!(w.sent().is_empty());
+    w.later(Duration::minutes(2)).await;
+    assert_eq!(w.sent(), ["email:mail"]);
+    assert_eq!(path(&w.look(id).await), ["mail", "end"]);
+}
+
+#[sqlx::test]
+async fn waits_until_a_date_in_the_event_and_a_local_time(pool: PgPool) {
+    let w = World::new(pool);
+    // A day before the appointment, then the reminder.
+    let graph = on(
+        "booked",
+        "before",
+        json!([
+            {"id": "before", "kind": "delay", "until": "event.appointment_at", "offset": -1, "unit": "days", "next": "remind"},
+            msg("remind", "email", "end"),
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let at = w.clock.now() + Duration::days(3);
+    let id = entered(
+        &w.event("ann", "booked", json!({"appointment_at": at.to_rfc3339()}))
+            .await,
+    );
+    w.settle().await;
+    w.later(Duration::days(1)).await;
+    assert!(w.sent().is_empty());
+    w.later(Duration::days(1) + Duration::seconds(1)).await;
+    assert_eq!(w.sent(), ["email:remind"]);
+    let _ = id;
+
+    // No date: it goes on at once, and says why.
+    let bob = entered(&w.event("bob", "booked", json!({})).await);
+    w.settle().await;
+    assert_eq!(w.sent().len(), 2);
+    let step = w
+        .look(bob)
+        .await
+        .steps
+        .into_iter()
+        .find(|s| s.node_id == "before" && s.phase == "done")
+        .unwrap();
+    assert!(
+        step.detail["no_wait"].as_str().unwrap().contains("empty"),
+        "{:?}",
+        step.detail
+    );
+
+    // At 09:00 where the customer is.
+    *w.fake.profile.lock().unwrap() = json!({"timezone": "Asia/Tokyo"});
+    let graph = on(
+        "morning",
+        "wait",
+        json!([{"id": "wait", "kind": "delay", "at": "09:00", "next": "end"}, end()]),
+    );
+    w.publish("k", graph).await;
+    let cara = entered(&w.event("cara", "morning", json!({})).await);
+    w.settle().await;
+    let until: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT wake_at FROM executions WHERE id=$1")
+        .bind(cara)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let tokyo = until.with_timezone(&chrono_tz::Asia::Tokyo);
+    assert_eq!(tokyo.format("%H:%M").to_string(), "09:00");
+    assert!(until > w.clock.now() && until <= w.clock.now() + Duration::days(1));
+}
+
+#[sqlx::test]
+async fn goes_on_once_the_message_is_opened(pool: PgPool) {
+    let w = World::new(pool);
+    let graph = on(
+        "go",
+        "mail",
+        json!([
+            {"id": "mail", "kind": "message", "channel": "email", "template": "mail",
+             "wait_for": "opened", "within": {"amount": 1, "unit": "days"}, "on_timeout": "nudge", "next": "thanks"},
+            msg("nudge", "email", "end"),
+            msg("thanks", "email", "end"),
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+
+    // Opened: thanks.
+    let ann = entered(&w.event("ann", "go", json!({})).await);
+    w.settle().await;
+    assert_eq!(status(&w, ann).await, "waiting");
+    // An open of some other message does not count.
+    w.event("ann", "email.opened", json!({"message_id": Uuid::new_v4()}))
+        .await;
+    w.settle().await;
+    assert_eq!(status(&w, ann).await, "waiting");
+    let m = message_id(&w, "ann").await;
+    w.event("ann", "email.clicked", json!({"message_id": m})).await;
+    w.settle().await;
+    assert_eq!(path(&w.look(ann).await), ["mail", "thanks", "end"]);
+
+    // Never opened: the nudge, after a day.
+    let bob = entered(&w.event("bob", "go", json!({})).await);
+    w.settle().await;
+    w.later(Duration::hours(23)).await;
+    assert_eq!(status(&w, bob).await, "waiting");
+    w.later(Duration::hours(2)).await;
+    assert_eq!(path(&w.look(bob).await), ["mail", "nudge", "end"]);
+
+    // Not allowed to be sent: the other way at once, not a day later.
+    w.fake.denied.store(true, SeqCst);
+    let cara = entered(&w.event("cara", "go", json!({})).await);
+    w.settle().await;
+    let done = w.look(cara).await;
+    assert_eq!(path(&done), ["mail", "nudge", "end"]);
+    let step = done
+        .steps
+        .iter()
+        .find(|s| s.node_id == "mail" && s.phase == "done")
+        .unwrap();
+    assert_eq!(step.detail["not_sent"], "suppressed");
+}
+
+#[sqlx::test]
+async fn sent_is_enough_when_that_is_all_it_waits_for(pool: PgPool) {
+    let w = World::new(pool);
+    let graph = on(
+        "go",
+        "mail",
+        json!([
+            {"id": "mail", "kind": "message", "channel": "email", "template": "mail",
+             "wait_for": "sent", "within": {"amount": 1, "unit": "hours"}, "on_timeout": "end", "next": "after"},
+            msg("after", "email", "end"),
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let ann = entered(&w.event("ann", "go", json!({})).await);
+    w.settle().await;
+    assert_eq!(path(&w.look(ann).await), ["mail", "after", "end"]);
+    assert_eq!(w.sent(), ["email:mail", "email:after"]);
+}
+
+#[sqlx::test]
+async fn a_digest_makes_many_events_one_message(pool: PgPool) {
+    let w = World::new(pool);
+    let graph = on(
+        "comment",
+        "collect",
+        json!([
+            {"id": "collect", "kind": "digest", "event_type": "comment", "window": {"amount": 1, "unit": "hours"}, "next": "mail"},
+            msg("mail", "email", "end"),
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let id = entered(&w.event("ann", "comment", json!({"text": "first"})).await);
+    w.settle().await;
+    w.later(Duration::minutes(10)).await;
+    w.event("ann", "comment", json!({"text": "second"})).await;
+    w.event("ann", "comment", json!({"text": "third"})).await;
+    w.event("bob", "comment", json!({"text": "not ann's"})).await;
+    w.settle().await;
+    assert!(w.sent().iter().all(|s| s != "email:mail"), "{:?}", w.sent());
+    w.later(Duration::minutes(51)).await;
+    let digest = &vars(&w, id).await["digest"];
+    assert_eq!(digest["count"], 3);
+    let texts: Vec<&str> = digest["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["data"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["first", "second", "third"]);
+    // Ann gets one message; Bob's own digest is still collecting.
+    let to_ann: Vec<_> = w
+        .fake
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.1 == "ann")
+        .map(|s| s.2.clone())
+        .collect();
+    assert_eq!(to_ann, ["email:mail"]);
+}
+
+/// A small server standing in for another system.
+async fn other_system(status: u16, answer: Value) -> (String, Arc<Mutex<Vec<(axum::http::HeaderMap, Value)>>>) {
+    let seen: Arc<Mutex<Vec<(axum::http::HeaderMap, Value)>>> = Arc::default();
+    let keep = seen.clone();
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let keep = keep.clone();
+                let answer = answer.clone();
+                async move {
+                    keep.lock().unwrap().push((headers, body));
+                    (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(answer))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/hook"), seen)
+}
+
+#[sqlx::test]
+async fn a_webhook_step_calls_out_and_keeps_the_answer(pool: PgPool) {
+    std::env::set_var("PYOUTREACH_PRIVATE_WEBHOOKS", "1");
+    std::env::set_var("PYOUTREACH_SECRET_CRM", "s3cret");
+    let w = World::new(pool);
+    *w.fake.profile.lock().unwrap() = json!({"first_name": "Ann"});
+    let (url, seen) = other_system(200, json!({"score": 7})).await;
+    let graph = on(
+        "go",
+        "call",
+        json!([
+            {"id": "call", "kind": "webhook", "url": url, "signing_secret": "CRM",
+             "headers": {"x-team": "{{ event.team }}"},
+             "body": {"name": "{{ customer.first_name }}", "fixed": 1, "list": ["{{ event.team }}"]},
+             "save_as": "crm", "next": "end"},
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let id = entered(&w.event("ann", "go", json!({"team": "blue"})).await);
+    w.settle().await;
+    assert_eq!(path(&w.look(id).await), ["call", "end"]);
+    assert_eq!(vars(&w, id).await["crm"]["score"], 7);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    let (headers, body) = &calls[0];
+    assert_eq!(body, &json!({"name": "Ann", "fixed": 1, "list": ["blue"]}));
+    assert_eq!(headers["x-team"], "blue");
+    assert!(headers["idempotency-key"]
+        .to_str()
+        .unwrap()
+        .starts_with(&id.to_string()));
+    assert!(headers["x-pyoutreach-signature"].to_str().unwrap().contains(",v1="));
+}
+
+#[sqlx::test]
+async fn a_refused_call_takes_the_failure_path_or_fails(pool: PgPool) {
+    std::env::set_var("PYOUTREACH_PRIVATE_WEBHOOKS", "1");
+    let w = World::new(pool);
+    let (url, _) = other_system(422, json!({"error": "no"})).await;
+    let graph = on(
+        "go",
+        "call",
+        json!([
+            {"id": "call", "kind": "webhook", "url": url, "on_failure": "fallback", "next": "end"},
+            msg("fallback", "email", "end"),
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let id = entered(&w.event("ann", "go", json!({})).await);
+    w.settle().await;
+    assert_eq!(path(&w.look(id).await), ["call", "fallback", "end"]);
+
+    let graph = on(
+        "stop",
+        "call",
+        json!([{"id": "call", "kind": "webhook", "url": url, "next": "end"}, end()]),
+    );
+    w.publish("k", graph).await;
+    let id = entered(&w.event("bob", "stop", json!({})).await);
+    w.settle().await;
+    let e = w.look(id).await.execution;
+    assert_eq!(e.status, "failed");
+    assert!(e.last_error.unwrap_or_default().contains("422"));
+
+    // Someone who asked for their data not to be shared is not sent.
+    sqlx::query("INSERT INTO processing_restrictions (tenant_id, customer_id, scope, request_id, created_at) VALUES ($1,'cara','third_party_sharing','r1',now())")
+        .bind(w.tenant)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let id = entered(&w.event("cara", "go", json!({})).await);
+    w.settle().await;
+    let i = w.look(id).await;
+    assert_eq!(path(&i), ["call", "fallback", "end"]);
+    assert!(i.steps[0].detail["skipped"].as_str().unwrap().contains("restricted"));
+}
+
+#[sqlx::test]
+async fn scheduled_journeys_run_for_their_audience(pool: PgPool) {
+    let w = World::new(pool);
+    for c in ["ann", "bob"] {
+        w.audience(c, true, 0).await;
+    }
+    let start = w.clock.now() + Duration::hours(1);
+    let graph = json!({
+        "trigger": {"kind": "schedule", "audience_id": "aud", "start": start, "every": 1, "unit": "days"},
+        "entry": "mail", "nodes": [msg("mail", "email", "end"), end()]
+    });
+    let id = w.publish("daily", graph).await;
+    w.settle().await;
+    assert!(w.sent().is_empty());
+    w.later(Duration::hours(1)).await;
+    assert_eq!(w.sent().len(), 2);
+    w.later(Duration::hours(12)).await;
+    assert_eq!(w.sent().len(), 2);
+    // A day on, again; three days missed later, once.
+    w.later(Duration::hours(12)).await;
+    assert_eq!(w.sent().len(), 4);
+    w.clock.advance(Duration::days(3) + Duration::hours(1));
+    w.settle().await;
+    assert_eq!(w.sent().len(), 6);
+    let s = schedules::get(&w.pool, w.tenant, id).await.unwrap().unwrap();
+    assert_eq!(s.entered, 6);
+    assert!(s.next_run_at.unwrap() > w.clock.now());
+
+    // Unpublished: no more runs.
+    w.journeys().unpublish(id).await.unwrap();
+    w.later(Duration::days(2)).await;
+    assert_eq!(w.sent().len(), 6);
+
+    // A one-time run in the past cannot be published.
+    let past = json!({
+        "trigger": {"kind": "schedule", "everyone": true, "start": Utc::now() - Duration::days(1)},
+        "entry": "end", "nodes": [end()]
+    });
+    let j = w.journeys().create("late", &past).await.unwrap().id;
+    assert!(matches!(w.journeys().publish(j).await, Err(Error::Issues(_))));
+}
+
+#[sqlx::test]
+async fn a_journey_can_start_when_another_finishes(pool: PgPool) {
+    let w = World::new(pool);
+    let first = w
+        .publish("first", on("go", "mail", json!([msg("mail", "email", "end"), end()])))
+        .await;
+    let then = json!({
+        "trigger": {"kind": "journey_finished", "journey_id": first, "status": "completed"},
+        "entry": "next", "nodes": [{"id": "next", "kind": "message", "channel": "email", "template": "next", "next": "end",
+            "wait": {"amount": 1, "unit": "days"}}, end()]
+    });
+    let second = w.publish("second", then).await;
+    w.event("ann", "go", json!({})).await;
+    w.settle().await;
+    assert_eq!(w.sent(), ["email:mail"]);
+    w.later(Duration::days(1)).await;
+    assert_eq!(w.sent(), ["email:mail", "email:next"]);
+    let started: Value = sqlx::query_scalar("SELECT event FROM executions WHERE journey_id=$1")
+        .bind(second)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(started["data"]["journey_id"], json!(first));
+
+    // Never after itself.
+    let own = w
+        .journeys()
+        .create(
+            "loop",
+            &json!({"trigger": {"kind": "api"}, "entry": "end", "nodes": [end()]}),
+        )
+        .await
+        .unwrap()
+        .id;
+    let selfish = json!({"trigger": {"kind": "journey_finished", "journey_id": own}, "entry": "end", "nodes": [end()]});
+    w.journeys().save_draft(own, &selfish, 1).await.unwrap();
+    assert!(matches!(w.journeys().publish(own).await, Err(Error::Issues(_))));
+}
+
+#[sqlx::test]
+async fn journeys_that_start_each_other_stop(pool: PgPool) {
+    let w = World::new(pool);
+    let a = w
+        .journeys()
+        .create(
+            "a",
+            &json!({"trigger": {"kind": "api"}, "entry": "end", "nodes": [end()]}),
+        )
+        .await
+        .unwrap()
+        .id;
+    let b = w
+        .publish("b", json!({"trigger": {"kind": "journey_finished", "journey_id": a}, "reentry": {"mode": "always"}, "entry": "end", "nodes": [end()]}))
+        .await;
+    let back = json!({"trigger": {"kind": "journey_finished", "journey_id": b}, "reentry": {"mode": "always"}, "entry": "end", "nodes": [end()]});
+    w.journeys().save_draft(a, &back, 1).await.unwrap();
+    w.journeys().publish(a).await.unwrap();
+    w.intake().trigger(w.tenant, a, "ann", "k", json!({})).await.unwrap();
+    w.settle().await;
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM executions")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, pyoutreach::runner::MAX_CHAIN as i64 + 1);
+}
+
+#[sqlx::test]
+async fn a_journey_has_its_own_address(pool: PgPool) {
+    let w = World::new(pool);
+    let graph = json!({
+        "trigger": {"kind": "webhook", "customer_path": ["contact", "id"]},
+        "entry": "mail", "nodes": [msg("mail", "email", "end"), end()]
+    });
+    let id = w.publish("hooked", graph).await;
+    let token = schedules::new_hook(&w.pool, w.tenant, id, "test", w.clock.now())
+        .await
+        .unwrap();
+    let body = json!({"contact": {"id": "ann"}, "plan": "pro"});
+    let first = schedules::hooked(&w.intake(), &token, body.clone(), None)
+        .await
+        .unwrap();
+    assert!(matches!(first, Entry::Entered { .. }));
+    // The same post again, by body or by key, starts nothing more.
+    let again = schedules::hooked(&w.intake(), &token, body.clone(), None)
+        .await
+        .unwrap();
+    assert!(matches!(again, Entry::Duplicate { .. }), "{again:?}");
+    w.settle().await;
+    assert_eq!(w.sent(), ["email:mail"]);
+    let Entry::Entered { execution_id, .. } = first else {
+        unreachable!()
+    };
+    assert_eq!(w.look(execution_id).await.execution.status, "completed");
+    let event: Value = sqlx::query_scalar("SELECT event FROM executions WHERE id=$1")
+        .bind(execution_id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(event["data"]["plan"], "pro");
+
+    assert!(matches!(
+        schedules::hooked(&w.intake(), &token, json!({"plan": "pro"}), None).await,
+        Err(Error::Invalid(_))
+    ));
+    // A new address replaces the old.
+    let newer = schedules::new_hook(&w.pool, w.tenant, id, "test", w.clock.now())
+        .await
+        .unwrap();
+    assert!(matches!(
+        schedules::hooked(&w.intake(), &token, body.clone(), None).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        schedules::hooked(&w.intake(), &newer, json!({"contact": {"id": "bob"}}), Some("k1"))
+            .await
+            .is_ok()
+    );
+}
+
+#[test]
+fn mistakes_in_timing_are_named() {
+    let bad = |nodes: Value| {
+        let g = json!({"trigger": {"kind": "api"}, "entry": "a", "nodes": nodes});
+        pyoutreach::graph::Graph::parse_and_validate(&g).unwrap_err()
+    };
+    let issues = bad(
+        json!([{"id": "a", "kind": "message", "channel": "email", "template": "t", "wait_for": "opened", "next": "end"}, end()]),
+    );
+    assert_eq!(issues[0].code, "wait_for");
+    let issues = bad(json!([{"id": "a", "kind": "delay", "at": "25:00", "next": "end"}, end()]));
+    assert_eq!(issues[0].code, "wait_length");
+    let issues = bad(json!([{"id": "a", "kind": "end", "wait": {}}]));
+    assert_eq!(issues[0].code, "wait");
+    let issues = bad(json!([{"id": "a", "kind": "webhook", "url": "ftp://x", "next": "end"}, end()]));
+    assert_eq!(issues[0].code, "webhook");
+    let g = json!({"trigger": {"kind": "schedule", "start": "2030-01-01T00:00:00Z", "every": 30, "unit": "minutes"}, "entry": "end", "nodes": [end()]});
+    let issues = pyoutreach::graph::Graph::parse_and_validate(&g).unwrap_err();
+    assert!(issues.iter().any(|i| i.message.contains("every hour")));
+    assert!(issues.iter().any(|i| i.message.contains("audience")));
+    // The old way to write a delay still works.
+    let old = json!({"trigger": {"kind": "api"}, "entry": "a", "nodes": [{"id": "a", "kind": "delay", "seconds": 60, "next": "end"}, end()]});
+    assert!(pyoutreach::graph::Graph::parse_and_validate(&old).is_ok());
+}

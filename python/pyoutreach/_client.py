@@ -248,6 +248,26 @@ class Client:
         body = {"customer_id": customer_id, "entry_key": entry_key, "vars": dict(variables or {})}
         return self.request("POST", f"/v1/journeys/{_q(journey_id)}/trigger", body, retry=True)
 
+    def journey_hook(self, journey_id: str) -> Json:
+        """A new secret address that starts this journey when posted to.
+
+        The answer's ``path`` is the only time the secret is shown; making a
+        new one stops the old one working.
+        """
+        return self.request("POST", f"/v1/journeys/{_q(journey_id)}/hook")
+
+    def remove_journey_hook(self, journey_id: str) -> None:
+        self.request("DELETE", f"/v1/journeys/{_q(journey_id)}/hook")
+
+    def start_by_hook(self, path: str, body: Mapping[str, Json], idempotency_key: Optional[str] = None) -> Json:
+        """Post to a journey's own address, as another system would. Needs no key."""
+        headers = {"idempotency-key": idempotency_key} if idempotency_key else None
+        return self.request("POST", path, dict(body), headers=headers, retry=idempotency_key is not None)
+
+    def schedule(self, journey_id: str) -> Json:
+        """When a scheduled journey next runs, and how many it has started."""
+        return self.request("GET", f"/v1/journeys/{_q(journey_id)}/schedule")
+
     def executions(
         self,
         *,

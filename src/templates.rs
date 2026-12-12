@@ -607,6 +607,11 @@ fn parse(text: &str) -> Result<liquid::Template, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Liquid in plain text, such as a webhook body.
+pub fn render_plain(text: &str, data: &Data) -> Result<String, String> {
+    fill(text, Kind::Plain, data)
+}
+
 /// Renders Liquid outside a template, such as an unsubscribe address.
 pub fn render_link(text: &str, data: &Data) -> Result<String, String> {
     fill(text, Kind::Link, data)

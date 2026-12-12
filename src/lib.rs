@@ -39,9 +39,11 @@ pub mod quality;
 pub mod quiet;
 pub mod runner;
 pub mod sandbox;
+pub mod schedules;
 pub mod squid;
 pub mod studio;
 pub mod templates;
+pub mod timing;
 pub mod tracking;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

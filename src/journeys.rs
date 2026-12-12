@@ -273,7 +273,29 @@ impl Journeys<'_> {
             .await?
             .ok_or(Error::NotFound("journey"))?;
         let graph = Graph::parse_and_validate(&draft).map_err(Error::Issues)?;
-        let (issues, template_versions) = self.resolve(tx, &graph).await?;
+        let (mut issues, template_versions) = self.resolve(tx, &graph).await?;
+        if let crate::graph::Trigger::JourneyFinished { journey_id: after, .. } = &graph.trigger {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM journeys WHERE tenant_id=$1 AND id=$2)")
+                    .bind(self.tenant)
+                    .bind(after)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            let message = if *after == id {
+                Some("a journey cannot start when it finishes itself")
+            } else if !exists {
+                Some("there is no such journey to follow")
+            } else {
+                None
+            };
+            if let Some(m) = message {
+                issues.push(Issue {
+                    code: "trigger",
+                    node: None,
+                    message: m.into(),
+                });
+            }
+        }
         if !issues.is_empty() {
             return Err(Error::Issues(issues));
         }
@@ -299,6 +321,7 @@ impl Journeys<'_> {
             .bind(self.now)
             .execute(&mut **tx)
             .await?;
+        crate::schedules::publish(tx, self.tenant, id, version.version, &graph, self.now).await?;
         let detail = json!({"version": version.version});
         audit(
             tx,
@@ -325,6 +348,7 @@ impl Journeys<'_> {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound("journey"))?;
+        crate::schedules::pause(&mut tx, id, self.now).await?;
         audit(
             &mut tx,
             self.now,

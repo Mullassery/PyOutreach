@@ -101,3 +101,36 @@ Email goes to the configured provider and push to its platform. Everything else 
 ```
 
 Answer 2xx once accepted, 429 or 503 to be asked again, and 4xx to refuse. Set `PYOUTREACH_DELIVERY_DEDUPLICATES=1` only if a repeated key is delivered once. Otherwise a lost answer leaves the message `unknown` instead of risking a second copy.
+
+## Starting a journey from any system
+
+A journey with the `webhook` trigger has its own address. Make it with `POST /v1/journeys/:id/hook` and give the `path` to the other system: a form, a payment provider, Squid-CRM's automations, or a PyReverseETL activation of type `webhook`. It needs no API key, so treat the address as a secret, and make a new one if it leaks.
+
+```
+POST /v1/hooks/jh_...
+Idempotency-Key: order-1042
+
+{"customer_id": "c-77", "order": {"id": 1042, "total": 59}}
+```
+
+The body becomes the journey's `event`, so templates can use `{{ event.order.total }}`. The answer is `202` with the entry, which is `duplicate` for a repeated key or body.
+
+## Receiving a webhook step
+
+A `webhook` step posts JSON with `Idempotency-Key: <execution>:<step>`, the same on each retry: store it and ignore repeats. With a `signing_secret`, check the signature:
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: str, header: str, body: bytes, tolerance: int = 300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(","))
+    signed = f"{parts['t']}.".encode() + body
+    expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+    return abs(time.time() - int(parts["t"])) <= tolerance and hmac.compare_digest(expected, parts["v1"])
+```
+
+Answer 2xx with a JSON object to have it kept in `vars`. Answer 429 or 5xx to be asked again later, and any other 4xx to refuse.
+
+## Delivery reports
+
+To use `wait_for: "delivered"`, send your provider's delivery reports in as events: `POST /v1/events` with `event_type` `email.delivered` (or `sms.delivered`, `push.delivered`, `whatsapp.delivered`) and the PyOutreach message id in `data.message_id`. Opens and clicks are recorded by PyOutreach itself.

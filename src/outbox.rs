@@ -462,7 +462,9 @@ impl Outbox {
 
     async fn suppress(&self, tx: &mut Tx<'_>, m: &Message, detail: Value) -> Result<()> {
         sqlx::query(
-            "UPDATE outbox_messages SET status='suppressed', detail=$2, finished_at=$3, lease_token=NULL, lease_until=NULL WHERE id=$1",
+            "WITH m AS (UPDATE outbox_messages SET status='suppressed', detail=$2, finished_at=$3, lease_token=NULL, lease_until=NULL
+                WHERE id=$1 RETURNING execution_id)
+             UPDATE executions SET wake_at=$3 WHERE id IN (SELECT execution_id FROM m) AND status='waiting' AND wake_at > $3",
         )
         .bind(m.id)
         .bind(detail)
@@ -474,8 +476,9 @@ impl Outbox {
 
     async fn finish(&self, m: &Message, status: &str, detail: Value, reference: Option<String>) -> Result<()> {
         sqlx::query(
-            "UPDATE outbox_messages SET status=$3, detail=$4, provider_ref=$5, finished_at=$6, lease_token=NULL, lease_until=NULL
-             WHERE id=$1 AND lease_token=$2",
+            "WITH m AS (UPDATE outbox_messages SET status=$3, detail=$4, provider_ref=$5, finished_at=$6, lease_token=NULL,
+                lease_until=NULL WHERE id=$1 AND lease_token=$2 RETURNING execution_id)
+             UPDATE executions SET wake_at=$6 WHERE id IN (SELECT execution_id FROM m) AND status='waiting' AND wake_at > $6",
         )
         .bind(m.id)
         .bind(m.lease_token)

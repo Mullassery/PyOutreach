@@ -6,11 +6,11 @@
 |---|---|
 | 1. Audit and architecture | Done |
 | 2. Core runtime | Done |
-| 3. Visual designer | **Not started.** Journeys are JSON, with a validation endpoint |
-| 4. Behavioural orchestration | Done: event waits, keys, re-entry, audiences, sandboxes, data safety |
-| 5. Messaging and governance | Done: templates, email, push, consent, restrictions, limits. SMS and WhatsApp go through a webhook. No quiet hours |
-| 6. Analytics and debugger | **Partly.** Each run can be inspected through the API. No reports and no screens |
-| 7. Fragments, experiments, holdouts, simulation, AI copilot | **Partly.** Splits and sandbox rehearsal only |
+| 3. Visual designer | **Partly.** The Email Studio at `/studio` designs emails visually. Journeys are still JSON, with a validation endpoint: there is no journey canvas |
+| 4. Behavioural orchestration | Done: event, webhook, schedule and journey-finished triggers; event waits, keys, re-entry, audiences; waits on any step, by interval, local time, weekday or a date in the data; going on once a message was sent, delivered, opened or clicked; digests; webhook steps; sandboxes; data safety |
+| 5. Messaging and governance | Done: templates, the Email Studio with brands, shared sections, approval and test sends, email, push, consent, topics and a preference page, restrictions, limits, quiet hours. SMS and WhatsApp go through a webhook |
+| 6. Analytics and debugger | **Partly.** Reports over the API (funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift, experiments), and each run can be inspected. No screens for them |
+| 7. Fragments, experiments, holdouts, simulation, AI copilot | **Partly.** Shared email sections, email variants with an experiment report, journey holdouts, splits and sandbox rehearsal. No AI features |
 
 ## What has been tested
 
@@ -38,4 +38,10 @@
 - `transactional` is trusted: nothing checks that such a message really is.
 - Event data, rendered messages and executions are kept until the person is erased. There is no automatic retention period yet.
 - A template loop over a very long list is not limited. Only admins can save templates.
+- Scheduled journeys for `everyone` reach only the customers kept in PyOutreach. With PyCustomerHub, schedule an audience.
+- Waiting for `delivered` needs the provider's delivery reports sent in as events. Opens are counted from an image, which mail scanners and privacy features load too, so opens and clicks run high.
+- A webhook step calls one address per step and keeps up to 64 KB of its answer. There is no rate limit per address.
+- A journey's own address has no rate limit of its own. Keep it secret, and make a new one if it leaks.
+- Erasing a person removes them from past reports too.
+- An email variant with its own content can only be edited in the code view.
 - PyCustomerHub support needs a version with `docs/PYOUTREACH.md` in it. Earlier ones have no `POST /consent/decisions`, so every message would be held.

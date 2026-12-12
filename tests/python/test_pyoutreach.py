@@ -183,6 +183,37 @@ class PackageTest(unittest.TestCase):
         self.assertTrue(self.client.retire_audience("list")["retired"])
         self.client.reactivate_audience("list")
 
+    def test_started_by_hook_and_on_a_schedule(self):
+        hooked = self.client.create_journey("hooked", {
+            "trigger": {"kind": "webhook", "customer_path": ["who"]},
+            "entry": "b",
+            "nodes": [
+                {"id": "b", "kind": "message", "channel": "email", "template": "bye", "next": "end",
+                 "wait": {"amount": 1, "unit": "minutes"}},
+                {"id": "end", "kind": "end"},
+            ],
+        })
+        self.client.publish(hooked["id"])
+        path = self.client.journey_hook(hooked["id"])["path"]
+        anyone = Client(self.client.url, "no-key-needed")
+        first = anyone.start_by_hook(path, {"who": "wendy", "n": "hooked"}, idempotency_key="order-1")
+        again = anyone.start_by_hook(path, {"who": "wendy", "n": "hooked"}, idempotency_key="order-1")
+        self.assertEqual((first["result"], again["result"]), ("entered", "duplicate"))
+        self.client.remove_journey_hook(hooked["id"])
+        with self.assertRaises(OutreachError) as e:
+            anyone.start_by_hook(path, {"who": "wendy"})
+        self.assertEqual(e.exception.status, 404)
+
+        start = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        weekly = self.client.create_journey("weekly", {
+            "trigger": {"kind": "schedule", "everyone": True, "start": start, "every": 1, "unit": "weeks"},
+            "entry": "end",
+            "nodes": [{"id": "end", "kind": "end"}],
+        })
+        self.client.publish(weekly["id"])
+        self.assertEqual(self.client.schedule(weekly["id"])["entered"], 0)
+        self.assertTrue(self.client.schedule(weekly["id"])["next_run_at"].startswith(start[:16]))
+
     def test_sandbox_to_live(self):
         box = self.client.create_sandbox("rehearsal")["id"]
         staged = self.client.in_sandbox(box)
