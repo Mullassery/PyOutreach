@@ -82,7 +82,7 @@ pub async fn create(pool: &PgPool, tenant: Uuid, name: &str, actor: &str) -> Res
         "INSERT INTO analytics_goals SELECT $2, key, config, updated_by, updated_at FROM analytics_goals WHERE tenant_id=$1",
         "INSERT INTO audiences SELECT $2, audience_id, name, origin, retired_at, created_at FROM audiences WHERE tenant_id=$1",
         "INSERT INTO products SELECT $2, id, title, url, image, price, was, currency, categories, rank, available, updated_at FROM products WHERE tenant_id=$1",
-        "INSERT INTO topics SELECT $2, key, name, description, created_at FROM topics WHERE tenant_id=$1",
+        "INSERT INTO topics SELECT $2, key, name, description, opt_in, created_at, retired_at FROM topics WHERE tenant_id=$1",
         "INSERT INTO templates SELECT DISTINCT ON (key) $2, key, 1, channel, subject, body, text, link, created_by, created_at, studio
          FROM templates WHERE tenant_id=$1 ORDER BY key, version DESC",
     ] {

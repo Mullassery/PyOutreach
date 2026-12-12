@@ -220,7 +220,7 @@ pub async fn overview(pool: &PgPool, tenant: Uuid, customer: &str) -> Result<Val
     .await?;
     let mut allowed = json!({});
     for channel in ["email", "sms", "push", "whatsapp"] {
-        let local = crate::consent::check(&mut tx, tenant, &id, channel, "marketing", Utc::now()).await?;
+        let local = crate::consent::check(&mut tx, tenant, &id, channel, "marketing", None, Utc::now()).await?;
         allowed[channel] = match local {
             crate::consent::Local::Allowed => json!("allowed"),
             crate::consent::Local::NoOpinion => json!("not_recorded_here"),
@@ -395,6 +395,7 @@ const HELD_IN: &[&str] = &[
     "customer_aliases",
     "customers",
     "channel_permissions",
+    "topic_choices",
     "analytics_events",
 ];
 
@@ -443,6 +444,8 @@ async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
         ("profile", "SELECT profile v FROM customers WHERE tenant_id=$1 AND customer_id=ANY($2)"),
         ("channel_permissions", "SELECT jsonb_build_object('channel', channel, 'allowed', allowed, 'source', source, 'decided_at', decided_at) v
             FROM channel_permissions WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY channel"),
+        ("topic_choices", "SELECT jsonb_build_object('topic', topic, 'wanted', wanted, 'source', source, 'decided_at', decided_at) v
+            FROM topic_choices WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY topic"),
         ("analytics", "SELECT jsonb_build_object('event', event_name, 'occurred_at', occurred_at, 'visitor_id', anonymous_id, 'source', source,
             'medium', medium, 'campaign', campaign_id, 'channel', channel, 'revenue', revenue, 'currency', currency, 'properties', properties) v
             FROM analytics_events WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY occurred_at"),

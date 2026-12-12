@@ -25,6 +25,7 @@ use crate::graph::Channel;
 use crate::hub::{self, HubMessage};
 use crate::intake::{AudienceChange, Event, Intake};
 use crate::journeys::Journeys;
+use crate::preferences;
 use crate::quality::{self, Field, Received, Settings};
 use crate::runner::ProfileSource;
 use crate::sandbox::{self, Promote, TestCustomer};
@@ -178,6 +179,12 @@ pub fn router(app: App) -> Router {
             put(restrict).delete(lift_restriction),
         )
         .route("/v1/consent/subjects/:subject", put(link_subject))
+        .route("/v1/topics", get(list_topics))
+        .route("/v1/topics/:key", put(save_topic).delete(retire_topic))
+        .route(
+            "/v1/customers/:id/preferences",
+            get(get_preferences).put(set_preferences),
+        )
         .merge(crate::studio::routes::routes())
         .layer(middleware::from_fn_with_state(
             (app.keys.clone(), app.pool.clone()),
@@ -205,6 +212,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/t/c/:token", get(clicked))
         .route("/v1/t/o/:token", get(opened))
         .route("/v1/t/u/:token", get(unsubscribe_page).post(unsubscribe))
+        .route("/v1/t/p/:token", get(preferences_page).post(save_preferences_page))
         .merge(crate::studio::routes::public())
         .merge(keyed)
         .merge(client)
@@ -891,6 +899,133 @@ async fn unsubscribe(State(app): State<App>, Path(token): Path<String>) -> Resul
     let (message, _) = app.read_link(Kind::Unsubscribed, &token)?;
     tracking::record(&app.intake_at(Clock::default()), Kind::Unsubscribed, message, "").await?;
     Ok(page("Unsubscribed", "<p>You will get no more marketing email.</p>"))
+}
+
+// ---- Preferences ----
+
+#[derive(Deserialize)]
+struct Retired {
+    #[serde(default)]
+    retired: bool,
+}
+async fn list_topics(State(app): State<App>, c: Caller, Query(q): Query<Retired>) -> Reply<Vec<preferences::Topic>> {
+    Ok(Json(preferences::topics(&app.pool, c.tenant_id, q.retired).await?))
+}
+async fn save_topic(
+    State(app): State<App>,
+    c: Caller,
+    Path(key): Path<String>,
+    Json(b): Json<preferences::NewTopic>,
+) -> Reply<preferences::Topic> {
+    Ok(Json(
+        preferences::save_topic(&app.pool, c.tenant_id, &key, &b, &c.name, c.clock().now()).await?,
+    ))
+}
+async fn retire_topic(State(app): State<App>, c: Caller, Path(key): Path<String>) -> Result<StatusCode, Error> {
+    preferences::retire_topic(&app.pool, c.tenant_id, &key, &c.name, c.clock().now()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn get_preferences(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Reply<preferences::Choices> {
+    Ok(Json(preferences::choices(&app.pool, c.tenant_id, &id).await?))
+}
+/// For a CRM or a site's own preference page.
+async fn set_preferences(
+    State(app): State<App>,
+    c: Caller,
+    Path(id): Path<String>,
+    Json(b): Json<preferences::Choices>,
+) -> Reply<preferences::Choices> {
+    let source = format!("api:{}", c.name);
+    preferences::choose(&app.pool, c.tenant_id, &id, &b, &source, c.clock().now()).await?;
+    Ok(Json(preferences::choices(&app.pool, c.tenant_id, &id).await?))
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Who the link was sent to.
+async fn link_owner(app: &App, message: Uuid) -> Result<(Uuid, String), Error> {
+    sqlx::query_as("SELECT tenant_id, customer_id FROM outbox_messages WHERE id=$1 AND channel='email'")
+        .bind(message)
+        .fetch_optional(&app.pool)
+        .await?
+        .ok_or(Error::NotFound("link"))
+}
+
+async fn preference_form(app: &App, tenant: Uuid, customer: &str, note: &str) -> Result<Response, Error> {
+    let topics = preferences::topics(&app.pool, tenant, false).await?;
+    let mine = preferences::choices(&app.pool, tenant, customer).await?;
+    let email = mine.channels.get("email").copied().unwrap_or(true);
+    let check = |on: bool| if on { " checked" } else { "" };
+    let mut rows = String::new();
+    for t in &topics {
+        let on = mine.topics.get(&t.key).copied().unwrap_or(!t.opt_in);
+        let about = if t.description.is_empty() {
+            String::new()
+        } else {
+            format!("<br><small>{}</small>", escape(&t.description))
+        };
+        rows.push_str(&format!(
+            "<p><label><input type=\"checkbox\" name=\"topic.{}\"{}> {}{about}</label></p>",
+            escape(&t.key),
+            check(on),
+            escape(&t.name)
+        ));
+    }
+    let body = format!(
+        "{note}<form method=\"post\">{rows}<p><label><input type=\"checkbox\" name=\"email\"{}> Marketing email at all</label></p>\
+         <p><button>Save</button></p></form>",
+        check(email)
+    );
+    Ok(page("Your email preferences", &body))
+}
+
+/// Showing the page changes nothing: mail scanners open every link.
+async fn preferences_page(State(app): State<App>, Path(token): Path<String>) -> Result<Response, Error> {
+    let (message, _) = app.read_link(Kind::Preferences, &token)?;
+    let (tenant, customer) = link_owner(&app, message).await?;
+    preference_form(&app, tenant, &customer, "").await
+}
+
+async fn save_preferences_page(
+    State(app): State<App>,
+    Path(token): Path<String>,
+    axum::Form(form): axum::Form<Vec<(String, String)>>,
+) -> Result<Response, Error> {
+    let (message, _) = app.read_link(Kind::Preferences, &token)?;
+    let (tenant, customer) = link_owner(&app, message).await?;
+    let ticked = |name: &str| form.iter().any(|(k, _)| k == name);
+    // A box left unticked is not sent, so every topic shown is decided.
+    let topics = preferences::topics(&app.pool, tenant, false).await?;
+    let choice = preferences::Choices {
+        channels: [("email".to_string(), ticked("email"))].into(),
+        topics: topics
+            .iter()
+            .map(|t| (t.key.clone(), ticked(&format!("topic.{}", t.key))))
+            .collect(),
+    };
+    let now = Utc::now();
+    let changed = preferences::choose(&app.pool, tenant, &customer, &choice, "preference page", now).await?;
+    if changed != preferences::Choices::default() {
+        let intake = app.intake_at(Clock::default());
+        let event = Event {
+            event_id: Uuid::new_v4(),
+            event_type: "email.preferences".into(),
+            customer_id: customer.clone(),
+            occurred_at: now,
+            data: json!({"message_id": message, "channels": changed.channels, "topics": changed.topics}),
+            batch_id: None,
+        };
+        match intake.event(tenant, event).await {
+            Ok(_) | Err(Error::Erased) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    preference_form(&app, tenant, &customer, "<p><strong>Saved.</strong></p>").await
 }
 
 // ---- Templates and email ----

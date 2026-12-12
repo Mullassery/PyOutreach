@@ -44,6 +44,9 @@ pub struct Message {
     /// What the customer will see.
     #[sqlx(skip)]
     pub content: Option<Rendered>,
+    /// What the message is about, for the customer's preferences.
+    #[serde(skip)]
+    pub topic: Option<String>,
     /// Which variant and language of a studio email the customer got.
     #[sqlx(skip)]
     pub variant: Option<String>,
@@ -79,6 +82,7 @@ impl Message {
             template: "test".into(),
             template_version: None,
             content: Some(content),
+            topic: None,
             variant: None,
             language: None,
             context: Value::Null,
@@ -160,7 +164,7 @@ impl Outbox {
                 AND NOT EXISTS (SELECT 1 FROM outbox_messages b WHERE b.execution_id=o.execution_id AND b.channel=o.channel
                     AND b.step_no < o.step_no AND b.status IN ('queued','sending'))
                 ORDER BY next_attempt_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-             RETURNING id, tenant_id, customer_id, execution_id, node_id, channel, purpose, template, template_version, context, attempts, may_have_arrived, lease_token, expires_at",
+             RETURNING id, tenant_id, customer_id, execution_id, node_id, channel, purpose, template, template_version, topic, context, attempts, may_have_arrived, lease_token, expires_at",
         )
         .bind(now)
         .bind(now + Duration::seconds(LEASE_SECONDS))
@@ -305,6 +309,7 @@ impl Outbox {
             &m.customer_id,
             &m.channel,
             &m.purpose,
+            m.topic.as_deref(),
             self.clock.now(),
         )
         .await

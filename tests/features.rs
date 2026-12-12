@@ -1863,3 +1863,154 @@ async fn email_studio_over_http(pool: PgPool) {
         422
     );
 }
+
+#[sqlx::test]
+async fn topics_and_the_preference_page(pool: PgPool) {
+    let h = Http::start(pool).await;
+    h.ok(
+        "PUT",
+        "/v1/topics/offers",
+        json!({"name": "Offers", "description": "Sales & codes"}),
+    )
+    .await;
+    h.ok("PUT", "/v1/topics/beta", json!({"name": "Beta news", "opt_in": true}))
+        .await;
+    // Once opt-in, always opt-in: people never agreed to the other kind.
+    assert_eq!(
+        h.call(ADMIN, "PUT", "/v1/topics/beta", json!({"name": "Beta news"}))
+            .await
+            .0,
+        409
+    );
+    let t = NewTemplate {
+        channel: Channel::Email,
+        subject: Some("News".into()),
+        body: "<html><body><p>Hi</p><a href=\"{{ preferences_url }}\">Preferences</a></body></html>".into(),
+        text: None,
+        link: None,
+    };
+    templates::save(&h.w.pool, h.w.tenant, "m", &t, "t", Utc::now())
+        .await
+        .unwrap();
+    let step = |id: &str, topic: &str, next: &str| json!({"id": id, "kind": "message", "channel": "email", "template": "m", "topic": topic, "next": next});
+    let bad =
+        h.w.journeys()
+            .create("bad", &on("go", "a", json!([step("a", "nope", "end"), end()])))
+            .await
+            .unwrap()
+            .id;
+    let Err(pyoutreach::Error::Issues(i)) = h.w.journeys().publish(bad).await else {
+        panic!("an unknown topic")
+    };
+    assert_eq!(i[0].code, "topic");
+    let mut service = step("a", "offers", "end");
+    service["purpose"] = json!("transactional");
+    let svc =
+        h.w.journeys()
+            .create("svc", &on("go", "a", json!([service, end()])))
+            .await
+            .unwrap()
+            .id;
+    assert!(
+        h.w.journeys().publish(svc).await.is_err(),
+        "a transactional message has no topic"
+    );
+    let g = on(
+        "go",
+        "a",
+        json!([step("a", "offers", "b"), step("b", "beta", "end"), end()]),
+    );
+    let id = h.w.journeys().create("news", &g).await.unwrap().id;
+    h.w.journeys().publish(id).await.unwrap();
+    let (base, seen) = resend(&h.w).await;
+    h.ok(
+        "PATCH",
+        "/v1/customers/ann",
+        json!({"profile": {"email": "ann@example.com"}, "marketing": {"email": true}, "source": "form"}),
+    )
+    .await;
+    let statuses = || async {
+        sqlx::query_as::<_, (String, String, Option<Value>)>(
+            "SELECT node_id, status, detail FROM outbox_messages WHERE customer_id='ann' ORDER BY created_at, node_id",
+        )
+        .fetch_all(&h.w.pool)
+        .await
+        .unwrap()
+    };
+
+    // Offers go to all who did not say no; beta news only to who said yes.
+    h.w.event("ann", "go", json!({})).await;
+    h.run_alone(&base).await;
+    h.run_alone(&base).await;
+    let s = statuses().await;
+    assert_eq!((s[0].1.as_str(), s[1].1.as_str()), ("sent", "suppressed"), "{s:?}");
+    assert_eq!(s[1].2.as_ref().unwrap()["detail"][0]["reason"], "not_chosen");
+    let mail: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
+    let html = mail["html"].as_str().unwrap();
+    let rest = html
+        .split("https://go.example/v1/t/p/")
+        .nth(1)
+        .expect("the customer's own preference link");
+    let page = format!("{}/v1/t/p/{}", h.base, rest.split('"').next().unwrap());
+
+    // Looking changes nothing; the form shows what applies now.
+    let shown = h.http.get(&page).send().await.unwrap().text().await.unwrap();
+    assert!(
+        shown.contains("name=\"topic.offers\" checked> Offers") && shown.contains("Sales &amp; codes"),
+        "{shown}"
+    );
+    assert!(shown.contains("name=\"topic.beta\"> Beta news") && shown.contains("name=\"email\" checked"));
+    let saved = h
+        .http
+        .post(&page)
+        .form(&[("email", "on"), ("topic.beta", "on")])
+        .send()
+        .await
+        .unwrap();
+    assert!(saved.text().await.unwrap().contains("Saved."));
+    let mine = h.ok("GET", "/v1/customers/ann/preferences", Value::Null).await;
+    assert_eq!(mine["topics"], json!({"beta": true, "offers": false}));
+    let event: i64 = sqlx::query_scalar("SELECT count(*) FROM event_inbox WHERE event_type='email.preferences'")
+        .fetch_one(&h.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(event, 1);
+
+    h.w.event("ann", "go", json!({})).await;
+    h.run_alone(&base).await;
+    h.run_alone(&base).await;
+    let s = statuses().await;
+    assert_eq!((s[2].1.as_str(), s[3].1.as_str()), ("suppressed", "sent"), "{s:?}");
+    assert_eq!(s[2].2.as_ref().unwrap()["detail"][0]["reason"], "declined");
+
+    // Other systems set them too; nothing unknown is accepted.
+    let set = |b: Value| h.call(INGEST, "PUT", "/v1/customers/ann/preferences", b);
+    assert_eq!(set(json!({"topics": {"offers": true}})).await.0, 200);
+    assert_eq!(set(json!({"topics": {"other": true}})).await.0, 422);
+    assert_eq!(set(json!({"channels": {"fax": true}})).await.0, 422);
+    assert_eq!(
+        h.call(INGEST, "GET", "/v1/customers/ann/preferences", Value::Null)
+            .await
+            .0,
+        403
+    );
+
+    // A retired topic is no longer offered or sent.
+    assert_eq!(h.call(ADMIN, "DELETE", "/v1/topics/beta", Value::Null).await.0, 204);
+    h.w.event("ann", "go", json!({})).await;
+    h.run_alone(&base).await;
+    h.run_alone(&base).await;
+    let s = statuses().await;
+    assert_eq!((s[4].1.as_str(), s[5].1.as_str()), ("sent", "suppressed"), "{s:?}");
+    assert_eq!(s[5].2.as_ref().unwrap()["detail"][0]["reason"], "topic_retired");
+    assert!(!h
+        .http
+        .get(&page)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+        .contains("Beta"));
+}

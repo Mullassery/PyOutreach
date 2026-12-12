@@ -122,7 +122,8 @@ pub async fn require(State((keys, pool)): State<(Keys, PgPool)>, mut request: Re
         Role::Ingest => {
             request.method() == Method::POST
                 && (["/v1/events", "/v1/analytics/events"].contains(&path) || path.starts_with("/v1/sources/"))
-                || (request.method() == Method::PUT && path == "/v1/products")
+                || (request.method() == Method::PUT
+                    && (path == "/v1/products" || path.starts_with("/v1/customers/") && path.ends_with("/preferences")))
         }
     };
     if !allowed {

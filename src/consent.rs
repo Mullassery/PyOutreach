@@ -380,6 +380,7 @@ pub async fn check(
     customer: &str,
     channel: &str,
     purpose: &str,
+    topic: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Local> {
     let marketing = purpose != "transactional";
@@ -397,6 +398,13 @@ pub async fn check(
     }
     if !marketing {
         return Ok(Local::Allowed);
+    }
+    if let Some(topic) = topic {
+        if let Some(why) = crate::preferences::declined(&mut *db, tenant, customer, topic).await? {
+            return Ok(Local::Blocked(
+                json!([{"kind": "topic", "topic": topic, "reason": why}]),
+            ));
+        }
     }
     // Without a link, the subject may simply be named like the customer.
     let states: Vec<(Option<Value>, i64, bool)> = sqlx::query_as(

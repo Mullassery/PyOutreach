@@ -81,7 +81,11 @@ CREATE TABLE topics (
     key         text NOT NULL,
     name        text NOT NULL,
     description text NOT NULL DEFAULT '',
+    -- Opt in: only for those who said yes. Otherwise for all who did not say no.
+    opt_in      boolean NOT NULL DEFAULT false,
     created_at  timestamptz NOT NULL,
+    -- Retired topics are no longer offered, and their messages are not sent.
+    retired_at  timestamptz,
     PRIMARY KEY (tenant_id, key)
 );
 CREATE TABLE topic_choices (

@@ -828,6 +828,15 @@ async fn erasure_leaves_nothing_behind(pool: PgPool) {
     w.event("alias-zqx", "cart.updated", json!({"email": "person-zqx@example.com"}))
         .await;
     w.audience("alias-zqx", true, 1).await;
+    sqlx::query("INSERT INTO topics VALUES ($1,'offers','Offers','',false,now(),NULL)")
+        .bind(w.tenant)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let no = serde_json::from_value(json!({"topics": {"offers": false}})).unwrap();
+    pyoutreach::preferences::choose(&w.pool, w.tenant, "alias-zqx", &no, "page", chrono::Utc::now())
+        .await
+        .unwrap();
     w.settle().await;
     w.intake()
         .merge_customers(w.tenant, "alias-zqx", "person-zqx")

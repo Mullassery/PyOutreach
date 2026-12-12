@@ -32,6 +32,7 @@ pub mod hub;
 pub mod intake;
 pub mod journeys;
 pub mod outbox;
+pub mod preferences;
 pub mod privacy;
 pub mod push;
 pub mod quality;

@@ -389,6 +389,7 @@ impl Runner {
                 template,
                 purpose,
                 next,
+                ..
             } => Outcome::Advance {
                 next: next.clone(),
                 detail: json!({"channel": channel, "template": template}),
@@ -427,9 +428,11 @@ impl Runner {
                 if let Some((channel, template, purpose)) = message {
                     sqlx::query(
                         "INSERT INTO outbox_messages (id, tenant_id, execution_id, step_no, node_id, customer_id, channel,
-                            template, context, status, next_attempt_at, expires_at, created_at, purpose, template_version)
+                            template, context, status, next_attempt_at, expires_at, created_at, purpose, template_version, topic)
                          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'queued',$10,$11,$10,$14,
-                            (SELECT (template_versions->>$8)::int FROM journey_versions WHERE journey_id=$12 AND version=$13))",
+                            (SELECT (template_versions->>$8)::int FROM journey_versions WHERE journey_id=$12 AND version=$13),
+                            (SELECT n->>'topic' FROM journey_versions v, jsonb_array_elements(v.graph->'nodes') n
+                             WHERE v.journey_id=$12 AND v.version=$13 AND n->>'id'=$5))",
                     )
                     .bind(Uuid::new_v4())
                     .bind(claim.tenant_id)

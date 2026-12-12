@@ -139,6 +139,45 @@ impl Journeys<'_> {
     async fn resolve(&self, tx: &mut Tx<'_>, graph: &Graph) -> Result<(Vec<Issue>, Value)> {
         let mut issues = vec![];
         let mut versions = json!({});
+        for (topic, nodes) in graph.topics() {
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM topics WHERE tenant_id=$1 AND key=$2 AND retired_at IS NULL)",
+            )
+            .bind(self.tenant)
+            .bind(topic)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !live {
+                for node in nodes {
+                    issues.push(Issue {
+                        code: "topic",
+                        node: Some(node.to_string()),
+                        message: format!("there is no topic called '{topic}'"),
+                    });
+                }
+            }
+        }
+        // An archived email is kept for the record, not for new sends.
+        let archived: Vec<String> = sqlx::query_scalar(
+            "SELECT key FROM email_designs WHERE tenant_id=$1 AND key = ANY($2) AND archived_at IS NOT NULL",
+        )
+        .bind(self.tenant)
+        .bind(graph.templates().keys().map(|k| k.to_string()).collect::<Vec<_>>())
+        .fetch_all(&mut **tx)
+        .await?;
+        for (key, uses) in graph.templates() {
+            if archived.iter().any(|a| a == key) {
+                for (node, _) in uses {
+                    issues.push(Issue {
+                        code: "template",
+                        node: Some(node.to_string()),
+                        message: format!(
+                            "the email '{key}' is archived; restore it in the Email Studio or choose another"
+                        ),
+                    });
+                }
+            }
+        }
         for (key, uses) in graph.templates() {
             let latest: Option<(i32, String)> = sqlx::query_as(
                 "SELECT version, channel FROM templates WHERE tenant_id=$1 AND key=$2 ORDER BY version DESC LIMIT 1",

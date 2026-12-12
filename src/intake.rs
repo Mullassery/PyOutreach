@@ -510,6 +510,11 @@ impl Intake {
                  FROM channel_permissions WHERE tenant_id=$1 AND customer_id=$2
                  ON CONFLICT (tenant_id, customer_id, channel) DO UPDATE SET allowed=false, source=EXCLUDED.source,
                     decided_at=EXCLUDED.decided_at WHERE channel_permissions.allowed AND NOT EXCLUDED.allowed",
+                // Here too a "no" from either of them stands.
+                "INSERT INTO topic_choices SELECT tenant_id, $3, topic, wanted, source, decided_at
+                 FROM topic_choices WHERE tenant_id=$1 AND customer_id=$2
+                 ON CONFLICT (tenant_id, customer_id, topic) DO UPDATE SET wanted=false, source=EXCLUDED.source,
+                    decided_at=EXCLUDED.decided_at WHERE topic_choices.wanted AND NOT EXCLUDED.wanted",
                 "INSERT INTO customers SELECT tenant_id, $3, profile, changed_at, archived, updated_at
                  FROM customers WHERE tenant_id=$1 AND customer_id=$2 ON CONFLICT DO NOTHING",
             ] {
@@ -519,6 +524,7 @@ impl Intake {
                 "audience_members",
                 "processing_restrictions",
                 "channel_permissions",
+                "topic_choices",
                 "customers",
             ] {
                 sqlx::query(&format!("DELETE FROM {table} WHERE tenant_id=$1 AND customer_id=$2"))
@@ -636,6 +642,7 @@ impl Intake {
             "DELETE FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM customers WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM channel_permissions WHERE tenant_id=$1 AND customer_id=$2",
+            "DELETE FROM topic_choices WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM quarantine WHERE tenant_id=$1 AND (customer_id=$2 OR customer_id IN
                 (SELECT alias_id FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2))",
             "DELETE FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2",

@@ -128,6 +128,10 @@ pub enum NodeKind {
         template: String,
         #[serde(default)]
         purpose: Purpose,
+        /// A marketing message about this topic goes only to customers whose
+        /// preferences allow it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<String>,
         next: String,
     },
     /// Finished normally.
@@ -300,6 +304,17 @@ impl Graph {
     }
 
     /// Template key to the steps and channels that use it.
+    /// Topics, and the steps that send about each.
+    pub fn topics(&self) -> BTreeMap<&str, Vec<&str>> {
+        let mut out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for n in &self.nodes {
+            if let NodeKind::Message { topic: Some(t), .. } = &n.kind {
+                out.entry(t).or_default().push(&n.id);
+            }
+        }
+        out
+    }
+
     pub fn templates(&self) -> BTreeMap<&str, Vec<(&str, Channel)>> {
         let mut out: BTreeMap<&str, Vec<(&str, Channel)>> = BTreeMap::new();
         for n in &self.nodes {
@@ -461,6 +476,15 @@ impl Graph {
                 NodeKind::Message { template, .. } if template.trim().is_empty() => {
                     add("template", id, "choose a template".into())
                 }
+                NodeKind::Message {
+                    topic: Some(_),
+                    purpose: Purpose::Transactional,
+                    ..
+                } => add(
+                    "topic",
+                    id,
+                    "a transactional message goes regardless of topics; take the topic out".into(),
+                ),
                 _ => {}
             }
             for c in n.kind.conditions() {
