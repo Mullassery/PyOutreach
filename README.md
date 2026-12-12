@@ -1,21 +1,68 @@
 # PyOutreach
 
-Self-hosted customer journey orchestration on Postgres. A journey waits, branches, reacts to what customers do, and sends email, push, SMS and WhatsApp messages. It survives crashes and restarts, and it never sends a message that consent does not allow.
+**Self-hosted customer journey orchestration that runs on nothing but Postgres.**
 
-PyOutreach is the journey engine of the [Mullassery MarTech stack](https://github.com/Mullassery/Mullassery), and the only one in it. It also works on its own.
+PyOutreach moves each customer through journeys you design: it waits, branches, reacts to what they do, calls your other systems, and sends email, push, SMS and WhatsApp. Every step is a database transaction, so a crash, a restart or a deploy never loses a customer or sends a message twice. Consent is checked just before every send, never earlier.
 
-> **Status: alpha.** The engine, API, push SDKs and integrations are built and tested. There is no visual designer or analytics yet. [docs/STATUS.md](docs/STATUS.md) lists what is done, what has been tested and how, and what is missing.
-
-## Install
+One Rust binary, one Postgres database, and a typed Python client. No Kafka, no Redis, no workflow engine to run beside it.
 
 ```bash
-pip install git+https://github.com/Mullassery/PyOutreach     # needs Rust
-uv tool install git+https://github.com/Mullassery/PyOutreach  # the server command only
+pip install pyoutreach
 ```
 
-The package holds the `pyoutreach` server command and a typed Python client with no dependencies. The Wheels workflow builds wheels for Linux, macOS and Windows that need no Rust. It is not on PyPI yet.
+> **Status: alpha.** The engine, API, Email Studio, push SDKs, reports and integrations are built and tested against real Postgres. There is no visual canvas for journeys yet: they are JSON, checked by a validation endpoint. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
 
-## Start
+## Why PyOutreach
+
+- **Correct under failure.** A step, its history and the message it causes commit together. Workers hold leases with fencing tokens, and a message whose provider never answered is marked `unknown` instead of being guessed at. The test suite kills the server dozens of times mid-journey and checks that nothing was lost or repeated.
+- **Consent is a gate, not a filter.** Restrictions, consent records, topic choices, contact limits and quiet hours are checked under the customer's lock just before sending. A withdrawal stops a message that was already being prepared.
+- **Bad data does not reach customers.** Event contracts, quarantine with correct-and-release, entry limits, and undoing a whole bad load. A template value that is missing stops the message rather than sending "Hi ,".
+- **Rehearse before going live.** A sandbox is a copy with its own customers and a clock you move forward. Only the exact version you rehearsed can be promoted.
+- **Yours to run.** Apache-2.0, self-hosted, and your customer data stays in your database.
+
+## What a journey can do
+
+```json
+{
+  "trigger": {"kind": "event", "event_type": "trial.started"},
+  "entry": "welcome",
+  "nodes": [
+    {"id": "welcome", "kind": "message", "channel": "email", "template": "welcome",
+     "wait_for": "opened", "within": {"amount": 3, "unit": "days"},
+     "on_timeout": "nudge", "next": "crm"},
+    {"id": "nudge", "kind": "message", "channel": "push", "template": "nudge", "next": "crm",
+     "wait": {"amount": 1, "unit": "days", "at": "09:30", "weekdays": ["mon", "tue", "wed", "thu", "fri"]}},
+    {"id": "crm", "kind": "webhook", "url": "https://crm.example/api/leads",
+     "body": {"id": "{{ customer.id }}", "plan": "{{ event.plan }}"},
+     "signing_secret": "CRM", "save_as": "lead", "next": "renewal"},
+    {"id": "renewal", "kind": "delay", "until": "event.trial_ends_at", "offset": -2, "unit": "days", "next": "offer"},
+    {"id": "offer", "kind": "message", "channel": "email", "template": "upgrade", "topic": "offers", "next": "end"},
+    {"id": "end", "kind": "end"}
+  ]
+}
+```
+
+That journey sends a welcome email and goes on as soon as it is opened, or nudges by push at half past nine on the next weekday where the customer lives. It then tells your CRM and keeps the answer, waits until two days before the trial ends, and sends an offer to customers who have not turned off offers.
+
+## Features
+
+| | |
+|---|---|
+| **Triggers** | An event (with a condition, and one run per order or appointment if you key it), joining an audience, an API call, the journey's own secret webhook address, a one-time or repeating schedule, or another journey finishing |
+| **Steps** | Messages, delays, conditions, weighted splits, waiting for events with a timeout, digests that turn many events into one message, webhook calls, exits |
+| **Timing** | A wait before any step: an interval, a local time or weekday in the customer's time zone, or a date in the data with an offset. Go on once a message was sent, delivered, opened or clicked |
+| **Durability** | One transaction per step, leases, retries with backoff, a dead-letter state, and messages created exactly once |
+| **Email Studio** | A visual email editor at `/studio`: blocks, brands, shared sections with versioned roll-out, translations, variants with an experiment report, link checks, previews per customer, test sends, and approval before publishing |
+| **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server, Amazon SES included. Open and click tracking, one-click unsubscribe, and a preference page in every email |
+| **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked. SMS and WhatsApp through your delivery webhook |
+| **Governance** | Consent records, topics customers choose, restrictions, contact limits across journeys, quiet hours, holdouts, and transactional messages kept separate from marketing |
+| **Reports** | Funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals |
+| **Operations** | Drafts and immutable published versions, inspection of every step a customer took and why, pause, resume, retry and cancel, sandboxes, and roles for admins, designers, ingest and read-only keys |
+| **Privacy** | Access, portability, erasure, restriction and objection requests, with erased people kept only as a fingerprint so a later sync cannot bring them back |
+
+## Quick start
+
+You need a Postgres database. CI runs on Postgres 16.
 
 ```bash
 export DATABASE_URL=postgres://localhost/pyoutreach
@@ -23,14 +70,15 @@ export PYOUTREACH_API_KEYS='{"replace-with-a-long-random-key": {"name": "ops", "
 pyoutreach serve
 ```
 
-`serve` creates the tables, then runs the API and the workers. To scale, run `pyoutreach api` and as many `pyoutreach worker` processes as you need. `pyoutreach --help` lists every setting.
+`serve` creates the tables, then runs the API and the workers on port 8088. To scale, run `pyoutreach api` and as many `pyoutreach worker` processes as you need. `pyoutreach --help` lists every setting. Open `http://127.0.0.1:8088/studio` for the Email Studio.
 
 ```python
 from pyoutreach import Client
 
 outreach = Client("http://127.0.0.1:8088", "replace-with-a-long-random-key")
+outreach.update_customer("c-42", profile={"first_name": "Ann", "email": "ann@example.com"}, marketing={"email": True})
 outreach.save_template("cart", "email",
-    '<p>Hi {{ profile["core/person@1.0"].first_name | default: "there" }}, you left {{ event.items }} items.</p>',
+    "<p>Hi {{ customer.first_name | default: 'there' }}, you left {{ event.items }} items.</p>",
     subject="Still interested?")
 
 journey = outreach.create_journey("Abandoned cart", {
@@ -45,37 +93,59 @@ journey = outreach.create_journey("Abandoned cart", {
     ],
 })
 outreach.publish(journey["id"])
-outreach.send_event("cart.updated", customer_id="...", data={"items": 3})
+outreach.send_event("cart.updated", customer_id="c-42", data={"items": 3})
 ```
 
-## What it does
+Email goes out once a provider is set with `outreach.set_email_provider(...)`; until then the journey runs and the message waits. [docs/API.md](docs/API.md) has the settings for each provider.
+
+## Install
+
+```bash
+pip install pyoutreach            # the server command and the Python client
+uv tool install pyoutreach        # only the server command, in its own environment
+```
+
+The package holds the `pyoutreach` server and a typed Python client with no dependencies. Wheels need no Rust: Linux and macOS on x86 and ARM, and Windows on x86, for Python 3.9 or later.
+
+Until the first release reaches PyPI, install from the repository, which builds with Rust:
+
+```bash
+pip install git+https://github.com/Mullassery/PyOutreach
+uv tool install git+https://github.com/Mullassery/PyOutreach
+```
+
+## How it fits
+
+PyOutreach works on its own, keeping its own customers. It is also the journey engine of the [Mullassery MarTech stack](https://github.com/Mullassery/Mullassery):
 
 | | |
 |---|---|
-| **Journeys** | Event, audience and API triggers; delays, conditions, splits, waiting for events with a timeout; re-entry rules; drafts and immutable published versions |
-| **Durability** | One database transaction per step, leases, retries with a dead-letter state, and no message created twice |
-| **Sandboxes** | Rehearse a journey against test customers with a clock you control. Promote exactly what was rehearsed |
-| **Wrong data** | Event contracts, quarantine with correct-and-release, entry limits, and undoing a whole bad load |
-| **Audiences** | Sync or import, share between journeys, retire safely |
-| **Templates** | Versioned [Liquid](https://shopify.github.io/liquid/) templates for every channel. A missing value stops the message instead of sending "Hi ," |
-| **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server (Amazon SES included) |
-| **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked |
-| **Consent** | [PyConsent](https://github.com/Mullassery/PyConsent) records and PyCustomerHub decisions, checked just before every send |
-| **Data requests** | [PyDSR](https://github.com/Mullassery/PyDSR) access, portability, erasure, restriction and objection |
+| [PyCustomerHub](https://github.com/Mullassery/PyCustomerHub) | Optional. Profiles, identity, events, audiences and consent decisions. When it is set, profiles are read from it, never copied |
+| [PyReverseETL](https://github.com/Mullassery/PyReverseETL) | Syncs audiences from your warehouse incrementally, or posts to a journey's address |
+| [PyConsent](https://github.com/Mullassery/PyConsent) | Consent records, applied by the same rules here as everywhere in the stack |
+| [PyDSR](https://github.com/Mullassery/PyDSR) | Data subject requests |
+| Squid-CRM | Calls PyOutreach directly, or through PyCustomerHub |
 
 ## Documentation
 
-- [docs/API.md](docs/API.md): journeys, endpoints and payloads
-- [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md): PyCustomerHub, PyReverseETL, PyConsent, PyDSR and delivery contracts
-- [docs/PUSH.md](docs/PUSH.md): setting up web, Android and iOS push
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works, and why
+- [docs/API.md](docs/API.md): every endpoint, the journey format, waits, triggers, the Email Studio and reports
+- [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md): PyCustomerHub, PyReverseETL, PyConsent, PyDSR, webhooks in and out, and delivery contracts
+- [docs/PUSH.md](docs/PUSH.md): web, Android and iOS push
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works, the guarantees it gives, and why
 - [docs/STATUS.md](docs/STATUS.md): checklist, test evidence and known limitations
 
 ## Development
 
 ```bash
-export DATABASE_URL=postgres://localhost/postgres   # tests create their own databases
+export DATABASE_URL=postgres://localhost/postgres   # each test creates its own database
 cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
-Licensed under Apache-2.0.
+The Python package's tests run the installed server: `pip install .` then `PYOUTREACH_TEST_DATABASE_URL=... python tests/python/test_pyoutreach.py`.
+
+Ideas were studied from Dittofeed, Adobe Journey Optimizer, Braze, Iterable, Customer.io, Laudspeaker and Novu. No code was taken from any of them.
+
+## License
+
+Apache-2.0

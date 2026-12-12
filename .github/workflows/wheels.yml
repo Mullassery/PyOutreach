@@ -1,6 +1,8 @@
 name: Wheels
-# Builds a wheel for each system and installs it there. Nothing is published:
-# the wheels are run artifacts.
+# Builds a wheel for each system and installs it there. A tag starting with v
+# also publishes the wheels and the source to PyPI, through PyPI's trusted
+# publishing: no token is stored here. On PyPI, the project must trust this
+# repository, the workflow wheels.yml and the environment pypi.
 on:
   push: {tags: ['v*']}
   pull_request: {paths: [.github/workflows/wheels.yml, pyproject.toml]}
@@ -39,3 +41,23 @@ jobs:
           python -c "from pyoutreach import Client; print(Client(api_key='k'))"
           uv tool install dist/*.whl
           uvx --from dist/*.whl pyoutreach --version
+
+  sdist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with: {command: sdist, args: --out dist}
+      - uses: actions/upload-artifact@v4
+        with: {name: sdist, path: dist}
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [wheel, sdist]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions: {id-token: write}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: dist, merge-multiple: true}
+      - uses: pypa/gh-action-pypi-publish@release/v1
