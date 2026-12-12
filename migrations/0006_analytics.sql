@@ -162,7 +162,7 @@ BEGIN
     SELECT NEW.tenant_id, 'message:' || NEW.id || ':' || NEW.status, 'pyoutreach', 'message.' || NEW.status,
         COALESCE(NEW.finished_at, NEW.created_at), COALESCE(NEW.finished_at, NEW.created_at), NEW.customer_id, 'journey', NEW.channel,
         e.journey_id, e.version, NEW.node_id, e.id, NEW.id, jsonb_strip_nulls(jsonb_build_object('template', NEW.template,
-        'template_version', NEW.template_version, 'purpose', NEW.purpose, 'reason', NEW.detail->'reason'))
+        'template_version', NEW.template_version, 'purpose', NEW.purpose, 'variant', NEW.variant, 'language', NEW.language, 'reason', NEW.detail->'reason'))
     FROM executions e WHERE e.id=NEW.execution_id
     ON CONFLICT DO NOTHING;
     RETURN NULL;

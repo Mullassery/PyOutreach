@@ -34,7 +34,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::graph::Channel;
-use crate::{audit, Error, Result};
+use crate::{audit, Error, Result, Tx};
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Template {
@@ -45,6 +45,10 @@ pub struct Template {
     pub content: NewTemplate,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
+    /// For email made in the studio: its design, languages and variants.
+    #[sqlx(json(nullable))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub studio: Option<Published>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -62,15 +66,41 @@ pub struct NewTemplate {
     pub link: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What the studio adds to a template version. The template's own subject,
+/// body and text are variant A in the design's own language.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Published {
+    pub design: Value,
+    pub brand: Option<String>,
+    /// The compiler version that made the HTML.
+    pub compiler: i32,
+    #[serde(default)]
+    pub components: BTreeMap<String, i32>,
+    pub options: Vec<Choice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub variant: String,
+    pub weight: u32,
+    /// Empty for the design's own.
+    pub language: String,
+    #[serde(flatten)]
+    pub content: crate::studio::compile::Compiled,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rendered {
     pub subject: Option<String>,
     pub body: String,
     pub text: Option<String>,
     pub link: Option<String>,
+    /// Instead of the email provider's sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
-const COLS: &str = "key, version, channel, subject, body, text, link, created_by, created_at";
+const COLS: &str = "key, version, channel, subject, body, text, link, created_by, created_at, studio";
 
 pub async fn save(
     pool: &PgPool,
@@ -85,15 +115,32 @@ pub async fn save(
             "a template needs a key of at most 200 characters".into(),
         ));
     }
-    t.check()?;
+    if t.channel == Channel::Email {
+        crate::studio::direct_email_allowed(pool, tenant, key).await?;
+    }
     let mut tx = pool.begin().await?;
+    let saved = save_in(&mut tx, tenant, key, t, None, actor, now).await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+pub(crate) async fn save_in(
+    tx: &mut Tx<'_>,
+    tenant: Uuid,
+    key: &str,
+    t: &NewTemplate,
+    studio: Option<&Published>,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> Result<Template> {
+    t.check()?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 2))")
         .bind(format!("{tenant}:{key}"))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     let saved: Template = sqlx::query_as(&format!(
-        "INSERT INTO templates (tenant_id, key, version, channel, subject, body, text, link, created_by, created_at)
-         VALUES ($1,$2,(SELECT COALESCE(MAX(version),0)+1 FROM templates WHERE tenant_id=$1 AND key=$2),$3,$4,$5,$9,$6,$7,$8) RETURNING {COLS}"
+        "INSERT INTO templates (tenant_id, key, version, channel, subject, body, text, link, created_by, created_at, studio)
+         VALUES ($1,$2,(SELECT COALESCE(MAX(version),0)+1 FROM templates WHERE tenant_id=$1 AND key=$2),$3,$4,$5,$9,$6,$7,$8,$10) RETURNING {COLS}"
     ))
     .bind(tenant)
     .bind(key)
@@ -104,10 +151,11 @@ pub async fn save(
     .bind(actor)
     .bind(now)
     .bind(&t.text)
-    .fetch_one(&mut *tx)
+    .bind(studio.map(|s| json!(s)))
+    .fetch_one(&mut **tx)
     .await?;
     audit(
-        &mut tx,
+        tx,
         now,
         tenant,
         actor,
@@ -116,7 +164,6 @@ pub async fn save(
         json!({"version": saved.version}),
     )
     .await?;
-    tx.commit().await?;
     Ok(saved)
 }
 
@@ -428,12 +475,131 @@ fn expand_defaults(text: &str) -> String {
     out + rest
 }
 
+/// Values in an email carry stand-ins for `&` and the like, so text they are
+/// compared with in `{% if customer.city == "Bognor & Regis" %}` must too.
+fn mark_literals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, tag, after)) = rest
+        .split_once("{%")
+        .and_then(|(b, r)| r.split_once("%}").map(|(t, a)| (b, t, a)))
+    {
+        out.push_str(before);
+        out.push_str("{%");
+        rest = after;
+        let word = tag.trim_start_matches(['-', ' ']).split_whitespace().next();
+        if !word.is_some_and(|w| ["if", "elsif", "unless", "when", "case"].contains(&w)) {
+            out.push_str(tag);
+        } else {
+            let mut quote = None;
+            for c in tag.chars() {
+                match quote {
+                    Some(q) if c == q => {
+                        quote = None;
+                        out.push(c);
+                    }
+                    Some(_) => out.push_str(&mark_html(c.encode_utf8(&mut [0; 4]))),
+                    None => {
+                        quote = Some(c).filter(|c| "\"'".contains(*c));
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        out.push_str("%}");
+    }
+    out + rest
+}
+
+#[derive(Debug, FilterParameters)]
+struct MoneyArgs {
+    #[parameter(description = "Such as EUR.", arg_type = "str")]
+    currency: Expression,
+}
+#[derive(Clone, ParseFilter, FilterReflection)]
+#[filter(
+    name = "money",
+    description = "An amount with its currency, such as ₹1,499.00.",
+    parameters(MoneyArgs),
+    parsed(MoneyFilter)
+)]
+struct Money;
+#[derive(Debug, FromFilterParameters, Display_filter)]
+#[name = "money"]
+struct MoneyFilter {
+    #[parameters]
+    args: MoneyArgs,
+}
+impl Filter for MoneyFilter {
+    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> liquid_core::Result<LiquidValue> {
+        let (amount, args) = (input.to_kstr(), self.args.evaluate(runtime)?);
+        let shown = amount.trim().parse::<f64>().ok().filter(|a| a.is_finite());
+        Ok(match shown {
+            // Missing, or already text such as "from 10 euros".
+            None => input.to_value(),
+            Some(a) => LiquidValue::scalar(money(a, &args.currency.to_kstr())),
+        })
+    }
+}
+
+fn money(amount: f64, currency: &str) -> String {
+    let code = currency.trim().to_ascii_uppercase();
+    let sign = match code.as_str() {
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        "INR" => "₹",
+        "JPY" => "¥",
+        "CNY" => "CN¥",
+        "KRW" => "₩",
+        "BRL" => "R$",
+        "AUD" => "A$",
+        "CAD" => "CA$",
+        _ => "",
+    };
+    let digits = match code.as_str() {
+        "JPY" | "KRW" | "VND" | "CLP" | "ISK" => 0,
+        "KWD" | "BHD" | "OMR" | "TND" | "JOD" => 3,
+        _ => 2,
+    };
+    let text = format!("{:.digits$}", amount.abs());
+    let (whole, rest) = text
+        .split_once('.')
+        .map_or((text.as_str(), None), |(w, r)| (w, Some(r)));
+    let mut grouped = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        let left = whole.len() - i;
+        // 12,34,567 in India, 1,234,567 elsewhere.
+        let comma = if code == "INR" {
+            left == 3 || (left > 3 && left % 2 == 1)
+        } else {
+            left % 3 == 0
+        };
+        if i > 0 && comma {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    let cents = rest.map(|r| format!(".{r}")).unwrap_or_default();
+    let minus = if amount < 0.0 && text.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+        "-"
+    } else {
+        ""
+    };
+    if sign.is_empty() && !code.is_empty() {
+        format!("{minus}{code} {grouped}{cents}")
+    } else {
+        format!("{minus}{sign}{grouped}{cents}")
+    }
+}
+
 fn parse(text: &str) -> Result<liquid::Template, String> {
     static PARSER: OnceLock<liquid::Parser> = OnceLock::new();
     PARSER
         .get_or_init(|| {
             liquid::ParserBuilder::with_stdlib()
                 .filter(Fallback)
+                .filter(Money)
                 .build()
                 .expect("the standard library is valid")
         })
@@ -452,8 +618,16 @@ fn fill(text: &str, kind: Kind, data: &Data) -> Result<String, String> {
         Kind::OneLine => s.replace(['\r', '\n'], " "),
         _ => s.to_string(),
     };
-    let root =
+    let mut root =
         json!({"profile": data.profile, "event": data.event, "vars": data.vars, "customer_id": data.customer_id});
+    for (k, v) in data.more.as_object().into_iter().flatten() {
+        root[k] = v.clone();
+    }
+    if text.contains("customer") {
+        root["customer"] = customer(data.customer_id, data.profile);
+    }
+    let marked = (kind == Kind::Html).then(|| mark_literals(text));
+    let text = marked.as_deref().unwrap_or(text);
     let View { inner, .. } = View::new(&root, &prepare);
     let Inner::Object(globals) = inner else {
         unreachable!("built from an object")
@@ -514,6 +688,125 @@ pub struct Data<'a> {
     pub profile: &'a Value,
     pub event: &'a Value,
     pub vars: &'a Value,
+    /// Further names at the top level: `journey`, `products`, `audiences`.
+    pub more: &'a Value,
+}
+
+/// `customer.first_name` without saying which part of the profile has it.
+/// PyCustomerHub keeps fields in groups such as `core/person@1.0`; on a
+/// clash the core ones win.
+pub fn customer(id: &str, profile: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    let (mut groups, mut own) = (vec![], vec![]);
+    for (k, v) in profile.as_object().into_iter().flatten() {
+        match v {
+            Value::Object(o) if k.contains('/') => groups.push((k, o)),
+            _ => own.push((k, v)),
+        }
+    }
+    groups.sort_by_key(|(k, _)| (!k.starts_with("core/"), k.to_string()));
+    let fields = groups.into_iter().flat_map(|(_, o)| o).chain(own);
+    for (k, v) in fields.filter(|(_, v)| !v.is_null()) {
+        out.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    out.insert("id".into(), json!(id));
+    Value::Object(out)
+}
+
+impl Template {
+    /// The variant and language this customer gets. A customer always gets
+    /// the same variant of an email, whatever its version.
+    pub fn choose(&self, customer_id: &str, profile: &Value) -> Option<&Choice> {
+        let options = &self.studio.as_ref()?.options;
+        let mut variants: Vec<(&str, u32)> = vec![];
+        for o in options {
+            if variants.iter().all(|v| v.0 != o.variant) {
+                variants.push((&o.variant, o.weight));
+            }
+        }
+        let total: u64 = variants.iter().map(|v| v.1 as u64).sum();
+        let mut point = crate::graph::fnv(&format!("email:{}:{customer_id}", self.key)).checked_rem(total)?;
+        let (variant, _) = variants.iter().find(|v| {
+            let hit = point < v.1 as u64;
+            if !hit {
+                point -= v.1 as u64;
+            }
+            hit
+        })?;
+        let c = customer(customer_id, profile);
+        let language = ["language", "locale", "preferred_language"]
+            .iter()
+            .find_map(|k| c[*k].as_str());
+        option(options, variant, language.unwrap_or_default())
+    }
+
+    pub fn needs_profile(&self) -> bool {
+        match &self.studio {
+            // Products and languages may depend on it as well.
+            Some(_) => true,
+            None => self.content.needs_profile(),
+        }
+    }
+
+    /// Whether any part of it mentions `name`.
+    pub fn mentions(&self, name: &str) -> bool {
+        let options = self.studio.iter().flat_map(|s| &s.options);
+        self.content
+            .parts()
+            .iter()
+            .any(|p| p.1.is_some_and(|t| t.contains(name)))
+            || options
+                .flat_map(|o| [&o.content.subject, &o.content.html, &o.content.text])
+                .any(|t| t.contains(name))
+    }
+
+    pub fn render(&self, choice: Option<&Choice>, data: &Data) -> Result<Rendered, String> {
+        match choice {
+            Some(c) => c.content.render(data),
+            None => self.content.render(data),
+        }
+    }
+}
+
+/// `de-AT` falls back to `de`, and then to the design's own language.
+pub fn option<'a>(options: &'a [Choice], variant: &str, language: &str) -> Option<&'a Choice> {
+    let wanted = language.replace('_', "-").to_ascii_lowercase();
+    let short = wanted.split('-').next().unwrap_or_default().to_string();
+    let find = |l: &str| {
+        options
+            .iter()
+            .find(|o| o.variant == variant && o.language.to_ascii_lowercase() == l)
+    };
+    find(&wanted).or_else(|| find(&short)).or_else(|| find(""))
+}
+
+impl crate::studio::compile::Compiled {
+    fn template(&self) -> NewTemplate {
+        NewTemplate {
+            channel: Channel::Email,
+            subject: Some(self.subject.clone()),
+            body: self.html.clone(),
+            text: Some(self.text.clone()),
+            link: None,
+        }
+    }
+    pub fn check(&self) -> Result<()> {
+        self.template().check()
+    }
+    pub fn render(&self, data: &Data) -> Result<Rendered, String> {
+        let mut r = self.template().render(data)?;
+        // Conditions that did not apply leave gaps.
+        let text = r.text.take().unwrap_or_default();
+        let mut lines: Vec<&str> = vec![];
+        for l in text.lines().map(str::trim) {
+            if !l.is_empty() || <[&str]>::last(&lines).is_some_and(|l| !l.is_empty()) {
+                lines.push(l);
+            }
+        }
+        r.text = Some(lines.join("\n").trim().to_string());
+        r.from = self.from.clone();
+        Ok(r)
+    }
 }
 
 impl NewTemplate {
@@ -552,9 +845,9 @@ impl NewTemplate {
 
     /// Cheap and may say yes needlessly; it never says no wrongly.
     pub fn needs_profile(&self) -> bool {
-        self.parts()
-            .iter()
-            .any(|(_, t, _)| t.is_some_and(|t| t.contains("profile")))
+        self.parts().iter().any(|(_, t, _)| {
+            t.is_some_and(|t| t.contains("profile") || t.contains("customer.") || t.contains("customer["))
+        })
     }
 
     /// The finished message, or why it cannot be sent.
@@ -568,6 +861,7 @@ impl NewTemplate {
             body: body?.unwrap_or_default(),
             text: text?,
             link: link?,
+            from: None,
         })
     }
 }
@@ -583,6 +877,8 @@ pub struct Preview {
     pub event: Value,
     #[serde(default)]
     pub vars: Value,
+    #[serde(default)]
+    pub more: Value,
 }
 
 impl Preview {
@@ -593,6 +889,7 @@ impl Preview {
             profile: &self.profile,
             event: &self.event,
             vars: &self.vars,
+            more: &self.more,
         };
         self.template.render(&data).map_err(Error::Invalid)
     }
@@ -622,6 +919,7 @@ mod tests {
             profile: &profile,
             event: &event,
             vars: &vars,
+            more: &Value::Null,
         };
         let body = |b: &str| template(Channel::Email, "s", b, None).render(&data).map(|r| r.body);
         for (text, expected) in [

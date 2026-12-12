@@ -78,10 +78,12 @@ pub async fn create(pool: &PgPool, tenant: Uuid, name: &str, actor: &str) -> Res
         "INSERT INTO contact_limits SELECT gen_random_uuid(), $2, channel, max_messages, window_seconds, created_at FROM contact_limits WHERE tenant_id=$1",
         "INSERT INTO event_contracts SELECT $2, event_type, fields, updated_at FROM event_contracts WHERE tenant_id=$1",
         // A sandbox is where publishing directly is the point.
-        "INSERT INTO tenant_settings SELECT $2, unknown_events, max_event_age_seconds, false, quiet_hours FROM tenant_settings WHERE tenant_id=$1",
+        "INSERT INTO tenant_settings SELECT $2, unknown_events, max_event_age_seconds, false, quiet_hours, false, test_recipients FROM tenant_settings WHERE tenant_id=$1",
         "INSERT INTO analytics_goals SELECT $2, key, config, updated_by, updated_at FROM analytics_goals WHERE tenant_id=$1",
         "INSERT INTO audiences SELECT $2, audience_id, name, origin, retired_at, created_at FROM audiences WHERE tenant_id=$1",
-        "INSERT INTO templates SELECT DISTINCT ON (key) $2, key, 1, channel, subject, body, text, link, created_by, created_at
+        "INSERT INTO products SELECT $2, id, title, url, image, price, was, currency, categories, rank, available, updated_at FROM products WHERE tenant_id=$1",
+        "INSERT INTO topics SELECT $2, key, name, description, created_at FROM topics WHERE tenant_id=$1",
+        "INSERT INTO templates SELECT DISTINCT ON (key) $2, key, 1, channel, subject, body, text, link, created_by, created_at, studio
          FROM templates WHERE tenant_id=$1 ORDER BY key, version DESC",
     ] {
         sqlx::query(sql).bind(tenant).bind(s.id).execute(&mut *tx).await?;
@@ -145,6 +147,9 @@ pub async fn remove(pool: &PgPool, tenant: Uuid, id: Uuid, actor: &str) -> Resul
         "analytics_events",
         "analytics_identities",
         "analytics_goals",
+        "products",
+        "topics",
+        "topic_choices",
         "erased_customers",
         "audit_log",
     ] {
@@ -452,16 +457,17 @@ pub async fn promote(
 
     // One transaction: live gets the templates and the version, or neither.
     let graph = Graph::parse_and_validate(&v.graph).map_err(Error::Issues)?;
+    let approval = crate::quality::settings(pool, tenant).await?.require_email_approval;
     let mut tx = pool.begin().await?;
     let mut templates = vec![];
-    for key in graph.templates().keys() {
+    for (key, uses) in graph.templates() {
         let pinned = v.template_versions.get(key).and_then(Value::as_i64).unwrap_or(0) as i32;
         let copied = sqlx::query(
             "INSERT INTO templates SELECT $1, s.key, (SELECT COALESCE(MAX(version),0)+1 FROM templates WHERE tenant_id=$1 AND key=$3),
-                s.channel, s.subject, s.body, s.text, s.link, $5, $6
+                s.channel, s.subject, s.body, s.text, s.link, $5, $6, s.studio
              FROM templates s WHERE s.tenant_id=$2 AND s.key=$3 AND s.version=$4 AND NOT EXISTS (
                 SELECT 1 FROM (SELECT * FROM templates WHERE tenant_id=$1 AND key=$3 ORDER BY version DESC LIMIT 1) l
-                WHERE (l.channel, l.subject, l.body, l.text, l.link) IS NOT DISTINCT FROM (s.channel, s.subject, s.body, s.text, s.link))",
+                WHERE (l.channel, l.subject, l.body, l.text, l.link, l.studio) IS NOT DISTINCT FROM (s.channel, s.subject, s.body, s.text, s.link, s.studio))",
         )
         .bind(tenant)
         .bind(sandbox)
@@ -472,6 +478,11 @@ pub async fn promote(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if copied > 0 && approval && uses.iter().any(|u| u.1 == crate::graph::Channel::Email) {
+            return Err(Error::Conflict(format!(
+                "email '{key}' differs from the approved one live: publish it live through the Email Studio first"
+            )));
+        }
         if copied > 0 {
             templates.push(key.to_string());
         }

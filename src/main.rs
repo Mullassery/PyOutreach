@@ -219,6 +219,7 @@ async fn main() -> anyhow::Result<()> {
         )));
     }
     if let Some(keys) = keys {
+        let app_pool = pool.clone();
         let app = App {
             pool,
             keys,
@@ -231,6 +232,11 @@ async fn main() -> anyhow::Result<()> {
             standalone: hub_url.is_none(),
             squid: Arc::new(squid),
             tracking,
+            profiles: match &hub_url {
+                Some(url) => Arc::new(Hub::new(url, var("PYOUTREACH_HUB_API_KEY").unwrap_or_default())),
+                None => Arc::new(Standalone(app_pool.clone())),
+            },
+            email: Email::default(),
         };
         let bind = var("PYOUTREACH_BIND").unwrap_or_else(|| "127.0.0.1:8088".into());
         let listener = tokio::net::TcpListener::bind(&bind)

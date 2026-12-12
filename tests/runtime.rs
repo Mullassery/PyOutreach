@@ -825,17 +825,17 @@ async fn merged_profiles_keep_their_journeys(pool: PgPool) {
 async fn erasure_leaves_nothing_behind(pool: PgPool) {
     let w = World::new(pool);
     w.publish("cart", cart()).await;
-    w.event("alias-7f3", "cart.updated", json!({"email": "person-7f3@example.com"}))
+    w.event("alias-zqx", "cart.updated", json!({"email": "person-zqx@example.com"}))
         .await;
-    w.audience("alias-7f3", true, 1).await;
+    w.audience("alias-zqx", true, 1).await;
     w.settle().await;
     w.intake()
-        .merge_customers(w.tenant, "alias-7f3", "person-7f3")
+        .merge_customers(w.tenant, "alias-zqx", "person-zqx")
         .await
         .unwrap();
     w.event("bob", "cart.updated", json!({})).await;
     assert_eq!(
-        w.intake().erase_customer(w.tenant, "person-7f3", "dsr").await.unwrap(),
+        w.intake().erase_customer(w.tenant, "person-zqx", "dsr").await.unwrap(),
         1
     );
     let tables: Vec<String> = sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname='public'")
@@ -843,7 +843,7 @@ async fn erasure_leaves_nothing_behind(pool: PgPool) {
         .await
         .unwrap();
     for t in tables {
-        let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {t} x WHERE x::text LIKE '%7f3%'"))
+        let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {t} x WHERE x::text LIKE '%zqx%'"))
             .fetch_one(&w.pool)
             .await
             .unwrap();

@@ -22,6 +22,7 @@ use crate::consent::{self, Local};
 use crate::intake::lock_customer;
 use crate::quality::settings;
 use crate::runner::{ProfileSource, Scope};
+use crate::studio::render;
 use crate::templates::{self, Data, Rendered};
 use crate::{Result, Tx};
 
@@ -43,6 +44,11 @@ pub struct Message {
     /// What the customer will see.
     #[sqlx(skip)]
     pub content: Option<Rendered>,
+    /// Which variant and language of a studio email the customer got.
+    #[sqlx(skip)]
+    pub variant: Option<String>,
+    #[sqlx(skip)]
+    pub language: Option<String>,
     #[serde(skip)]
     pub context: Value,
     /// Fetched just before sending and never stored.
@@ -57,6 +63,32 @@ pub struct Message {
     lease_token: Uuid,
     #[serde(skip)]
     expires_at: DateTime<Utc>,
+}
+
+impl Message {
+    /// A test email, which goes straight to the provider and nowhere else.
+    pub fn test(tenant: Uuid, to: Value, content: Rendered) -> Message {
+        Message {
+            id: Uuid::new_v4(),
+            tenant_id: tenant,
+            customer_id: "test".into(),
+            execution_id: Uuid::nil(),
+            node_id: "test".into(),
+            channel: "email".into(),
+            purpose: "transactional".into(),
+            template: "test".into(),
+            template_version: None,
+            content: Some(content),
+            variant: None,
+            language: None,
+            context: Value::Null,
+            profile: to,
+            attempts: 0,
+            may_have_arrived: false,
+            lease_token: Uuid::nil(),
+            expires_at: DateTime::<Utc>::MAX_UTC,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -227,9 +259,10 @@ impl Outbox {
             }
         }
         match self.render(&m).await? {
-            Ok((content, profile)) => {
+            Ok((content, profile, choice)) => {
                 m.content = Some(content);
                 m.profile = profile;
+                (m.variant, m.language) = choice.map_or((None, None), |(v, l)| (Some(v), Some(l)));
             }
             Err(RenderError::Retry(e)) => {
                 let detail = json!({"reason": "profile_unavailable", "error": e});
@@ -294,7 +327,8 @@ impl Outbox {
         Ok(quiet.until(&profile, self.clock.now()))
     }
 
-    async fn render(&self, m: &Message) -> Result<Result<(Rendered, Value), RenderError>> {
+    #[allow(clippy::type_complexity)]
+    async fn render(&self, m: &Message) -> Result<Result<(Rendered, Value, Option<(String, String)>), RenderError>> {
         let template = match templates::get(&self.pool, m.tenant_id, &m.template, m.template_version).await {
             Ok(t) => t,
             Err(crate::Error::NotFound(_)) => {
@@ -303,7 +337,6 @@ impl Outbox {
             Err(e) => return Err(e),
         };
         // An email also needs the address, which only PyCustomerHub has.
-        let template = template.content;
         let profile = if m.channel == "email" || template.needs_profile() {
             match self.profiles.profile(m.tenant_id, &m.customer_id).await {
                 Ok(p) => p,
@@ -312,14 +345,33 @@ impl Outbox {
         } else {
             Value::Null
         };
+        let event = m.context.pointer("/event/data").unwrap_or(&Value::Null);
+        let choice = template.choose(&m.customer_id, &profile);
+        let place = render::Place {
+            execution: Some(m.execution_id),
+            step: Some(&m.node_id),
+        };
+        let more = render::extras(
+            &self.pool,
+            m.tenant_id,
+            &template,
+            choice,
+            &m.customer_id,
+            &profile,
+            event,
+            place,
+        )
+        .await?;
         let data = Data {
             customer_id: &m.customer_id,
             profile: &profile,
-            event: m.context.pointer("/event/data").unwrap_or(&Value::Null),
+            event,
             vars: m.context.get("vars").unwrap_or(&Value::Null),
+            more: &more,
         };
-        Ok(match template.render(&data) {
-            Ok(content) => Ok((content, profile)),
+        let picked = choice.map(|c| (c.variant.clone(), c.language.clone()));
+        Ok(match template.render(choice, &data) {
+            Ok(content) => Ok((content, profile, picked)),
             Err(e) => Err(RenderError::Failed(json!({"reason": "cannot_render", "error": e}))),
         })
     }
@@ -389,12 +441,14 @@ impl Outbox {
             tx.commit().await?;
             return Ok(None);
         }
-        sqlx::query("UPDATE outbox_messages SET status='sending', reserved_at=$2, attempts=attempts+1, lease_until=$3, rendered=$4, repeatable=$5 WHERE id=$1")
+        sqlx::query("UPDATE outbox_messages SET status='sending', reserved_at=$2, attempts=attempts+1, lease_until=$3, rendered=$4, repeatable=$5, variant=$6, language=$7 WHERE id=$1")
             .bind(m.id)
             .bind(now)
             .bind(now + Duration::seconds(LEASE_SECONDS))
             .bind(json!(m.content))
             .bind(repeatable)
+            .bind(&m.variant)
+            .bind(m.language.as_deref().filter(|l| !l.is_empty()))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

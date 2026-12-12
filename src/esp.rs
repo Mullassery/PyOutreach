@@ -195,6 +195,7 @@ pub async fn remove(pool: &PgPool, tenant: Uuid, actor: &str, now: DateTime<Utc>
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Email {
     http: reqwest::Client,
     /// Tests point every provider at one local address.
@@ -248,20 +249,24 @@ impl Email {
             .filter(|_| config.track_clicks || config.track_opens)
             .map(|t| t.apply(m.id, content, config.track_clicks, config.track_opens));
         let content = tracked.as_ref().unwrap_or(content);
-        let unsubscribe = match &config.unsubscribe_url {
-            None if m.purpose != "marketing" => None,
-            None => tracking.map(|t| format!("<{}>", t.unsubscribe(m.id))),
+        let own = match &config.unsubscribe_url {
+            None => tracking.map(|t| t.unsubscribe(m.id)),
             Some(u) => {
                 let data = Data {
                     customer_id: &m.customer_id,
                     profile: &m.profile,
                     event: &Value::Null,
                     vars: &Value::Null,
+                    more: &Value::Null,
                 };
-                let url = render_link(u, &data).map_err(|e| SendError::Rejected(format!("unsubscribe_url: {e}")))?;
-                Some(format!("<{url}>"))
+                Some(render_link(u, &data).map_err(|e| SendError::Rejected(format!("unsubscribe_url: {e}")))?)
             }
         };
+        let preferences = tracking.map(|t| t.preferences(m.id));
+        let filled = crate::tracking::fill_links(content, own.as_deref(), preferences.as_deref())
+            .map_err(SendError::Rejected)?;
+        let content = &filled;
+        let unsubscribe = own.filter(|_| m.purpose == "marketing").map(|u| format!("<{u}>"));
         if let Provider::Smtp {
             host,
             port,
@@ -292,8 +297,10 @@ impl Email {
     ) -> Result<Option<String>, SendError> {
         // Fixable by the operator, so worth retrying rather than losing.
         let secret = config.secret().map_err(SendError::NotAccepted)?;
-        let from: Mailbox = config
+        let from: Mailbox = c
             .from
+            .as_ref()
+            .unwrap_or(&config.from)
             .parse()
             .map_err(|_| SendError::Rejected("'from' is not valid".into()))?;
         let subject = c.subject.as_deref().unwrap_or_default();
@@ -343,7 +350,7 @@ impl Email {
                     .post(url("https://api.postmarkapp.com", "/email"))
                     .header("x-postmark-server-token", secret)
                     .json(&compact(
-                        json!({"From": config.from, "To": to, "ReplyTo": config.reply_to, "Subject": subject,
+                        json!({"From": c.from.as_ref().unwrap_or(&config.from), "To": to, "ReplyTo": config.reply_to, "Subject": subject,
                         "HtmlBody": c.body, "TextBody": c.text, "MessageStream": stream, "Headers": headers,
                         "Metadata": {"message_id": m.id}}),
                     ))
@@ -355,7 +362,7 @@ impl Email {
                     "https://api.mailgun.net"
                 };
                 let mut form = vec![
-                    ("from".to_string(), config.from.clone()),
+                    ("from".to_string(), c.from.clone().unwrap_or_else(|| config.from.clone())),
                     ("to".into(), to.into()),
                     ("subject".into(), subject.into()),
                     ("html".into(), c.body.clone()),
@@ -375,7 +382,7 @@ impl Email {
                 .bearer_auth(secret)
                 .header("idempotency-key", m.id.to_string())
                 .json(&compact(
-                    json!({"from": config.from, "to": [to], "reply_to": config.reply_to, "subject": subject,
+                    json!({"from": c.from.as_ref().unwrap_or(&config.from), "to": [to], "reply_to": config.reply_to, "subject": subject,
                     "html": c.body, "text": c.text, "headers": header_map}),
                 )),
             Provider::Smtp { .. } => unreachable!("handled by the caller"),
@@ -451,7 +458,7 @@ async fn smtp(
     let parse = |a: &str| a.parse::<Mailbox>().map_err(|e| broken(e.to_string()));
     let mut mail = lettre::Message::builder()
         .message_id(Some(format!("<{}@pyoutreach>", m.id)))
-        .from(parse(&config.from)?)
+        .from(parse(c.from.as_ref().unwrap_or(&config.from))?)
         .to(Mailbox::new(None, to))
         .subject(c.subject.as_deref().unwrap_or_default());
     if let Some(r) = &config.reply_to {

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::intake::{lock_customer, Event, Intake};
 use crate::push::{open, seal};
+use crate::studio::render;
 use crate::templates::Rendered;
 use crate::{Error, Result};
 
@@ -27,6 +28,7 @@ pub enum Kind {
     Clicked,
     Opened,
     Unsubscribed,
+    Preferences,
 }
 impl Kind {
     fn path(self) -> &'static str {
@@ -34,6 +36,7 @@ impl Kind {
             Kind::Clicked => "c",
             Kind::Opened => "o",
             Kind::Unsubscribed => "u",
+            Kind::Preferences => "p",
         }
     }
     fn event(self) -> &'static str {
@@ -41,6 +44,7 @@ impl Kind {
             Kind::Clicked => "email.clicked",
             Kind::Opened => "email.opened",
             Kind::Unsubscribed => "email.unsubscribed",
+            Kind::Preferences => "email.preferences",
         }
     }
 }
@@ -76,11 +80,30 @@ impl Tracking {
         self.link(Kind::Unsubscribed, message, "")
     }
 
+    pub fn preferences(&self, message: Uuid) -> String {
+        self.link(Kind::Preferences, message, "")
+    }
+
+    /// Where this server can be reached, for images it serves.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     /// The same email with its web links and, if asked, a pixel of ours.
     pub fn apply(&self, message: Uuid, content: &Rendered, clicks: bool, opens: bool) -> Rendered {
         let mut content = content.clone();
         if clicks {
-            content.body = replace_links(&content.body, |to| self.link(Kind::Clicked, message, to));
+            content.body = replace_links(&content.body, |to| {
+                // Unsubscribing is never counted as a click, nor slowed by one.
+                if to.starts_with(render::UNSUBSCRIBE)
+                    || to.starts_with(render::PREFERENCES)
+                    || to.starts_with(&self.base)
+                {
+                    to.to_string()
+                } else {
+                    self.link(Kind::Clicked, message, to)
+                }
+            });
         }
         if opens {
             let pixel = format!(
@@ -92,6 +115,32 @@ impl Tracking {
         }
         content
     }
+}
+
+/// Puts each customer's own links where an email asks for them.
+pub fn fill_links(
+    content: &Rendered,
+    unsubscribe: Option<&str>,
+    preferences: Option<&str>,
+) -> Result<Rendered, String> {
+    let mut content = content.clone();
+    let preferences = preferences.or(unsubscribe);
+    for (mark, link) in [(render::UNSUBSCRIBE, unsubscribe), (render::PREFERENCES, preferences)] {
+        let used = content.body.contains(mark) || content.text.as_ref().is_some_and(|t| t.contains(mark));
+        if !used {
+            continue;
+        }
+        let Some(link) = link else {
+            return Err(
+                "the email links to unsubscribe, which needs PYOUTREACH_PUBLIC_URL or the provider's unsubscribe_url"
+                    .into(),
+            );
+        };
+        let html = link.replace('&', "&amp;").replace('"', "&quot;");
+        content.body = content.body.replace(mark, &html);
+        content.text = content.text.map(|t| t.replace(mark, link));
+    }
+    Ok(content)
 }
 
 /// Rewrites the `href` of every `<a>` that leads to a web page.
@@ -204,6 +253,7 @@ mod tests {
             body: html.into(),
             text: Some("https://shop.example".into()),
             link: None,
+            from: None,
         };
         let out = t.apply(id, &given, true, true);
         assert!(out.body.contains("mailto:a@b.c") && out.body.contains("data-href=\"https://no.example\""));

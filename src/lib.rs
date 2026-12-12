@@ -12,6 +12,7 @@
 //! * `privacy`: PyDSR requests, restrictions, and who was erased.
 //! * `hub`: the PyCustomerHub client and its signed webhook contract.
 //! * `customers`, `squid`: profiles and permissions without PyCustomerHub.
+//! * `studio`: designing email, and turning designs into templates.
 //! * `analytics`, `tracking`: what happened, who converted, and why.
 //! * `api`, `auth`: HTTP.
 
@@ -38,6 +39,7 @@ pub mod quiet;
 pub mod runner;
 pub mod sandbox;
 pub mod squid;
+pub mod studio;
 pub mod templates;
 pub mod tracking;
 
@@ -51,7 +53,7 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     Invalid(String),
-    #[error("the journey has problems that must be fixed before it can be published")]
+    #[error("there are problems that must be fixed before this can be published")]
     Issues(Vec<graph::Issue>),
     #[error("this customer's data was erased; lift the erasure first if they came back")]
     Erased,

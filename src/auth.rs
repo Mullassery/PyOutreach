@@ -24,6 +24,9 @@ pub enum Role {
     /// Data pipelines: may only send events and audience changes.
     Ingest,
     ReadOnly,
+    /// Reads everything and edits email in the studio, but cannot approve,
+    /// publish, or change brands.
+    Designer,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,9 +112,17 @@ pub async fn require(State((keys, pool)): State<(Keys, PgPool)>, mut request: Re
     let allowed = match caller.role {
         Role::Admin => true,
         Role::ReadOnly => request.method() == Method::GET,
+        Role::Designer => {
+            let approving = ["/approve", "/reject", "/publish", "/roll-out", "/keep-variant"]
+                .iter()
+                .any(|a| path.ends_with(a));
+            request.method() == Method::GET
+                || (path.starts_with("/v1/studio/") && !path.starts_with("/v1/studio/brands") && !approving)
+        }
         Role::Ingest => {
             request.method() == Method::POST
                 && (["/v1/events", "/v1/analytics/events"].contains(&path) || path.starts_with("/v1/sources/"))
+                || (request.method() == Method::PUT && path == "/v1/products")
         }
     };
     if !allowed {

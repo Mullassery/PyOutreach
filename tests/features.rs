@@ -33,6 +33,7 @@ const SQUID_SECRET: &str = "squid-signing-secret";
 const ADMIN: &str = "admin-key-for-tests";
 const INGEST: &str = "ingest-key-for-tests";
 const READER: &str = "reader-key-for-tests";
+const DESIGNER: &str = "designer-key-for-tests";
 const HUB_SECRET: &str = "hub-signing-secret";
 const CLIENT_SECRET: &str = "client-secret-for-tests-0123456789";
 
@@ -44,11 +45,15 @@ struct Http {
 
 impl Http {
     async fn start(pool: PgPool) -> Self {
+        Self::start_with(pool, None).await
+    }
+    /// Test email goes to `email_base` instead of the real providers.
+    async fn start_with(pool: PgPool, email_base: Option<String>) -> Self {
         let w = World::new(pool.clone());
         let key = |name: &str, tenant, role: &str| json!({"name": name, "tenant_id": tenant, "role": role});
         let keys = json!({
             ADMIN: key("ops", w.tenant, "admin"), INGEST: key("warehouse", w.tenant, "ingest"),
-            READER: key("viewer", w.tenant, "read_only"), "someone-elses-key-123": key("other", Uuid::new_v4(), "admin"),
+            READER: key("viewer", w.tenant, "read_only"), DESIGNER: key("dee", w.tenant, "designer"), "someone-elses-key-123": key("other", Uuid::new_v4(), "admin"),
         });
         let squid =
             json!({SQUID_WORKSPACE: {"tenant_id": w.tenant, "secrets": ["an-older-squid-secret", SQUID_SECRET]}});
@@ -64,6 +69,12 @@ impl Http {
             standalone: true,
             squid: Arc::new(Workspaces::parse(&squid.to_string()).unwrap()),
             tracking: Some(tracking()),
+            profiles: Arc::new(Standalone(w.pool.clone())),
+            email: {
+                let mut e = Email::default();
+                e.api_base = email_base;
+                e
+            },
         };
         let base = serve(router(app)).await;
         Http {
@@ -1672,5 +1683,183 @@ async fn analytics_over_http(pool: PgPool) {
         .await
         .0,
         404
+    );
+}
+
+#[sqlx::test]
+async fn email_studio_over_http(pool: PgPool) {
+    let (provider_base, seen) = provider(|_, _| axum::Json(json!({"id": "t-1"})).into_response()).await;
+    let h = Http::start_with(pool, Some(provider_base)).await;
+    let c = json!({"provider": "resend", "from": "hi@shop.example", "secret_env": "PYOUTREACH_SECRET_STUDIO"});
+    std::env::set_var("PYOUTREACH_SECRET_STUDIO", "s3cret");
+    esp::save(
+        &h.w.pool,
+        h.w.tenant,
+        &serde_json::from_value(c).unwrap(),
+        "t",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    // The editor itself, and what it is built from.
+    let page = h.request("GET", "/studio").send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("frame-ancestors 'none'"));
+    let schema = h.ok("GET", "/v1/studio/schema", json!({})).await;
+    let kinds: Vec<&str> = schema["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["type"].as_str())
+        .collect();
+    assert!(kinds.contains(&"button") && kinds.len() >= 20 && schema["starters"].as_array().unwrap().len() >= 7);
+
+    // A designer makes and edits email, but neither publishes nor brands.
+    let design = json!({"subject": "Hi {{ customer.first_name | default: 'there' }}", "preheader": "p", "sections": [
+        {"columns": [{"blocks": [{"type": "text", "text": "<p>Hello {{ customer.first_name | default: 'there' }}</p>"},
+            {"type": "button", "text": "Go", "href": "https://shop.example"}]}]},
+        {"columns": [{"blocks": [{"type": "address", "text": "1 High St"}, {"type": "unsubscribe", "text": "Stop"}]}]}],
+        "sample": {"profile": {"first_name": "Sam"}}});
+    let (status, e) = h
+        .call(
+            DESIGNER,
+            "POST",
+            "/v1/studio/emails",
+            json!({"key": "hello", "name": "Hello", "design": design}),
+        )
+        .await;
+    assert_eq!(status, 201, "{e}");
+    assert_eq!(
+        h.call(DESIGNER, "POST", "/v1/studio/emails/hello/publish", json!({}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        h.call(DESIGNER, "PUT", "/v1/studio/brands/x", json!({"name": "X"}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        h.call(READER, "POST", "/v1/studio/emails", json!({"key": "y", "name": "Y"}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(h.call(DESIGNER, "GET", "/v1/journeys", json!({})).await.0, 200);
+    assert_eq!(h.call(DESIGNER, "POST", "/v1/journeys", json!({})).await.0, 403);
+
+    // What the editor shows while working, and code mode.
+    let shown = h
+        .call(DESIGNER, "POST", "/v1/studio/render", json!({"design": design}))
+        .await
+        .1;
+    assert!(
+        shown["html"].as_str().unwrap().contains("<table") && shown["findings"].as_array().unwrap().is_empty(),
+        "{shown}"
+    );
+    let markup = h.ok("POST", "/v1/studio/convert", json!({"design": design})).await["markup"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let back = h
+        .ok(
+            "POST",
+            "/v1/studio/convert",
+            json!({"design": design, "markup": markup}),
+        )
+        .await;
+    assert_eq!(
+        back["design"]["sections"][0]["columns"][0]["blocks"][1]["href"],
+        "https://shop.example"
+    );
+    let preview = h.ok("POST", "/v1/studio/emails/hello/preview", json!({})).await;
+    assert_eq!(preview["subject"], "Hi Sam");
+
+    // Test email only goes to allowed addresses, and is marked.
+    let to = json!({"to": ["qa@shop.example"]});
+    assert_eq!(
+        h.call(DESIGNER, "POST", "/v1/studio/emails/hello/test", to.clone())
+            .await
+            .0,
+        409
+    );
+    h.ok("PUT", "/v1/settings", json!({"test_recipients": ["@shop.example"]}))
+        .await;
+    let sent = h.call(DESIGNER, "POST", "/v1/studio/emails/hello/test", to).await;
+    assert_eq!(sent.0, 200, "{}", sent.1);
+    let got: Value = serde_json::from_slice(&seen.lock().unwrap().last().unwrap().2).unwrap();
+    assert_eq!(
+        (got["to"][0].as_str(), got["subject"].as_str()),
+        (Some("qa@shop.example"), Some("[Test] Hi Sam"))
+    );
+    assert!(
+        !got["html"].as_str().unwrap().contains(".invalid"),
+        "no stand-in links leave"
+    );
+
+    // Publishing makes a template journeys can use, and the version is fixed.
+    let published = h.ok("POST", "/v1/studio/emails/hello/publish", json!({})).await;
+    assert_eq!(published["version"], 1);
+    assert_eq!(h.ok("GET", "/v1/templates/hello", json!({})).await["version"], 1);
+    assert_eq!(
+        h.call(
+            ADMIN,
+            "PUT",
+            "/v1/templates/hello",
+            json!({"channel": "email", "subject": "s", "body": "b"})
+        )
+        .await
+        .0,
+        409
+    );
+
+    // Images: checked by their content, served to anyone.
+    let png = [&[0x89, b'P', b'N', b'G', 13, 10, 26, 10][..], &[0; 20]].concat();
+    let r = h
+        .request("POST", "/v1/studio/assets?name=hero%20shot.png")
+        .bearer_auth(DESIGNER)
+        .body(png.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let asset: Value = r.json().await.unwrap();
+    let url = asset["url"].as_str().unwrap();
+    assert!(url.ends_with("/hero-shot.png"), "{url}");
+    let path = &url[url.find("/v1/media/").unwrap()..];
+    let served = h.request("GET", path).send().await.unwrap();
+    assert_eq!(served.headers()["content-type"], "image/png");
+    assert_eq!(served.bytes().await.unwrap().to_vec(), png);
+    let fake = h
+        .request("POST", "/v1/studio/assets")
+        .bearer_auth(DESIGNER)
+        .body("<svg onload=alert(1)>")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fake.status(), 422);
+
+    // The catalogue comes from the warehouse key.
+    let products = json!({"products": [{"id": "p1", "title": "Tea", "url": "https://shop.example/tea", "price": 4, "currency": "eur",
+        "categories": ["tea"]}]});
+    assert_eq!(h.call(INGEST, "PUT", "/v1/products", products).await.0, 200);
+    let listed = h.ok("GET", "/v1/products?category=tea", json!({})).await;
+    assert_eq!(listed[0]["currency"], "EUR");
+    assert_eq!(
+        h.call(
+            INGEST,
+            "PUT",
+            "/v1/products",
+            json!({"products": [{"id": "p2", "title": "x", "url": "javascript:1"}]})
+        )
+        .await
+        .0,
+        422
     );
 }

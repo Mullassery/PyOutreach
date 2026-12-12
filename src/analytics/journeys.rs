@@ -97,7 +97,8 @@ impl Report<'_> {
         }
         q.push(" GROUP BY 1,2,3,4");
         let counts: Vec<(Uuid, Option<i32>, String, String, i64)> = q.build_query_as().fetch_all(&mut *self.tx).await?;
-        let mut channels: HashMap<(Uuid, Option<i32>), BTreeMap<String, BTreeMap<&str, i64>>> = HashMap::new();
+        type ByStep<'a> = BTreeMap<String, BTreeMap<&'a str, i64>>;
+        let mut channels: HashMap<(Uuid, Option<i32>), ByStep> = HashMap::new();
         for (id, version, channel, what, n) in &counts {
             if OUTCOMES.contains(&what.as_str()) {
                 let c = channels

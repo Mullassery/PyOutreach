@@ -26,6 +26,7 @@ use crate::hub::{self, HubMessage};
 use crate::intake::{AudienceChange, Event, Intake};
 use crate::journeys::Journeys;
 use crate::quality::{self, Field, Received, Settings};
+use crate::runner::ProfileSource;
 use crate::sandbox::{self, Promote, TestCustomer};
 use crate::squid::{self, Workspaces};
 use crate::templates::{self, NewTemplate, Preview};
@@ -53,6 +54,10 @@ pub struct App {
     pub squid: Arc<Workspaces>,
     /// Signs links that come back here. Unset means those routes are off.
     pub tracking: Option<Tracking>,
+    /// Profiles, for previews with a real customer's data.
+    pub profiles: Arc<dyn ProfileSource>,
+    /// Sends test email.
+    pub email: esp::Email,
 }
 
 impl App {
@@ -173,6 +178,7 @@ pub fn router(app: App) -> Router {
             put(restrict).delete(lift_restriction),
         )
         .route("/v1/consent/subjects/:subject", put(link_subject))
+        .merge(crate::studio::routes::routes())
         .layer(middleware::from_fn_with_state(
             (app.keys.clone(), app.pool.clone()),
             auth::require,
@@ -199,6 +205,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/t/c/:token", get(clicked))
         .route("/v1/t/o/:token", get(opened))
         .route("/v1/t/u/:token", get(unsubscribe_page).post(unsubscribe))
+        .merge(crate::studio::routes::public())
         .merge(keyed)
         .merge(client)
         .with_state(app)

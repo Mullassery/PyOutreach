@@ -58,7 +58,7 @@ fn ev(name: &str, who: &str, seconds: i64, more: Value) -> Value {
     e.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
     e
 }
-fn group<'a>(r: &'a Value, want: Value) -> &'a Value {
+fn group(r: &Value, want: Value) -> &Value {
     let found = r["groups"].as_array().unwrap().iter().find(|g| g["group"] == want);
     found.unwrap_or_else(|| panic!("no {want} in {r}"))
 }

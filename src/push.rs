@@ -750,6 +750,20 @@ impl ChannelSender for Senders {
             }
         }
         match &self.delivery {
+            Some(d) if m.channel == "email" => {
+                // The receiver gets the customer's own links, not stand-ins.
+                let mut own = m.clone();
+                if let Some(c) = &m.content {
+                    let t = self.tracking.as_ref();
+                    let filled = crate::tracking::fill_links(
+                        c,
+                        t.map(|t| t.unsubscribe(m.id)).as_deref(),
+                        t.map(|t| t.preferences(m.id)).as_deref(),
+                    );
+                    own.content = Some(filled.map_err(SendError::Rejected)?);
+                }
+                d.send(&own).await
+            }
             Some(d) => d.send(m).await,
             None => Err(SendError::NotAccepted(format!(
                 "no provider is configured for {}",

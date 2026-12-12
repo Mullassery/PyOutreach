@@ -4,7 +4,7 @@
 //!   by the database triggers in migration 0006, in the engine's transactions.
 //! * `members`: who is in a cohort, when their clock started, when they
 //!   converted, and how they can be grouped. Most reports are folds over it.
-//! * `cohorts`, `attribution`, `journeys`, `lift`, `trends`: the reports.
+//! * `cohorts`, `attribution`, `journeys`, `lift`, `trends`, `experiment`: the reports.
 //! * `stats`: the arithmetic, with no database in it.
 //!
 //! Reports read the `analytics` view and nothing of the engine's own.
@@ -12,6 +12,7 @@
 pub mod attribution;
 pub mod cohorts;
 pub mod events;
+pub mod experiment;
 pub mod journeys;
 pub mod lift;
 pub mod members;
@@ -163,6 +164,8 @@ pub struct Params {
     pub steps: Option<String>,
     pub event: Option<String>,
     pub limit: Option<usize>,
+    /// A studio email, for `experiment`.
+    pub template: Option<String>,
     /// Read by the key check.
     pub sandbox: Option<String>,
 }
@@ -182,6 +185,7 @@ pub async fn run(pool: &PgPool, tenant: Uuid, now: DateTime<Utc>, name: &str, p:
     let mut r = Report::open(pool, tenant, now, p).await?;
     match name {
         "overview" => r.overview().await,
+        "experiment" => r.experiment().await,
         "cohorts" => r.cohorts().await,
         "velocity" => r.velocity().await,
         "retention" => r.retention().await,

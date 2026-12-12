@@ -122,6 +122,11 @@ pub struct Settings {
     pub require_sandbox: bool,
     #[sqlx(json(nullable))]
     pub quiet_hours: Option<QuietHours>,
+    /// Email must be approved by a second person before it is published.
+    pub require_email_approval: bool,
+    /// Where test email may go: addresses, or `@domain` for a whole domain.
+    #[sqlx(json)]
+    pub test_recipients: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -130,13 +135,15 @@ impl Default for Settings {
             max_event_age_seconds: 7 * 86_400,
             require_sandbox: false,
             quiet_hours: None,
+            require_email_approval: false,
+            test_recipients: vec![],
         }
     }
 }
 
 pub async fn settings(pool: &PgPool, tenant: Uuid) -> Result<Settings> {
     Ok(sqlx::query_as(
-        "SELECT unknown_events, max_event_age_seconds, require_sandbox, quiet_hours FROM tenant_settings WHERE tenant_id=$1",
+        "SELECT unknown_events, max_event_age_seconds, require_sandbox, quiet_hours, require_email_approval, test_recipients FROM tenant_settings WHERE tenant_id=$1",
     )
     .bind(tenant)
     .fetch_optional(pool)
@@ -153,16 +160,25 @@ pub async fn save_settings(pool: &PgPool, tenant: Uuid, s: &Settings, actor: &st
     if let Some(q) = &s.quiet_hours {
         q.check().map_err(Error::Invalid)?;
     }
+    for r in &s.test_recipients {
+        let address = r.strip_prefix('@').map_or(r.clone(), |d| format!("x@{d}"));
+        if s.test_recipients.len() > 100 || address.parse::<lettre::Address>().is_err() {
+            return Err(Error::Invalid(format!("'{r}' is not an address or @domain")));
+        }
+    }
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO tenant_settings VALUES ($1,$2,$3,$4,$5) ON CONFLICT (tenant_id)
-         DO UPDATE SET unknown_events=$2, max_event_age_seconds=$3, require_sandbox=$4, quiet_hours=$5",
+        "INSERT INTO tenant_settings VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (tenant_id)
+         DO UPDATE SET unknown_events=$2, max_event_age_seconds=$3, require_sandbox=$4, quiet_hours=$5,
+            require_email_approval=$6, test_recipients=$7",
     )
     .bind(tenant)
     .bind(&s.unknown_events)
     .bind(s.max_event_age_seconds)
     .bind(s.require_sandbox)
     .bind(s.quiet_hours.as_ref().map(|q| json!(q)))
+    .bind(s.require_email_approval)
+    .bind(json!(s.test_recipients))
     .execute(&mut *tx)
     .await?;
     audit(&mut tx, now, tenant, actor, "settings.save", "settings", json!(s)).await?;
