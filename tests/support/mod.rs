@@ -166,12 +166,25 @@ impl World {
     }
     /// Runs journeys and deliveries until nothing is due.
     pub async fn settle(&self) {
-        loop {
+        // Bounded, so work that never settles fails with what is stuck
+        // instead of hanging the run.
+        for _ in 0..2_000 {
             let n = self.runner().run_due(50).await.unwrap() + self.outbox().deliver_due(50).await.unwrap();
             if n == 0 {
-                break;
+                return;
             }
         }
+        let stuck: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            "(SELECT 'execution', status, current_node, last_error FROM executions WHERE tenant_id=$1 AND wake_at <= $2 LIMIT 10)
+             UNION ALL (SELECT 'message', status, node_id, detail::text FROM outbox_messages
+                WHERE tenant_id=$1 AND status IN ('queued','sending') AND next_attempt_at <= $2 LIMIT 10)",
+        )
+        .bind(self.tenant)
+        .bind(self.clock.now())
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        panic!("work never settled: {stuck:?}");
     }
     pub async fn later(&self, by: Duration) {
         self.clock.advance(by);
