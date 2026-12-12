@@ -66,7 +66,7 @@ pub fn public() -> Router<App> {
         .route("/studio/:file", get(|Path(f): Path<String>| page(f)))
 }
 
-const UI: [(&str, &str, &str); 3] = [
+const UI: [(&str, &str, &str); 5] = [
     (
         "index.html",
         "text/html; charset=utf-8",
@@ -76,6 +76,16 @@ const UI: [(&str, &str, &str); 3] = [
         "app.js",
         "text/javascript; charset=utf-8",
         include_str!("../../studio/app.js"),
+    ),
+    (
+        "journeys.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../studio/journeys.js"),
+    ),
+    (
+        "reports.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../studio/reports.js"),
     ),
     (
         "app.css",

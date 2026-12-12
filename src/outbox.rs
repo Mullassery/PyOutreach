@@ -351,7 +351,9 @@ impl Outbox {
             Value::Null
         };
         let event = m.context.pointer("/event/data").unwrap_or(&Value::Null);
-        let choice = template.choose(&m.customer_id, &profile);
+        let adaptive =
+            crate::variants::assigned(&self.pool, m.tenant_id, &template, &m.customer_id, self.clock.now()).await?;
+        let choice = template.choose_as(&m.customer_id, &profile, adaptive.as_deref());
         let place = render::Place {
             execution: Some(m.execution_id),
             step: Some(&m.node_id),

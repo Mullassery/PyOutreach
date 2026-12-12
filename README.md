@@ -10,7 +10,7 @@ One Rust binary, one Postgres database, and a typed Python client. No Kafka, no 
 pip install pyoutreach
 ```
 
-> **Status: alpha.** The engine, API, Email Studio, push SDKs, reports and integrations are built and tested against real Postgres. There is no visual canvas for journeys yet: they are JSON, checked by a validation endpoint. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
+> **Status: alpha.** The engine, API, journey canvas, Email Studio, report screens, push SDKs and integrations are built and tested against real Postgres. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
 
 ## Why PyOutreach
 
@@ -52,11 +52,13 @@ That journey sends a welcome email and goes on as soon as it is opened, or nudge
 | **Steps** | Messages, delays, conditions, weighted splits, waiting for events with a timeout, digests that turn many events into one message, webhook calls, exits |
 | **Timing** | A wait before any step: an interval, a local time or weekday in the customer's time zone, or a date in the data with an offset. Go on once a message was sent, delivered, opened or clicked |
 | **Durability** | One transaction per step, leases, retries with backoff, a dead-letter state, and messages created exactly once |
-| **Email Studio** | A visual email editor at `/studio`: blocks, brands, shared sections with versioned roll-out, translations, variants with an experiment report, link checks, previews per customer, test sends, and approval before publishing |
+| **Journey canvas** | Draw journeys at `/studio`: drag steps, connect outputs, set waits and triggers in a side panel, check and publish. See each step's results and any customer's path on the canvas |
+| **Email Studio** | A visual email editor: blocks, brands, shared sections with versioned roll-out, translations, variants with an experiment report, link checks, previews per customer, test sends, and approval before publishing |
+| **Smart delivery** | Send at the hour each customer usually reads, learned from their opens and clicks and blended with everyone's. Adaptive experiments send more people the variant doing best, by Thompson sampling, while still exploring |
 | **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server, Amazon SES included. Open and click tracking, one-click unsubscribe, and a preference page in every email |
 | **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked. SMS and WhatsApp through your delivery webhook |
 | **Governance** | Consent records, topics customers choose, restrictions, contact limits across journeys, quiet hours, holdouts, and transactional messages kept separate from marketing |
-| **Reports** | Funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals |
+| **Reports** | Screens and an API for funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals |
 | **Operations** | Drafts and immutable published versions, inspection of every step a customer took and why, pause, resume, retry and cancel, sandboxes, and roles for admins, designers, ingest and read-only keys |
 | **Privacy** | Access, portability, erasure, restriction and objection requests, with erased people kept only as a fingerprint so a later sync cannot bring them back |
 
@@ -70,7 +72,7 @@ export PYOUTREACH_API_KEYS='{"replace-with-a-long-random-key": {"name": "ops", "
 pyoutreach serve
 ```
 
-`serve` creates the tables, then runs the API and the workers on port 8088. To scale, run `pyoutreach api` and as many `pyoutreach worker` processes as you need. `pyoutreach --help` lists every setting. Open `http://127.0.0.1:8088/studio` for the Email Studio.
+`serve` creates the tables, then runs the API and the workers on port 8088. To scale, run `pyoutreach api` and as many `pyoutreach worker` processes as you need. `pyoutreach --help` lists every setting. Open `http://127.0.0.1:8088/studio` for the Studio: journeys, reports and emails.
 
 ```python
 from pyoutreach import Client
@@ -128,7 +130,7 @@ PyOutreach works on its own, keeping its own customers. It is also the journey e
 
 ## Documentation
 
-- [docs/API.md](docs/API.md): every endpoint, the journey format, waits, triggers, the Email Studio and reports
+- [docs/API.md](docs/API.md): every endpoint, the journey format, waits, best send times, triggers, the Studio, experiments and reports
 - [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md): PyCustomerHub, PyReverseETL, PyConsent, PyDSR, webhooks in and out, and delivery contracts
 - [docs/PUSH.md](docs/PUSH.md): web, Android and iOS push
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works, the guarantees it gives, and why

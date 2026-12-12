@@ -287,6 +287,22 @@ class Client:
         """``action``: pause, resume, cancel or retry."""
         return self.request("POST", f"/v1/executions/{_q(execution_id)}/{_q(action)}")
 
+    # ---- Analytics ----
+
+    def report(self, name: str, **params: Json) -> Json:
+        """One analytics report, such as ``overview``, ``journeys``, ``steps``,
+        ``funnel``, ``attribution`` or ``experiment``. Parameters are as in
+        docs/API.md: ``goal``, ``from_``, ``to``, ``journey_id``, ``by`` and the
+        report's own. Times may be datetimes."""
+        query = {("from" if k == "from_" else k): (_time(v) if isinstance(v, datetime) else v) for k, v in params.items()}
+        return self.request("GET", f"/v1/analytics/{_q(name)}", query=query)
+
+    def best_time(self, customer_id: str, timezone: Optional[str] = None, within_hours: Optional[int] = None) -> Json:
+        """When this customer usually reads, by hour, and when a ``best_time``
+        wait starting now would send."""
+        query = {"timezone": timezone, "within_hours": within_hours}
+        return self.request("GET", f"/v1/customers/{_q(customer_id)}/best-time", query=query)
+
     # ---- Templates and delivery ----
 
     def save_template(

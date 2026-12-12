@@ -21,6 +21,10 @@ processing_activities:
       addresses the journey sets, unless the customer has an all or
       third_party_sharing restriction; their answers are kept in the journey's
       variables. Topic choices from the preference page are stored here.
+      Waits with best_time choose a sending hour from the customer's past
+      opens and clicks of our messages; customers with an analytics or
+      profiling restriction are left out of this. Adaptive email experiments
+      record which variant each customer was given.
     data_categories: [direct_identifier, online_identifier, inferred]
     data_subject_categories: [customers, prospects]
     purposes: [marketing_email, personalization]

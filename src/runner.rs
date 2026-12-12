@@ -93,7 +93,7 @@ enum Outcome {
         message: Option<Queued>,
     },
     /// The step's own wait, before it runs.
-    Hold { until: DateTime<Utc> },
+    Hold { until: DateTime<Utc>, detail: Value },
     Finish {
         status: &'static str,
         reason: Option<String>,
@@ -361,14 +361,27 @@ impl Runner {
             match state.ready_at {
                 Some(t) if t > now => {
                     let step = self
-                        .commit(&mut tx, claim, node, &state, Outcome::Hold { until: t }, now)
+                        .commit(
+                            &mut tx,
+                            claim,
+                            node,
+                            &state,
+                            Outcome::Hold {
+                                until: t,
+                                detail: Value::Null,
+                            },
+                            now,
+                        )
                         .await?;
                     tx.commit().await?;
                     return Ok(step);
                 }
                 Some(_) => {}
                 None => {
-                    let until = match w.ends(&root(&state, &profile), now) {
+                    let (ends, why) = self
+                        .wait_end(w, &root(&state, &profile), claim.tenant_id, &customer, now)
+                        .await?;
+                    let until = match ends {
                         Ends::At(t) => t,
                         Ends::NoDate(_) => now,
                     };
@@ -377,10 +390,14 @@ impl Runner {
                         .bind(until)
                         .execute(&mut *tx)
                         .await?;
-                    if until > now {
-                        let step = self
-                            .commit(&mut tx, claim, node, &state, Outcome::Hold { until }, now)
-                            .await?;
+                    // A best time was not known before the claim, so a
+                    // webhook was not called for it: come back for that.
+                    if until > now || w.best_time.is_some() {
+                        let hold = Outcome::Hold {
+                            until: until.max(now),
+                            detail: why,
+                        };
+                        let step = self.commit(&mut tx, claim, node, &state, hold, now).await?;
                         tx.commit().await?;
                         return Ok(step);
                     }
@@ -438,20 +455,31 @@ impl Runner {
         let event_data = state.event.as_ref().and_then(|e| e.get("data")).unwrap_or(&Value::Null);
         Ok(match &node.kind {
             NodeKind::Delay { wait, next } => {
+                let mut why = Value::Null;
                 let deadline = match state.deadline {
                     Some(d) => d,
-                    None => match wait.ends(&root(state, profile), now) {
-                        Ends::At(t) => t,
-                        Ends::NoDate(why) => return Ok(go(next, json!({"no_wait": why}))),
-                    },
+                    None => {
+                        let (ends, w) = self
+                            .wait_end(wait, &root(state, profile), claim.tenant_id, &state.customer_id, now)
+                            .await?;
+                        why = w;
+                        match ends {
+                            Ends::At(t) => t,
+                            Ends::NoDate(why) => return Ok(go(next, json!({"no_wait": why}))),
+                        }
+                    }
                 };
                 if now >= deadline {
                     go(next, json!({"waited_until": deadline}))
                 } else {
+                    let mut detail = json!({"until": deadline});
+                    if let Value::Object(more) = why {
+                        detail.as_object_mut().expect("an object").extend(more);
+                    }
                     Outcome::Wait {
                         deadline,
                         events: BTreeSet::new(),
-                        detail: json!({"until": deadline}),
+                        detail,
                         message: None,
                     }
                 }
@@ -780,17 +808,12 @@ impl Runner {
                 .await?;
                 Ok(Step::Advanced)
             }
-            Outcome::Hold { until } => {
-                record(
-                    tx,
-                    claim.id,
-                    state.step_no,
-                    "waiting",
-                    node,
-                    &json!({"until": until, "before_step": true}),
-                    now,
-                )
-                .await?;
+            Outcome::Hold { until, detail } => {
+                let mut d = json!({"until": until, "before_step": true});
+                if let Value::Object(more) = detail {
+                    d.as_object_mut().expect("an object").extend(more);
+                }
+                record(tx, claim.id, state.step_no, "waiting", node, &d, now).await?;
                 sqlx::query(
                     "UPDATE executions SET status='waiting', wake_at=$2, lease_token=NULL, lease_until=NULL, attempts=0,
                         last_error=NULL, updated_at=$3 WHERE id=$1",
@@ -994,11 +1017,30 @@ async fn signal(
 }
 
 impl Runner {
+    /// When a wait that starts now ends, at this customer's best hour if it
+    /// asks for one, with why.
+    async fn wait_end(
+        &self,
+        w: &crate::timing::Wait,
+        root: &Value,
+        tenant: Uuid,
+        customer: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Ends, Value), StepError> {
+        if w.best_time.is_none() {
+            return Ok((w.ends(root, now), Value::Null));
+        }
+        let hours = crate::sendtime::hours(&self.pool, tenant, customer, w.zone(root), now).await?;
+        Ok(w.ends_best(root, now, &hours))
+    }
+
     /// Whether the step's own wait, if any, is over.
     fn wait_over(&self, node: &Node, state: &State, profile: &Value, now: DateTime<Utc>) -> bool {
         match (node.wait.as_ref().filter(|w| !w.is_empty()), state.ready_at) {
             (None, _) => true,
             (Some(_), Some(t)) => t <= now,
+            // Only known inside the step.
+            (Some(w), None) if w.best_time.is_some() => false,
             (Some(w), None) => match w.ends(&root(state, profile), now) {
                 Ends::At(t) => t <= now,
                 Ends::NoDate(_) => true,

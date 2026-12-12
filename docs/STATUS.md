@@ -6,11 +6,11 @@
 |---|---|
 | 1. Audit and architecture | Done |
 | 2. Core runtime | Done |
-| 3. Visual designer | **Partly.** The Email Studio at `/studio` designs emails visually. Journeys are still JSON, with a validation endpoint: there is no journey canvas |
+| 3. Visual designer | Done: a journey canvas and the Email Studio at `/studio`. Validation, publishing, versions, results and runs on the canvas |
 | 4. Behavioural orchestration | Done: event, webhook, schedule and journey-finished triggers; event waits, keys, re-entry, audiences; waits on any step, by interval, local time, weekday or a date in the data; going on once a message was sent, delivered, opened or clicked; digests; webhook steps; sandboxes; data safety |
 | 5. Messaging and governance | Done: templates, the Email Studio with brands, shared sections, approval and test sends, email, push, consent, topics and a preference page, restrictions, limits, quiet hours. SMS and WhatsApp go through a webhook |
-| 6. Analytics and debugger | **Partly.** Reports over the API (funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift, experiments), and each run can be inspected. No screens for them |
-| 7. Fragments, experiments, holdouts, simulation, AI copilot | **Partly.** Shared email sections, email variants with an experiment report, journey holdouts, splits and sandbox rehearsal. No AI features |
+| 6. Analytics and debugger | Done: report screens for every report, step results on the canvas, and each run's path lit up with its steps |
+| 7. Fragments, experiments, holdouts, simulation, AI copilot | **Partly.** Shared email sections, email variants with fixed or adaptive (Thompson sampling) splits, send times learned per customer, journey holdouts, splits and sandbox rehearsal. No AI copilot or generated copy |
 
 ## What has been tested
 
@@ -43,5 +43,8 @@
 - A webhook step calls one address per step and keeps up to 64 KB of its answer. There is no rate limit per address.
 - A journey's own address has no rate limit of its own. Keep it secret, and make a new one if it leaks.
 - Erasing a person removes them from past reports too.
+- Best send times learn by hour of the day only, not by weekday, and from opens and clicks, which mail apps and scanners can blur. Everyone's pattern is worked out at most hourly per time zone, per server.
+- An adaptive experiment shifts people between variants, so its report's confidence intervals are a guide, not a test. It steers by opens or clicks, not conversions.
+- The Studio is tested in a desktop browser. On a phone the canvas works but is cramped. It is in English only.
 - An email variant with its own content can only be edited in the code view.
 - PyCustomerHub support needs a version with `docs/PYOUTREACH.md` in it. Earlier ones have no `POST /consent/decisions`, so every message would be held.

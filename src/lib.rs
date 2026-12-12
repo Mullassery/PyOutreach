@@ -4,6 +4,8 @@
 //! * `journeys`: drafts and immutable published versions.
 //! * `intake`: events and audience changes arriving; who enters; who wakes.
 //! * `runner`: moves executions forward, one node per transaction.
+//! * `timing`, `schedules`, `sendtime`: waits, scheduled entry, and each
+//!   customer's best hour to be sent to.
 //! * `quality`: checks on incoming data, quarantine, undoing a bad load.
 //! * `audiences`: import, retirement and reuse of audiences.
 //! * `sandbox`: rehearsing journeys and promoting them to live.
@@ -12,7 +14,9 @@
 //! * `privacy`: PyDSR requests, restrictions, and who was erased.
 //! * `hub`: the PyCustomerHub client and its signed webhook contract.
 //! * `customers`, `squid`: profiles and permissions without PyCustomerHub.
-//! * `studio`: designing email, and turning designs into templates.
+//! * `studio`: designing email, and turning designs into templates. The
+//!   Studio's pages for journeys, reports and email are in `studio/`.
+//! * `variants`: adaptive experiments, which shift people to the best variant.
 //! * `analytics`, `tracking`: what happened, who converted, and why.
 //! * `api`, `auth`: HTTP.
 
@@ -40,11 +44,13 @@ pub mod quiet;
 pub mod runner;
 pub mod sandbox;
 pub mod schedules;
+pub mod sendtime;
 pub mod squid;
 pub mod studio;
 pub mod templates;
 pub mod timing;
 pub mod tracking;
+pub mod variants;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 

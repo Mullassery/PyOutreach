@@ -153,6 +153,7 @@ pub async fn remove(pool: &PgPool, tenant: Uuid, id: Uuid, actor: &str) -> Resul
         "journey_signals",
         "journey_hooks",
         "journey_schedules",
+        "variant_assignments",
         "erased_customers",
         "audit_log",
     ] {

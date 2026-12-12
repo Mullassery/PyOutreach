@@ -214,6 +214,12 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(self.client.schedule(weekly["id"])["entered"], 0)
         self.assertTrue(self.client.schedule(weekly["id"])["next_run_at"].startswith(start[:16]))
 
+    def test_reports_and_send_times(self):
+        overview = self.client.report("overview", from_=datetime.now(timezone.utc) - timedelta(days=7))
+        self.assertEqual(len(overview["days"]), 8)
+        best = self.client.best_time("nobody-yet", timezone="Asia/Kolkata")
+        self.assertEqual((best["zone"], best["basis"], len(best["shares"])), ("Asia/Kolkata", "none", 24))
+
     def test_sandbox_to_live(self):
         box = self.client.create_sandbox("rehearsal")["id"]
         staged = self.client.in_sandbox(box)

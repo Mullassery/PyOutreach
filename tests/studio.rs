@@ -590,3 +590,66 @@ async fn an_unsubscribe_link_needs_somewhere_to_go(pool: PgPool) {
     assert!(filled.body.contains("https://x.example/u?a=1&amp;b=2") && !filled.body.contains(UNSUBSCRIBE));
     assert!(filled.text.unwrap().contains("Stop: https://x.example/u?a=1&b=2"));
 }
+
+#[sqlx::test]
+async fn adaptive_experiments_send_more_people_the_better_variant(pool: PgPool) {
+    pyoutreach::variants::forget();
+    let w = World::new(pool);
+    let s = admin(&w);
+    let mut d = email(json!([text_block("<p>x</p>")]));
+    d["experiment"] = json!({"weight": 50, "mode": "adaptive", "explore_percent": 20,
+        "variants": [{"name": "B", "weight": 50, "subject": "Other"}]});
+    s.create(&new("smart", None, Some(d.clone()))).await.unwrap();
+    s.publish("smart", w.tenant).await.unwrap();
+    sends(&w, "smart").await;
+    *w.fake.profile.lock().unwrap() = json!({"email": "x@example.com"});
+    let mut first: BTreeMap<String, String> = BTreeMap::new();
+    for i in 0..200 {
+        let c = format!("p{i}");
+        w.event(&c, "go", json!({})).await;
+        w.settle().await;
+        first.insert(c.clone(), got(&w, &c).await.1.unwrap());
+    }
+    let b = first.values().filter(|v| *v == "B").count();
+    assert!((70..=130).contains(&b), "warming up keeps the weights: {b}");
+
+    // Read a day later: B is clicked by half its people, A by one in twenty.
+    w.later(chrono::Duration::hours(13)).await;
+    for (i, (c, v)) in first.iter().enumerate() {
+        if (v == "B" && i % 2 == 0) || (v == "A" && i % 20 == 0) {
+            let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM outbox_messages WHERE customer_id=$1 LIMIT 1")
+                .bind(c)
+                .fetch_one(&w.pool)
+                .await
+                .unwrap();
+            w.event(c, "email.clicked", json!({"message_id": id})).await;
+        }
+    }
+    pyoutreach::variants::forget();
+    let mut later = 0;
+    for i in 0..200 {
+        let c = format!("q{i}");
+        w.event(&c, "go", json!({})).await;
+        w.settle().await;
+        later += usize::from(got(&w, &c).await.1.unwrap() == "B");
+    }
+    // 10% of people still explore A; the rest go to B.
+    assert!(later >= 160, "B got {later} of 200");
+    // Nobody switches: the first ones keep theirs.
+    for c in ["p0", "p1", "p2", "p3"] {
+        w.event(c, "go", json!({})).await;
+        w.settle().await;
+        assert_eq!(got(&w, c).await.1.unwrap(), first[c]);
+    }
+    let p: analytics::Params = serde_json::from_value(json!({"template": "smart"})).unwrap();
+    let r = analytics::run(&w.pool, w.tenant, w.clock.now(), "experiment", &p)
+        .await
+        .unwrap();
+    assert_eq!(r["mode"], "adaptive");
+    assert_eq!(r["adaptive"]["phase"], "adaptive", "{r}");
+    assert!(r["adaptive"]["arms"][1]["chance_best"].as_f64().unwrap() > 0.99, "{r}");
+
+    // Conversions come too late to steer by.
+    d["experiment"]["metric"] = json!("converted");
+    assert!(s.create(&new("late", None, Some(d))).await.is_err());
+}

@@ -41,9 +41,13 @@ finished journeys            quarantine             webhook steps   restrictions
 | Schedules page through customers in the worker | No cron service to run, and a run that stops part way carries on where it stopped |
 | Journey addresses are random secrets, stored hashed | Another system needs no API key, and a leaked database does not leak the addresses |
 | Missing template values are errors | "Hi ," reaches customers; a failed message reaches you |
+| The Studio is plain JavaScript embedded in the binary | Nothing to build or host separately, and it can only do what the API allows its key |
+| Canvas positions live in the draft as `layout` | One document to save and version; the runner ignores it |
+| Best send time blends a customer's hours with everyone's | Most customers have a handful of opens. Their own pattern takes over as it grows |
+| Adaptive experiments use Thompson sampling with a floor | It moves people to the likely winner smoothly, and the floor keeps every variant learning. Assignments are stored so nobody switches |
 
 Dittofeed, Adobe Journey Optimizer, Braze Canvas, Iterable, Customer.io, Laudspeaker and Novu were studied for concepts. No code was taken from any of them.
 
 ## Code
 
-`src/lib.rs` describes each module. `migrations/` holds the schema. `tests/runtime.rs` covers the engine, `tests/features.rs` data safety, audiences, sandboxes, templates and delivery, `tests/privacy.rs` consent and erasure, `tests/studio.rs` the Email Studio, `tests/analytics.rs` the reports, `tests/timing.rs` waits, digests, webhook steps and the scheduled, webhook and journey-finished triggers, `tests/python` the installed package, and `tests/integration` the other repositories' real packages.
+`src/lib.rs` describes each module. `migrations/` holds the schema. `tests/runtime.rs` covers the engine, `tests/features.rs` data safety, audiences, sandboxes, templates and delivery, `tests/privacy.rs` consent and erasure, `tests/studio.rs` the Email Studio and adaptive experiments, `tests/analytics.rs` the reports, `tests/timing.rs` waits, best send times, digests, webhook steps and the scheduled, webhook and journey-finished triggers, `tests/python` the installed package, and `tests/integration` the other repositories' real packages.

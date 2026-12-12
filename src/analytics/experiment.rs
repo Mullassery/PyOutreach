@@ -197,11 +197,15 @@ impl Report<'_> {
             ),
             (None, None) => (None, "no variant is clearly better yet".into()),
         };
-        Ok(
-            json!({"template": key, "version": version, "metric": metric(e.metric), "confidence": e.confidence,
+        let mut out = json!({"template": key, "version": version, "metric": metric(e.metric), "confidence": e.confidence,
             "min_people": e.min_people, "window_days": window, "from": self.from, "to": self.to,
-            "variants": shown, "winner": winner, "reason": reason}),
-        )
+            "variants": shown, "winner": winner, "reason": reason, "mode": e.mode});
+        if e.mode == crate::studio::design::Mode::Adaptive {
+            let s = crate::variants::shares(&mut self.tx, self.tenant, &key, &e, self.now).await?;
+            out["adaptive"] = crate::variants::report(&s);
+            out["note"] = json!("People are shifted towards the variant doing best, so the groups are not equal random samples: read the confidence intervals as a guide.");
+        }
+        Ok(out)
     }
 }
 

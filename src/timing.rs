@@ -72,6 +72,10 @@ pub struct Wait {
     /// For customers whose own time zone (`customer.timezone`) is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// Then move to the hour this customer usually reads, within a while.
+    /// See `sendtime`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_time: Option<crate::sendtime::BestTime>,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -147,18 +151,30 @@ fn earliest(zone: Tz, local: NaiveDateTime) -> Option<DateTime<Utc>> {
 
 impl Wait {
     pub fn is_empty(&self) -> bool {
-        self.seconds == 0 && self.amount == 0 && self.until.is_none() && self.at.is_none() && self.weekdays.is_empty()
+        self.seconds == 0
+            && self.amount == 0
+            && self.until.is_none()
+            && self.at.is_none()
+            && self.weekdays.is_empty()
+            && self.best_time.is_none()
     }
 
     /// Whether it reads anything from the customer's profile.
     pub fn needs_profile(&self) -> bool {
         self.at.is_some()
+            || self.best_time.is_some()
             || !self.weekdays.is_empty()
             || self.until.as_deref().is_some_and(|u| u.starts_with("customer."))
     }
 
     pub fn problems(&self) -> Vec<String> {
         let mut out = vec![];
+        if let Some(b) = &self.best_time {
+            out.extend(b.problems());
+            if self.at.is_some() {
+                out.push("best_time picks the hour itself: give at or best_time, not both".into());
+            }
+        }
         if self.seconds < 0 || self.amount < 0 {
             out.push("a wait cannot be negative; to wait until before a date, use until with a negative offset".into());
         }
@@ -234,6 +250,22 @@ impl Wait {
             }
         };
         Ends::At(self.align(start, zone).unwrap_or(start))
+    }
+
+    /// Like `ends`, then moved to the customer's best hour if the wait asks
+    /// for it, with why.
+    pub fn ends_best(&self, root: &Value, now: DateTime<Utc>, hours: &crate::sendtime::Hours) -> (Ends, Value) {
+        let planned = self.ends(root, now);
+        match (&self.best_time, &planned) {
+            (Some(best), Ends::At(t)) => {
+                let days: Vec<Weekday> = self.weekdays.iter().filter_map(|d| day(d)).collect();
+                let (t, why) = crate::sendtime::pick(best, hours, (*t).max(now), self.zone(root), |l| {
+                    days.is_empty() || days.contains(&l.weekday())
+                });
+                (Ends::At(t), why)
+            }
+            _ => (planned, Value::Null),
+        }
     }
 
     /// The first moment from `start` at `at` o'clock on an allowed weekday.

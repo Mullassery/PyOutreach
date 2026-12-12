@@ -523,3 +523,154 @@ fn mistakes_in_timing_are_named() {
     let old = json!({"trigger": {"kind": "api"}, "entry": "a", "nodes": [{"id": "a", "kind": "delay", "seconds": 60, "next": "end"}, end()]});
     assert!(pyoutreach::graph::Graph::parse_and_validate(&old).is_ok());
 }
+
+/// Engagement history: `n` events of `name` at `at`, each for its own message.
+async fn history(w: &World, customer: &str, name: &str, at: chrono::DateTime<Utc>, n: usize, sent_before: Option<i64>) {
+    for _ in 0..n {
+        let message = Uuid::new_v4();
+        let mut rows = vec![(name.to_string(), at)];
+        if let Some(s) = sent_before {
+            rows.push(("message.sent".to_string(), at - Duration::seconds(s)));
+        }
+        for (event, t) in rows {
+            sqlx::query(
+                "INSERT INTO analytics_events (tenant_id, event_id, origin, event_name, occurred_at, received_at, customer_id, channel, message_id)
+                 VALUES ($1, $2, 'pyoutreach', $3, $4, $4, $5, 'email', $6)",
+            )
+            .bind(w.tenant)
+            .bind(Uuid::new_v4().to_string())
+            .bind(event)
+            .bind(t)
+            .bind(customer)
+            .bind(message)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        }
+    }
+}
+
+async fn ready_at(w: &World, id: Uuid) -> chrono::DateTime<Utc> {
+    sqlx::query_scalar("SELECT ready_at FROM executions WHERE id=$1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn sends_at_the_hour_each_customer_reads(pool: PgPool) {
+    use chrono::Timelike;
+    pyoutreach::sendtime::forget();
+    let w = World::new(pool);
+    let now = w.clock.now();
+    // Ann reads ten hours from now, every day; Bob reads three hours from now.
+    let ann_hour = now
+        .with_minute(0)
+        .unwrap()
+        .with_second(0)
+        .unwrap()
+        .with_nanosecond(0)
+        .unwrap()
+        + Duration::hours(10);
+    let bob_hour = ann_hour - Duration::hours(7);
+    history(&w, "ann", "message.opened", ann_hour - Duration::days(3), 3, None).await;
+    history(
+        &w,
+        "ann",
+        "message.clicked",
+        ann_hour - Duration::days(4),
+        2,
+        Some(3600),
+    )
+    .await;
+    // A mail scanner opens everything as it arrives: it does not count.
+    history(&w, "ann", "message.opened", bob_hour - Duration::days(2), 20, Some(30)).await;
+    history(&w, "bob", "message.opened", bob_hour - Duration::days(1), 2, None).await;
+
+    let graph = on(
+        "go",
+        "mail",
+        json!([
+            {"id": "mail", "kind": "message", "channel": "email", "template": "mail", "next": "end",
+             "wait": {"best_time": {"within_hours": 24}}},
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let ann = entered(&w.event("ann", "go", json!({})).await);
+    let bob = entered(&w.event("bob", "go", json!({})).await);
+    // Cara has no history of her own: she gets everyone's, where Ann's
+    // seven engagements outweigh Bob's two.
+    let cara = entered(&w.event("cara", "go", json!({})).await);
+    w.settle().await;
+    assert!(w.sent().is_empty());
+    assert_eq!(ready_at(&w, ann).await, ann_hour);
+    assert_eq!(ready_at(&w, bob).await, bob_hour);
+    assert_eq!(ready_at(&w, cara).await, ann_hour);
+    let waiting = &w.look(cara).await.steps[0];
+    assert_eq!(waiting.detail["best_time"]["basis"], "everyone", "{:?}", waiting.detail);
+
+    w.later(Duration::hours(3) + Duration::minutes(1)).await;
+    assert_eq!(w.sent(), ["email:mail"]);
+    w.later(Duration::hours(7)).await;
+    assert_eq!(w.sent().len(), 3);
+    assert_eq!(path(&w.look(ann).await), ["mail", "end"]);
+}
+
+#[sqlx::test]
+async fn best_time_without_history_keeps_the_plan_and_respects_limits(pool: PgPool) {
+    pyoutreach::sendtime::forget();
+    let w = World::new(pool);
+    let graph = on(
+        "go",
+        "mail",
+        json!([
+            {"id": "mail", "kind": "message", "channel": "email", "template": "mail", "next": "end",
+             "wait": {"amount": 2, "unit": "hours", "best_time": {"within_hours": 12}}},
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let start = w.clock.now();
+    let id = entered(&w.event("ann", "go", json!({})).await);
+    w.settle().await;
+    let t = ready_at(&w, id).await;
+    assert!(
+        (t - (start + Duration::hours(2))).num_seconds().abs() < 5,
+        "{t} vs {start}"
+    );
+    w.later(Duration::hours(2) + Duration::seconds(10)).await;
+    assert_eq!(w.sent(), ["email:mail"]);
+
+    // Asking for both an hour and the best hour, or too long a reach, is refused.
+    for wait in [
+        json!({"at": "09:00", "best_time": {}}),
+        json!({"best_time": {"within_hours": 500}}),
+        json!({"best_time": {"avoid_hours": [25]}}),
+    ] {
+        let g = on(
+            "go",
+            "mail",
+            json!([
+                {"id": "mail", "kind": "message", "channel": "email", "template": "mail", "next": "end", "wait": wait},
+                end()
+            ]),
+        );
+        let issues = pyoutreach::graph::Graph::parse_and_validate(&g).unwrap_err();
+        assert!(issues.iter().any(|i| i.code == "wait"), "{issues:?}");
+    }
+}
+
+#[sqlx::test]
+async fn the_canvas_layout_is_kept_and_ignored(pool: PgPool) {
+    let w = World::new(pool);
+    let mut graph = on("go", "mail", json!([msg("mail", "email", "end"), end()]));
+    graph["layout"] = json!({"__start": [60, 30], "mail": [60, 180], "end": [60, 330]});
+    let id = w.publish("drawn", graph).await;
+    let versions = w.journeys().versions(id).await.unwrap();
+    assert_eq!(versions[0].graph["layout"]["mail"], json!([60, 180]));
+    entered(&w.event("ann", "go", json!({})).await);
+    w.settle().await;
+    assert_eq!(w.sent(), ["email:mail"]);
+}

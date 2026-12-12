@@ -78,6 +78,16 @@ Any step can have a `wait`, which passes before it runs. A `delay` step is a wai
 
 `unit` is `minutes`, `hours`, `days`, `weeks` or `months`; `seconds` also works. `at` and `weekdays` are in the customer's time zone, from `timezone` in their profile, then the wait's `timezone`, then UTC. `until` names a time in `event.`, `customer.` or `vars.`; when it is empty or not a time, the step goes on at once and its history says why. A wait is at most 400 days.
 
+#### Sending when each customer reads
+
+```json
+{"amount": 2, "unit": "days", "best_time": {"within_hours": 24, "avoid_hours": [22, 23, 0, 1, 2, 3, 4, 5, 6]}}
+```
+
+With `best_time`, the wait works out its planned time as usual, then moves it to the hour, up to `within_hours` (1 to 168, default 24) later, at which this customer has opened and clicked our messages most, in their time zone. A click counts twice an open. Their own history (180 days) is blended with everyone's: everyone's pattern counts as 8 engagements, so one open does not decide, and someone with no history gets everyone's best hour. With no history at all, the planned time stays. Opens and clicks within two minutes of sending are left out, as mail scanners. `avoid_hours` are never picked, and `weekdays` still apply. It cannot be combined with `at`, and is for the wait before a step or a `delay`, not for `within` or a digest's window. The step's history shows the planned and chosen times and what they came from. Customers who restricted analytics or profiling get everyone's pattern.
+
+`GET /v1/customers/:id/best-time` shows the hours learned for one customer (`own`, `everyone`, `shares`), and when a best-time wait starting now would send. Takes `timezone` and `within_hours`.
+
 #### Going on once a message got somewhere
 
 ```json
@@ -165,9 +175,15 @@ Publishing a journey fixes the template versions it uses. Editing a template lat
 
 Templates are Liquid with `profile`, `event`, `vars` and `customer_id`. A value that is missing and has no `| default:` stops the message. Guard a list that may be absent with `{% if event.items %}`. In an email body, values are HTML-escaped.
 
-## The Email Studio
+## The Studio
 
-The editor is at `/studio` on the server. Everything it does is also an API call.
+The Studio is at `/studio` on the server. Sign in with an admin or designer key; it is kept in the browser tab only. Everything it does is also an API call.
+
+- **Journeys**: a canvas for the graph. Drag steps from the palette, drag from a step's outputs onto the next step, and set each step in the side panel, including waits and best send times. Check, save (409 if someone else saved first), publish, stop, look at published versions, and make a webhook journey's address. Results lays the `steps` report on the canvas; Runs lists executions and lights up one customer's way through it. Step positions are kept in the draft as `layout`, which the runner ignores.
+- **Reports**: overview by day with unusual days marked, journeys, funnel, attribution, paths, cohorts, retention, lift, overlap, frequency, experiments with the adaptive split, each customer's send times, and goals.
+- **Emails** and the pages below.
+
+### Emails
 
 | | |
 |---|---|
@@ -185,6 +201,8 @@ The editor is at `/studio` on the server. Everything it does is also an API call
 | `GET`, `PUT /v1/products`, `DELETE /:id` | The catalogue for product blocks |
 
 Approval, when `require_email_approval` is on, needs someone other than the submitter. Publishing makes an ordinary template version, so journeys use studio emails like any other. Test sends go only to `test_recipients`, at most 5 at a time, and never from a sandbox. Variants are chosen per customer, the same every time; the `experiment` report says which wins.
+
+An experiment's `mode` is `fixed` (the default: the weights hold) or `adaptive`. An adaptive experiment starts with the weights, then, once every variant has 30 people whose message is at least 12 hours old, gives each new customer a variant by its chance of being the best (Thompson sampling over opens or clicks, scanner opens left out). `explore_percent` (default 20) of people stay spread evenly over all variants, so a variant that started badly can recover. Each customer keeps the variant they were first given. Adaptive experiments steer by `opened` or `clicked`; conversions come too late. The `experiment` report adds `adaptive`: each variant's counted people, rate, chance of being best and share of new people. Because people are shifted, its groups are no longer equal random samples: take its confidence intervals as a guide.
 
 ## Topics and preferences
 
@@ -212,7 +230,7 @@ With PyCustomerHub set, profiles come from it, and only marketing answers can be
 |---|---|
 | `POST /v1/analytics/events` | Website and app events, with an anonymous id until the person is known |
 | `GET /v1/analytics/goals`, `PUT`, `DELETE /:key` | `{"name", "event", "match", "unique_by", "revenue_path", "revenue_scale", "currency_path"}` |
-| `GET /v1/analytics/:report` | `overview`, `funnel`, `paths`, `cohorts`, `retention`, `velocity`, `attribution`, `journeys`, `steps`, `lift`, `overlap`, `frequency`, `experiment` |
+| `GET /v1/analytics/:report` | `overview`, `funnel`, `paths`, `cohorts`, `retention`, `velocity`, `attribution`, `journeys`, `steps`, `lift`, `overlap`, `frequency`, `experiment`, `event-names` |
 
 Reports take `goal`, `from`, `to` (90 days by default), `by` (up to three dimensions), `where`, `journey_id`, `version`, `template`, and their own options: `steps` for funnels, `touch`, `lookback_days`, `half_life_days` and `weights` for attribution, `window_days` and `start` for cohorts. `lift` compares a journey's holdout with the rest. Differences come with a confidence interval, and none is called a winner below the minimum sample.
 

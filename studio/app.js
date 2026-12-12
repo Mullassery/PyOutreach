@@ -152,9 +152,14 @@ const PAGES = {
 async function route() {
   if (!S.key) return login();
   $("#out").hidden = false;
-  const [page, ...rest] = (location.hash.replace(/^#\/?/, "") || "emails").split("/");
+  const [page, ...rest] = (location.hash.replace(/^#\/?/, "") || "journeys").split("/");
   for (const a of document.querySelectorAll("#nav a")) {
-    a.classList.toggle("on", a.getAttribute("href") === "#/" + page || (page === "email" && a.getAttribute("href") === "#/emails"));
+    const href = a.getAttribute("href");
+    a.classList.toggle("on", href === "#/" + page || (page === "email" && href === "#/emails") || (page === "journey" && href === "#/journeys"));
+  }
+  if (leaving() && !(page === "journey" && rest[0] === J.id) && !confirm("Leave without saving the journey?")) {
+    history.replaceState(null, "", "#/journey/" + J.id);
+    return;
   }
   if (E && E.dirty && !(page === "email" && decodeURIComponent(rest.join("/")) === E.key)) {
     if (!confirm("Leave without saving your changes?")) {
@@ -163,10 +168,11 @@ async function route() {
     }
   }
   E = null;
+  J = null;
   main().className = "";
   try {
     if (!S.schema) S.schema = await api("GET", "/v1/studio/schema");
-    await (PAGES[page] || emailsPage)(...rest.map(decodeURIComponent));
+    await (PAGES[page] || PAGES.journeys || emailsPage)(...rest.map(decodeURIComponent));
   } catch (e) {
     main().replaceChildren(...kids(h("div", { class: "card" }, h("h1", {}, "Something went wrong"), h("p", {}, problem(e)))));
   }
@@ -1020,6 +1026,7 @@ function experimentEditor(d) {
   return h("div", {},
     field("Share of A, the email as designed", input(x, "weight", "number", { min: 0, max: 100 })),
     field("Decided by", metric),
+    modeEditor(x),
     field("Confidence", input(x, "confidence", "number", { min: 0.5, max: 0.999 }), "For example 0.95"),
     field("People needed in each variant", input(x, "min_people", "number", { min: 50 })),
     x.variants.map((v, i) =>
@@ -1038,6 +1045,19 @@ function experimentEditor(d) {
       h("button", { class: "small", onclick: () => experimentReport() }, "Results")));
 }
 
+// Fixed weights, or shift people to the variant doing best.
+function modeEditor(x) {
+  const mode = h("select", {}, h("option", { value: "fixed", selected: (x.mode || "fixed") === "fixed" }, "Fixed: keep these shares"),
+    h("option", { value: "adaptive", selected: x.mode === "adaptive" }, "Adaptive: send more people the variant doing best"));
+  mode.addEventListener("change", () => {
+    if (mode.value === "fixed") { delete x.mode; delete x.explore_percent; } else x.mode = "adaptive";
+    changed();
+  });
+  return h("div", {},
+    field("How people are split", mode, x.mode === "adaptive" ? "Starts with the shares below. Once every variant has 30 people with 12 hours to read, the variant most likely to be best gets more. By opens or clicks only: conversions come too late to steer by." : null),
+    x.mode === "adaptive" ? field("Kept spread evenly over all variants (%)", input(x, "explore_percent", "number", { min: 0, max: 100 }), "So a variant that started badly can recover. 20 by default.") : null);
+}
+
 async function experimentReport() {
   const r = await attempt(() => api("GET", "/v1/analytics/experiment?template=" + encodeURIComponent(E.key)));
   if (!r) return;
@@ -1045,6 +1065,7 @@ async function experimentReport() {
   const dialog = h("dialog", {},
     h("h1", {}, "Results for version " + r.version),
     h("p", {}, r.winner ? "Winner: variant " + r.winner + ", " + r.reason + "." : r.reason + "."),
+    r.adaptive ? h("p", { class: "note" }, (r.adaptive.phase === "adaptive" ? "New people now go: " + r.adaptive.arms.map((a) => a.variant + " " + pct(a.share)).join(", ") + ". " : "Still warming up: the shares hold until every variant has 30 people. ") + r.note) : null,
     h("table", { class: "list" },
       h("tr", {}, ["Variant", "People", "Opened", "Clicked", "Converted", "Unsubscribed"].map((t) => h("th", {}, t))),
       r.variants.map((v) => h("tr", {}, h("td", {}, v.variant), h("td", {}, v.people), h("td", {}, pct(v.open_rate)), h("td", {}, pct(v.click_rate)), h("td", {}, pct(v.conversion_rate)), h("td", {}, pct(v.unsubscribe_rate))))),
@@ -1467,6 +1488,7 @@ async function settingsPage() {
 $("#out").addEventListener("click", signOut);
 window.addEventListener("hashchange", route);
 window.addEventListener("beforeunload", (ev) => {
-  if (E && E.dirty) ev.preventDefault();
+  if ((E && E.dirty) || leaving()) ev.preventDefault();
 });
-route();
+// journeys.js and reports.js add their pages first.
+document.addEventListener("DOMContentLoaded", route);

@@ -61,6 +61,31 @@ pub struct Experiment {
     /// No winner before every variant reached this many people.
     #[serde(default = "people")]
     pub min_people: u32,
+    /// `fixed` keeps the weights; `adaptive` sends more people the variant
+    /// doing best as results come in. See `variants`.
+    #[serde(default, skip_serializing_if = "is_fixed")]
+    pub mode: Mode,
+    /// In adaptive mode, the share of people still spread evenly over all
+    /// variants, so a variant that started badly can recover.
+    #[serde(default = "explore", skip_serializing_if = "is_explore")]
+    pub explore_percent: u32,
+}
+fn explore() -> u32 {
+    20
+}
+fn is_explore(n: &u32) -> bool {
+    *n == 20
+}
+fn is_fixed(m: &Mode) -> bool {
+    *m == Mode::Fixed
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Fixed,
+    Adaptive,
 }
 fn confidence() -> f64 {
     0.95
@@ -871,6 +896,12 @@ impl Design {
                 || e.variants.iter().any(|v| v.weight == 0)
             {
                 return Err("an experiment needs 1 to 5 variants beside A, and every weight above 0".into());
+            }
+            if e.mode == Mode::Adaptive && e.metric == Metric::Converted {
+                return Err("an adaptive experiment steers by opens or clicks: conversions come in too late to steer by. Use clicked, or a fixed experiment".into());
+            }
+            if e.explore_percent > 100 {
+                return Err("explore_percent is 0 to 100".into());
             }
             let names: BTreeSet<&str> = e.variants.iter().map(|v| v.name.trim()).chain(["A"]).collect();
             if names.len() != e.variants.len() + 1 || names.contains("") {

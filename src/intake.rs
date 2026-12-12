@@ -684,6 +684,7 @@ impl Intake {
             "DELETE FROM channel_permissions WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM topic_choices WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM journey_signals WHERE tenant_id=$1 AND customer_id=$2",
+            "DELETE FROM variant_assignments WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM quarantine WHERE tenant_id=$1 AND (customer_id=$2 OR customer_id IN
                 (SELECT alias_id FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2))",
             "DELETE FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2",

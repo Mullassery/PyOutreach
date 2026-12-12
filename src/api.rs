@@ -167,6 +167,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/analytics/:report", get(report))
         .route("/v1/push/client-tokens", post(client_token))
         .route("/v1/customers/:id/devices", get(list_devices))
+        .route("/v1/customers/:id/best-time", get(best_time))
         .route("/v1/contact-limits", get(list_limits).post(create_limit))
         .route("/v1/contact-limits/:id", delete(delete_limit))
         .route(
@@ -1358,6 +1359,52 @@ async fn client_token(State(app): State<App>, c: Caller, Json(b): Json<CustomerI
 }
 async fn list_devices(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Reply<Vec<push::Device>> {
     Ok(Json(push::devices(&app.pool, c.tenant_id, &id).await?))
+}
+#[derive(Deserialize)]
+struct BestTimeQuery {
+    timezone: Option<String>,
+    #[serde(default)]
+    within_hours: Option<u32>,
+}
+/// When this customer usually reads, and when a `best_time` wait starting
+/// now would send.
+async fn best_time(
+    State(app): State<App>,
+    c: Caller,
+    Path(id): Path<String>,
+    Query(q): Query<BestTimeQuery>,
+) -> Reply<Value> {
+    let profile = app
+        .profiles
+        .profile(c.tenant_id, &id)
+        .await
+        .map_err(|e| Error::Invalid(format!("{e:#}")))?;
+    let mut w = crate::timing::Wait {
+        timezone: q.timezone,
+        best_time: Some(crate::sendtime::BestTime {
+            within_hours: q.within_hours.unwrap_or(24),
+            avoid_hours: vec![],
+        }),
+        ..Default::default()
+    };
+    if let Some(p) = w.problems().first() {
+        return Err(Error::Invalid(p.clone()));
+    }
+    let root = json!({"customer": crate::templates::customer(&id, &profile)});
+    let zone = w.zone(&root);
+    let now = c.clock().now();
+    let hours = crate::sendtime::hours(&app.pool, c.tenant_id, &id, zone, now).await?;
+    let (ends, why) = w.ends_best(&root, now, &hours);
+    w.best_time = None;
+    let next = match ends {
+        crate::timing::Ends::At(t) => json!(t),
+        crate::timing::Ends::NoDate(_) => Value::Null,
+    };
+    Ok(Json(json!({
+        "customer_id": id, "zone": zone.name(), "basis": hours.basis(),
+        "own": hours.own, "everyone": hours.everyone, "shares": hours.shares(),
+        "next_send": next, "why": why["best_time"],
+    })))
 }
 async fn client_config(State(app): State<App>) -> Json<Value> {
     Json(json!({"vapid_public_key": app.vapid_public_key}))

@@ -659,6 +659,14 @@ impl Graph {
                             add("wait_for", id, "say how long to wait for the message".into());
                         }
                         w.problems().into_iter().for_each(|m| add("wait_for", id, m));
+                        if w.best_time.is_some() {
+                            add(
+                                "wait_for",
+                                id,
+                                "best_time is for the wait before a step, not for how long to wait for a message"
+                                    .into(),
+                            );
+                        }
                     }
                     _ => add(
                         "wait_for",
@@ -687,6 +695,13 @@ impl Graph {
                         add("digest", id, "say how long to collect for".into());
                     }
                     window.problems().into_iter().for_each(|m| add("digest", id, m));
+                    if window.best_time.is_some() {
+                        add(
+                            "digest",
+                            id,
+                            "best_time is for the wait before a step, not a digest's window".into(),
+                        );
+                    }
                     if !(1..=1000).contains(max) {
                         add("digest", id, "collect 1 to 1000 events".into());
                     }

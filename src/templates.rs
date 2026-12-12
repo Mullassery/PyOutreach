@@ -722,7 +722,20 @@ impl Template {
     /// The variant and language this customer gets. A customer always gets
     /// the same variant of an email, whatever its version.
     pub fn choose(&self, customer_id: &str, profile: &Value) -> Option<&Choice> {
+        self.choose_as(customer_id, profile, None)
+    }
+
+    /// As `choose`, with the variant already decided, as adaptive
+    /// experiments do (see `variants`).
+    pub fn choose_as(&self, customer_id: &str, profile: &Value, variant: Option<&str>) -> Option<&Choice> {
         let options = &self.studio.as_ref()?.options;
+        if let Some(v) = variant.filter(|v| options.iter().any(|o| o.variant == *v)) {
+            let c = customer(customer_id, profile);
+            let language = ["language", "locale", "preferred_language"]
+                .iter()
+                .find_map(|k| c[*k].as_str());
+            return option(options, v, language.unwrap_or_default());
+        }
         let mut variants: Vec<(&str, u32)> = vec![];
         for o in options {
             if variants.iter().all(|v| v.0 != o.variant) {
