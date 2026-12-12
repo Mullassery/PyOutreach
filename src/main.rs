@@ -33,7 +33,7 @@ Usage: pyoutreach <command>
 Settings (environment variables):
   DATABASE_URL                     Postgres connection (required)
   PYOUTREACH_API_KEYS              JSON: {\"<key>\": {\"name\", \"tenant_id\", \"role\"}} (required by the API)
-                                   role: admin, ingest or read_only
+                                   role: admin, ingest, read_only or designer
   PYOUTREACH_BIND                  Address to listen on (default 127.0.0.1:8088)
   PYOUTREACH_HUB_URL               PyCustomerHub address, for profiles and consent. Without it,
                                    PyOutreach keeps its own

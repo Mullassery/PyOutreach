@@ -484,10 +484,10 @@ impl Compiler<'_> {
             .collect();
         let mut columns = String::new();
         let many = s.columns.len() > 1;
-        for (c, w) in s.columns.iter().zip(&widths) {
+        for (i, (c, w)) in s.columns.iter().zip(&widths).enumerate() {
             let rows: String = c.blocks.iter().map(|b| self.block(b, *w)).collect();
             let rows = if rows.is_empty() && self.canvas {
-                "<tr><td data-po-empty height=\"48\">&nbsp;</td></tr>".into()
+                format!("<tr><td data-po-empty=\"{i}\" height=\"48\">&nbsp;</td></tr>")
             } else {
                 rows
             };

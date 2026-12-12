@@ -118,6 +118,7 @@ async fn blocks() -> Reply {
     let mut s = schema();
     s["starters"] = serde_json::from_str(STARTERS).expect("starters are valid JSON");
     s["compiler"] = json!(super::compile::VERSION);
+    s["brand"] = json!(super::compile::Brand::default());
     Ok(Json(s))
 }
 
