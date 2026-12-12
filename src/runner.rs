@@ -182,31 +182,37 @@ impl Runner {
 
     /// Offers customers who finished a journey to the journeys that follow it.
     /// The event id comes from the execution, so doing this twice is harmless.
+    ///
+    /// No transaction is held while the journeys are offered the event:
+    /// that takes connections of its own, and holding one here while waiting
+    /// for them can starve a small pool. Two workers may offer the same
+    /// signal; intake keeps the event only once.
     async fn signal_finished(&self, limit: i64) -> crate::Result<usize> {
-        let mut tx = self.pool.begin().await?;
         let due: Vec<Signal> = sqlx::query_as(
             "SELECT s.execution_id, s.tenant_id, s.customer_id, s.journey_id, s.status, s.exit_reason, s.finished_at,
                 CASE WHEN e.event->>'event_type' = 'journey.finished'
                      THEN COALESCE((e.event->'data'->>'depth')::int, 0) + 1 ELSE 1 END
              FROM journey_signals s LEFT JOIN executions e ON e.id = s.execution_id
              WHERE s.sandbox = ($1::uuid IS NOT NULL) AND ($1::uuid IS NULL OR s.tenant_id = $1)
-             ORDER BY s.finished_at LIMIT $2 FOR UPDATE OF s SKIP LOCKED",
+             ORDER BY s.finished_at LIMIT $2",
         )
         .bind(self.scope.sandbox())
         .bind(limit)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
         let intake = Intake {
             pool: self.pool.clone(),
             clock: self.clock.clone(),
         };
+        let mut handled = 0;
         for (execution, tenant, customer, journey, status, reason, at, depth) in &due {
             if *depth > MAX_CHAIN {
                 tracing::warn!(%execution, "{MAX_CHAIN} journeys started one another in a row; not starting another");
                 sqlx::query("DELETE FROM journey_signals WHERE execution_id=$1")
                     .bind(execution)
-                    .execute(&mut *tx)
+                    .execute(&self.pool)
                     .await?;
+                handled += 1;
                 continue;
             }
             use sha2::Digest;
@@ -229,11 +235,12 @@ impl Runner {
             }
             sqlx::query("DELETE FROM journey_signals WHERE execution_id=$1")
                 .bind(execution)
-                .execute(&mut *tx)
+                .execute(&self.pool)
                 .await?;
+            handled += 1;
         }
-        tx.commit().await?;
-        Ok(due.len())
+        // Failures wait for the next round, so they are not counted as done.
+        Ok(handled)
     }
 
     pub async fn claim(&self, limit: i64) -> crate::Result<Vec<Claim>> {
