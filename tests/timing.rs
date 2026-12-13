@@ -6,7 +6,7 @@ mod support;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 
-use chrono::{Duration, Utc};
+use chrono::{Datelike, Duration, Utc};
 use pyoutreach::intake::Entry;
 use pyoutreach::schedules;
 use pyoutreach::Error;
@@ -563,6 +563,14 @@ async fn sends_at_the_hour_each_customer_reads(pool: PgPool) {
     use chrono::Timelike;
     pyoutreach::sendtime::forget();
     let w = World::new(pool);
+    // A Wednesday morning, so both hours below fall on a weekday whenever
+    // the test runs.
+    let wednesday = {
+        let today = w.clock.now().date_naive();
+        let ahead = (7 + 2 - today.weekday().num_days_from_monday() as i64) % 7 + 7;
+        (today + Duration::days(ahead)).and_hms_opt(6, 30, 0).unwrap().and_utc()
+    };
+    w.clock.advance(wednesday - w.clock.now());
     let now = w.clock.now();
     // Ann reads ten hours from now, Bob three. History is whole weeks back,
     // so it is the same kind of day (weekday or weekend) as today.
