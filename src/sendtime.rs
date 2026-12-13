@@ -178,10 +178,13 @@ impl Hours {
             .map(|h| (at(&self.own, h) + PRIOR * prior[h]) / (own + PRIOR))
             .collect()
     }
-    /// The same for one kind of day (0 weekday, 1 weekend). Everyone's
-    /// pattern for that kind leans on their every-day pattern while it has
-    /// little data, and the customer's engagements on the other kind count
-    /// half.
+    /// The same for one kind of day (0 weekday, 1 weekend). A kind of day
+    /// with little of the customer's own data leans first on their own
+    /// every-day habits, then on everyone's pattern for that kind, which in
+    /// turn leans on everyone's every-day pattern. Their engagements on the
+    /// other kind of day also count half directly. So a customer's own hour
+    /// is never outweighed by an hour borrowed from other people's habits
+    /// just because it falls on a kind of day they have less data for.
     pub fn shares_on(&self, kind: usize) -> Vec<f64> {
         if self.own_n() + self.everyone_n() == 0.0 {
             return vec![1.0 / 24.0; 24];
@@ -194,10 +197,16 @@ impl Hours {
         let prior: Vec<f64> = (0..24)
             .map(|h| (at(theirs, h) + 0.5 + DAY_PRIOR * every_day[h]) / (n + 12.0 + DAY_PRIOR))
             .collect();
+        // The customer's every-day habits, filled in from everyone's pattern
+        // for this kind of day.
+        let own_n = self.own_n();
+        let habits: Vec<f64> = (0..24)
+            .map(|h| (at(&self.own, h) + PRIOR * prior[h]) / (own_n + PRIOR))
+            .collect();
         let (mine, other) = (&self.own_by_day[kind], &self.own_by_day[1 - kind]);
         let weight = total(mine) + OTHER_DAY * total(other) + PRIOR;
         (0..24)
-            .map(|h| (at(mine, h) + OTHER_DAY * at(other, h) + PRIOR * prior[h]) / weight)
+            .map(|h| (at(mine, h) + OTHER_DAY * at(other, h) + PRIOR * habits[h]) / weight)
             .collect()
     }
     /// Where the pattern comes from, for the step's history.
@@ -410,6 +419,34 @@ mod tests {
         let weekend = h.shares_on(1);
         let top = (0..24).max_by(|a, b| weekend[*a].total_cmp(&weekend[*b])).unwrap();
         assert_eq!(top, 9);
+    }
+
+    #[test]
+    fn a_customers_own_hour_beats_one_borrowed_across_the_week() {
+        // Bob reads at 17 on Sundays. Everyone else's engagement is Ann's,
+        // at midnight on weekdays.
+        let mut own = [[0.0; 24]; 2];
+        own[1][17] = 2.0;
+        let mut everyone = [[0.0; 24]; 2];
+        everyone[0][0] = 7.0;
+        everyone[1][17] = 2.0;
+        let h = Hours::by_day(own, everyone);
+        let (weekday, weekend) = (h.shares_on(0), h.shares_on(1));
+        assert!(weekend[17] > weekday[0], "{} vs {}", weekend[17], weekday[0]);
+        // His weekdays lean on his own habit too.
+        assert!(weekday[17] > weekday[0]);
+        // Sunday 14:30, with a day to move: Sunday 17:00, not Monday 00:00.
+        let best = BestTime {
+            within_hours: 24,
+            ..Default::default()
+        };
+        let sunday = utc("2030-01-06T14:30:00Z");
+        let (t, _) = pick(&best, &h, sunday, chrono_tz::UTC, |_| true);
+        assert_eq!(t, utc("2030-01-06T17:00:00Z"));
+        // Someone with no history of their own still gets everyone's.
+        let cara = Hours::by_day([[0.0; 24]; 2], everyone);
+        let (t, _) = pick(&best, &cara, sunday, chrono_tz::UTC, |_| true);
+        assert_eq!(t, utc("2030-01-07T00:00:00Z"));
     }
 
     #[test]
