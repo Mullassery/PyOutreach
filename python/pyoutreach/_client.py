@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Optional, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 Json = Any
 Time = Union[datetime, str]
@@ -212,6 +212,27 @@ class Client:
     def discard(self, quarantine_id: str) -> None:
         self.request("POST", f"/v1/quarantine/{_q(quarantine_id)}/discard")
 
+    def backfill(
+        self,
+        batch_id: str,
+        rows: Optional[Sequence[Mapping[str, Any]]] = None,
+        *,
+        csv: Optional[Union[bytes, str]] = None,
+    ) -> Json:
+        """Load history or late data, for analytics only: nothing starts or
+        moves a journey. Give ``rows`` as analytics events, or ``csv`` with a
+        header row (``event_id``, ``event_name``, ``event_timestamp``,
+        ``customer_id`` or ``anonymous_id``; other columns go into
+        properties). Up to 100,000 rows; ``cancel_batch(batch_id)`` takes
+        the whole load back. Safe to repeat: event ids count once."""
+        if (rows is None) == (csv is None):
+            raise ValueError("give rows or csv")
+        query = {"batch_id": batch_id}
+        if csv is not None:
+            data = csv.encode() if isinstance(csv, str) else csv
+            return self.request("POST", "/v1/analytics/backfill", query=query, csv=data, retry=True)
+        return self.request("POST", "/v1/analytics/backfill", list(rows or []), query=query, retry=True)
+
     def cancel_batch(self, batch_id: str) -> Json:
         """Undo a bad load: stop what it started, withdraw what is unsent."""
         return self.request("POST", f"/v1/batches/{_q(batch_id)}/cancel")
@@ -297,10 +318,17 @@ class Client:
         query = {("from" if k == "from_" else k): (_time(v) if isinstance(v, datetime) else v) for k, v in params.items()}
         return self.request("GET", f"/v1/analytics/{_q(name)}", query=query)
 
-    def best_time(self, customer_id: str, timezone: Optional[str] = None, within_hours: Optional[int] = None) -> Json:
-        """When this customer usually reads, by hour, and when a ``best_time``
-        wait starting now would send."""
-        query = {"timezone": timezone, "within_hours": within_hours}
+    def best_time(
+        self,
+        customer_id: str,
+        timezone: Optional[str] = None,
+        within_hours: Optional[int] = None,
+        days: Optional[str] = None,
+    ) -> Json:
+        """When this customer usually reads, by hour on weekdays and at
+        weekends, and when a ``best_time`` wait starting now would send.
+        ``days`` is ``any``, ``weekdays`` or ``weekends``."""
+        query = {"timezone": timezone, "within_hours": within_hours, "days": days}
         return self.request("GET", f"/v1/customers/{_q(customer_id)}/best-time", query=query)
 
     # ---- Templates and delivery ----

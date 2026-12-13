@@ -8,7 +8,12 @@
 //! `PRIOR` engagements spread over the day. With no history at all, the
 //! planned time stays.
 //!
-//! Opens and clicks within two minutes of sending are left out: mail
+//! Weekdays and weekends are learned apart: someone who reads at 8 on
+//! weekdays may read at 11 on Sundays. A kind of day with little data leans
+//! on the every-day pattern. `days` limits the pick to weekdays or weekends.
+//!
+//! Opens and clicks within two minutes of sending, or marked by the provider
+//! as machine opens (`machine_open`, `is_machine_open`), are left out: mail
 //! scanners open and click everything as it arrives, which would only teach
 //! us when we send. A customer who restricted analytics or profiling is not
 //! in the `analytics` view, so gets everyone's pattern.
@@ -17,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration as Elapsed, Instant};
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -45,9 +50,50 @@ pub struct BestTime {
     /// Hours it never picks, where the customer is: `[22, 23, 0, 1, 2, 3, 4, 5, 6]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_hours: Vec<u32>,
+    /// Which days it may pick: any, only weekdays (Monday to Friday) or only
+    /// the weekend, where the customer is.
+    #[serde(default, skip_serializing_if = "Days::is_any")]
+    pub days: Days,
 }
 fn day() -> u32 {
     24
+}
+
+impl Default for BestTime {
+    fn default() -> Self {
+        BestTime {
+            within_hours: day(),
+            avoid_hours: vec![],
+            days: Days::Any,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Days {
+    #[default]
+    Any,
+    Weekdays,
+    Weekends,
+}
+impl Days {
+    fn is_any(&self) -> bool {
+        *self == Days::Any
+    }
+    /// Whether this local day may be picked.
+    pub fn allows(&self, day: Weekday) -> bool {
+        match self {
+            Days::Any => true,
+            Days::Weekdays => !is_weekend(day),
+            Days::Weekends => is_weekend(day),
+        }
+    }
+}
+
+/// Saturday and Sunday.
+pub fn is_weekend(day: Weekday) -> bool {
+    matches!(day, Weekday::Sat | Weekday::Sun)
 }
 
 impl BestTime {
@@ -66,37 +112,92 @@ impl BestTime {
     }
 }
 
-/// Engagements by local hour of the day: the customer's own, and everyone's.
+/// Weekday is 0, weekend 1.
+pub const KINDS: [&str; 2] = ["weekday", "weekend"];
+
+/// Engagements by kind of day and local hour: the customer's own, and
+/// everyone's. `own` and `everyone` are both kinds added up.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Hours {
     pub own: Vec<f64>,
     pub everyone: Vec<f64>,
+    /// `[weekday, weekend]`, 24 hours each.
+    pub own_by_day: [Vec<f64>; 2],
+    pub everyone_by_day: [Vec<f64>; 2],
 }
 
+fn total(v: &[f64]) -> f64 {
+    v.iter().sum()
+}
+fn at(v: &[f64], h: usize) -> f64 {
+    v.get(h).copied().unwrap_or(0.0)
+}
+
+/// How much everyone's every-day pattern weighs against everyone's pattern
+/// for one kind of day, in engagements: a kind of day with little data
+/// looks like every day.
+const DAY_PRIOR: f64 = 24.0;
+/// What one of the customer's engagements on the other kind of day counts
+/// for: their habits carry over, but less.
+const OTHER_DAY: f64 = 0.5;
+
 impl Hours {
+    /// The same hours on every kind of day.
     pub fn new(own: [f64; 24], everyone: [f64; 24]) -> Self {
+        let half = |v: [f64; 24]| v.map(|n| n / 2.0);
+        Hours::by_day([half(own), half(own)], [half(everyone), half(everyone)])
+    }
+    pub fn by_day(own: [[f64; 24]; 2], everyone: [[f64; 24]; 2]) -> Self {
+        let sum = |v: [[f64; 24]; 2]| (0..24).map(|h| v[0][h] + v[1][h]).collect::<Vec<_>>();
         Hours {
-            own: own.to_vec(),
-            everyone: everyone.to_vec(),
+            own: sum(own),
+            everyone: sum(everyone),
+            own_by_day: [own[0].to_vec(), own[1].to_vec()],
+            everyone_by_day: [everyone[0].to_vec(), everyone[1].to_vec()],
         }
     }
     fn own_n(&self) -> f64 {
-        self.own.iter().sum()
+        total(&self.own)
     }
     fn everyone_n(&self) -> f64 {
-        self.everyone.iter().sum()
+        total(&self.everyone)
     }
-    /// The estimated share of this customer's engagement in each hour.
+    /// Everyone's pattern, smoothed so an hour nobody used yet is not ruled out.
+    fn everyone_prior(&self) -> Vec<f64> {
+        let all = self.everyone_n();
+        self.everyone.iter().map(|n| (n + 0.5) / (all + 12.0)).collect()
+    }
+    /// The estimated share of this customer's engagement in each hour, any day.
     pub fn shares(&self) -> Vec<f64> {
         let (own, all) = (self.own_n(), self.everyone_n());
         if own + all == 0.0 {
             return vec![1.0 / 24.0; 24];
         }
-        // Everyone's pattern, itself smoothed so an hour nobody used yet is
-        // not ruled out.
-        let prior: Vec<f64> = self.everyone.iter().map(|n| (n + 0.5) / (all + 12.0)).collect();
+        let prior = self.everyone_prior();
         (0..24)
-            .map(|h| (self.own.get(h).copied().unwrap_or(0.0) + PRIOR * prior[h]) / (own + PRIOR))
+            .map(|h| (at(&self.own, h) + PRIOR * prior[h]) / (own + PRIOR))
+            .collect()
+    }
+    /// The same for one kind of day (0 weekday, 1 weekend). Everyone's
+    /// pattern for that kind leans on their every-day pattern while it has
+    /// little data, and the customer's engagements on the other kind count
+    /// half.
+    pub fn shares_on(&self, kind: usize) -> Vec<f64> {
+        if self.own_n() + self.everyone_n() == 0.0 {
+            return vec![1.0 / 24.0; 24];
+        }
+        let every_day = self.everyone_prior();
+        let theirs = &self.everyone_by_day[kind];
+        let n = total(theirs);
+        // Smoothed like the every-day pattern, so data from one kind of day
+        // alone gives the same answer as every day.
+        let prior: Vec<f64> = (0..24)
+            .map(|h| (at(theirs, h) + 0.5 + DAY_PRIOR * every_day[h]) / (n + 12.0 + DAY_PRIOR))
+            .collect();
+        let (mine, other) = (&self.own_by_day[kind], &self.own_by_day[1 - kind]);
+        let weight = total(mine) + OTHER_DAY * total(other) + PRIOR;
+        (0..24)
+            .map(|h| (at(mine, h) + OTHER_DAY * at(other, h) + PRIOR * prior[h]) / weight)
             .collect()
     }
     /// Where the pattern comes from, for the step's history.
@@ -110,7 +211,8 @@ impl Hours {
 }
 
 /// The best time from `planned` to `planned + within_hours`, on the hour
-/// where the customer is, and why. `allowed` says which days may be used.
+/// where the customer is, and why. Weekdays and weekends are judged by their
+/// own patterns. `allowed` says which days the wait itself allows.
 pub fn pick(
     best: &BestTime,
     hours: &Hours,
@@ -120,16 +222,15 @@ pub fn pick(
 ) -> (DateTime<Utc>, Value) {
     let basis = hours.basis();
     let why = |chosen: DateTime<Utc>, share: Option<f64>| {
+        let day = chosen.with_timezone(&zone).weekday();
         json!({"best_time": {
             "planned": planned, "chosen": chosen, "zone": zone.name(), "basis": basis,
+            "day": KINDS[is_weekend(day) as usize], "days": best.days,
             "own_engagements": hours.own_n(), "everyone_engagements": hours.everyone_n(),
             "share_of_engagement": share,
         }})
     };
-    if basis == "none" {
-        return (planned, why(planned, None));
-    }
-    let shares = hours.shares();
+    let usable = |l: DateTime<Tz>| !best.avoid_hours.contains(&l.hour()) && best.days.allows(l.weekday()) && allowed(l);
     let end = planned + Duration::hours(best.within_hours as i64);
     // The planned time itself, then each whole hour after it.
     let local = planned.with_timezone(&zone);
@@ -145,13 +246,35 @@ pub fn pick(
         candidates.push(t);
         t += Duration::hours(1);
     }
+    // `days` wins over the window: with no allowed hour in it, look at the
+    // day from the first allowed hour after it, within a week.
+    if !candidates.iter().any(|c| usable(c.with_timezone(&zone))) {
+        let mut t = end;
+        let limit = planned + Duration::days(8);
+        while t <= limit && !usable(t.with_timezone(&zone)) {
+            t += Duration::hours(1);
+        }
+        candidates = (0..24)
+            .map(|h| t + Duration::hours(h))
+            .filter(|c| *c <= limit)
+            .collect();
+    }
+    if basis == "none" {
+        // Nothing learned: the plan stays, unless the days rule it out.
+        let t = candidates
+            .into_iter()
+            .find(|c| usable(c.with_timezone(&zone)))
+            .unwrap_or(planned);
+        return (t, why(t, None));
+    }
+    let shares = [hours.shares_on(0), hours.shares_on(1)];
     let mut chosen: Option<(DateTime<Utc>, f64)> = None;
     for c in candidates {
         let l = c.with_timezone(&zone);
-        if best.avoid_hours.contains(&l.hour()) || !allowed(l) {
+        if !usable(l) {
             continue;
         }
-        let s = shares[l.hour() as usize];
+        let s = shares[is_weekend(l.weekday()) as usize][l.hour() as usize];
         // Earliest wins a tie, so nobody waits for nothing.
         if chosen.is_none_or(|(_, best)| s > best + 1e-12) {
             chosen = Some((c, s));
@@ -164,21 +287,23 @@ pub fn pick(
 }
 
 type Key = (Uuid, String);
+type ByDay = [[f64; 24]; 2];
 /// Everyone's hours per tenant and zone, and when they were worked out.
-type Patterns = HashMap<Key, (Instant, [f64; 24])>;
+type Patterns = HashMap<Key, (Instant, ByDay)>;
 static EVERYONE: Mutex<Option<Patterns>> = Mutex::new(None);
 
-fn add(rows: Vec<(f64, f64)>) -> [f64; 24] {
-    let mut out = [0.0; 24];
-    for (h, n) in rows {
+/// Rows of (weekend 0 or 1, hour, engagements).
+fn add(rows: Vec<(f64, f64, f64)>) -> ByDay {
+    let mut out = [[0.0; 24]; 2];
+    for (weekend, h, n) in rows {
         if (0.0..24.0).contains(&h) {
-            out[h as usize] += n;
+            out[(weekend >= 0.5) as usize][h as usize] += n;
         }
     }
     out
 }
 
-/// One customer's engagement by local hour, with everyone's.
+/// One customer's engagement by kind of day and local hour, with everyone's.
 pub async fn hours(pool: &PgPool, tenant: Uuid, customer: &str, zone: Tz, now: DateTime<Utc>) -> Result<Hours> {
     let since = now - Duration::days(LOOKBACK_DAYS);
     let own = add(sqlx::query_as(QUERY_ONE)
@@ -215,31 +340,108 @@ pub async fn hours(pool: &PgPool, tenant: Uuid, customer: &str, zone: Tz, now: D
             h
         }
     };
-    Ok(Hours::new(own, everyone))
+    Ok(Hours::by_day(own, everyone))
 }
 
-/// Opens count once, clicks twice: a click is surer.
-const QUERY_ONE: &str = "SELECT extract(hour FROM e.occurred_at AT TIME ZONE $3)::float8,
+/// Opens count once, clicks twice: a click is surer. Weekend is Saturday
+/// and Sunday where the customer is.
+const QUERY_ONE: &str = "SELECT (extract(isodow FROM e.occurred_at AT TIME ZONE $3) >= 6)::int::float8,
+        extract(hour FROM e.occurred_at AT TIME ZONE $3)::float8,
         sum(CASE WHEN e.event_name='message.clicked' THEN 2 ELSE 1 END)::float8
     FROM analytics e
     WHERE e.tenant_id=$1 AND e.customer_id=$2 AND e.origin='pyoutreach' AND e.occurred_at >= $4
       AND e.event_name IN ('message.opened','message.clicked')
+      AND COALESCE(e.properties->>'machine_open', e.properties->>'is_machine_open', 'false') <> 'true'
       AND NOT EXISTS (SELECT 1 FROM analytics s WHERE s.tenant_id=e.tenant_id AND s.person=e.person
           AND s.event_name='message.sent' AND s.message_id=e.message_id
           AND extract(epoch FROM e.occurred_at - s.occurred_at) < $5)
-    GROUP BY 1";
+    GROUP BY 1, 2";
 
-const QUERY_ALL: &str = "SELECT extract(hour FROM e.occurred_at AT TIME ZONE $2)::float8,
+const QUERY_ALL: &str = "SELECT (extract(isodow FROM e.occurred_at AT TIME ZONE $2) >= 6)::int::float8,
+        extract(hour FROM e.occurred_at AT TIME ZONE $2)::float8,
         sum(CASE WHEN e.event_name='message.clicked' THEN 2 ELSE 1 END)::float8
     FROM analytics e
     WHERE e.tenant_id=$1 AND e.origin='pyoutreach' AND e.occurred_at >= $3
       AND e.event_name IN ('message.opened','message.clicked')
+      AND COALESCE(e.properties->>'machine_open', e.properties->>'is_machine_open', 'false') <> 'true'
       AND NOT EXISTS (SELECT 1 FROM analytics s WHERE s.tenant_id=e.tenant_id AND s.person=e.person
           AND s.event_name='message.sent' AND s.message_id=e.message_id
           AND extract(epoch FROM e.occurred_at - s.occurred_at) < $4)
-    GROUP BY 1";
+    GROUP BY 1, 2";
 
 /// Forgets everyone's patterns, for tests that change history.
 pub fn forget() {
     *EVERYONE.lock().expect("not poisoned") = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+    /// Reads at 8 on weekdays and 11 at the weekend.
+    fn dee() -> Hours {
+        let mut own = [[0.0; 24]; 2];
+        own[0][8] = 20.0;
+        own[1][11] = 20.0;
+        Hours::by_day(own, own)
+    }
+
+    #[test]
+    fn each_kind_of_day_has_its_own_best_hour() {
+        let h = dee();
+        let weekday = h.shares_on(0);
+        let weekend = h.shares_on(1);
+        assert!(weekday[8] > weekday[11] && weekend[11] > weekend[8]);
+        // The every-day pattern has both.
+        let all = h.shares();
+        assert!((all[8] - all[11]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn little_data_on_a_kind_of_day_leans_on_every_day() {
+        let mut own = [[0.0; 24]; 2];
+        own[0][9] = 12.0;
+        let h = Hours::by_day(own, own);
+        // Nothing at weekends yet: weekday habits carry over.
+        let weekend = h.shares_on(1);
+        let top = (0..24).max_by(|a, b| weekend[*a].total_cmp(&weekend[*b])).unwrap();
+        assert_eq!(top, 9);
+    }
+
+    #[test]
+    fn days_choose_weekdays_or_weekends_even_past_the_window() {
+        let h = dee();
+        let zone = chrono_tz::UTC;
+        // Friday 2030-01-04, 20:00.
+        let friday = utc("2030-01-04T20:00:00Z");
+        let pick_with = |days: Days, within: u32, planned: DateTime<Utc>| {
+            let best = BestTime {
+                within_hours: within,
+                days,
+                ..Default::default()
+            };
+            pick(&best, &h, planned, zone, |_| true).0
+        };
+        assert_eq!(pick_with(Days::Any, 72, friday), utc("2030-01-05T11:00:00Z"));
+        assert_eq!(pick_with(Days::Weekdays, 72, friday), utc("2030-01-07T08:00:00Z"));
+        // A Monday plan with only 24 hours to move, weekends only: the
+        // following Saturday, at its best hour.
+        let monday = utc("2030-01-07T07:00:00Z");
+        assert_eq!(pick_with(Days::Weekends, 24, monday), utc("2030-01-12T11:00:00Z"));
+        // Nothing learned: the first allowed hour.
+        let none = Hours::default();
+        let best = BestTime {
+            days: Days::Weekends,
+            ..Default::default()
+        };
+        let (t, _) = pick(&best, &none, monday, zone, |_| true);
+        assert_eq!(
+            t,
+            zone.with_ymd_and_hms(2030, 1, 12, 0, 0, 0).unwrap().with_timezone(&Utc)
+        );
+    }
 }

@@ -586,7 +586,16 @@ impl Intake {
         .fetch_all(&mut *tx)
         .await?;
         if ids.is_empty() {
-            return Err(Error::NotFound("batch with started journeys"));
+            // A backfill starts nothing: its analytics rows alone make a batch.
+            let loaded: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM analytics_events WHERE tenant_id=$1 AND batch_id=$2)")
+                    .bind(tenant)
+                    .bind(batch)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !loaded {
+                return Err(Error::NotFound("batch"));
+            }
         }
         sqlx::query("DELETE FROM event_subscriptions WHERE execution_id=ANY($1)")
             .bind(&ids)

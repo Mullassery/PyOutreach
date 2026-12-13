@@ -219,6 +219,23 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(len(overview["days"]), 8)
         best = self.client.best_time("nobody-yet", timezone="Asia/Kolkata")
         self.assertEqual((best["zone"], best["basis"], len(best["shares"])), ("Asia/Kolkata", "none", 24))
+        weekend = self.client.best_time("nobody-yet", days="weekends", within_hours=12)
+        self.assertEqual(len(weekend["weekend"]["shares"]), 24)
+        self.assertIn(weekend["why"]["day"], ("weekend",))
+
+    def test_backfill_and_late_data(self):
+        old = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+        rows = [{"event_id": f"hist-{i}", "event_name": "order.paid", "event_timestamp": old, "customer_id": f"h{i}"} for i in range(3)]
+        done = self.client.backfill("history-py", rows)
+        self.assertEqual((done["accepted"], done["batch_id"]), (3, "history-py"))
+        csv = "event_id,event_name,event_timestamp,customer_id,plan\nhist-9,signup," + old + ",h9,pro\n"
+        self.assertEqual(self.client.backfill("history-py-2", csv=csv)["accepted"], 1)
+        self.assertEqual(self.client.backfill("history-py", rows)["duplicates"], 3)
+        with self.assertRaises(OutreachError):
+            self.client.request("POST", "/v1/analytics/backfill", rows)
+        self.client.cancel_batch("history-py")
+        late = self.client.report("freshness")
+        self.assertEqual(late["window_days"], 30)
 
     def test_sandbox_to_live(self):
         box = self.client.create_sandbox("rehearsal")["id"]

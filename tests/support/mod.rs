@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use pyoutreach::clock::Clock;
 use pyoutreach::executions::{inspect, Inspection};
 use pyoutreach::graph::Graph;
@@ -141,6 +141,18 @@ impl World {
     }
     pub async fn event(&self, customer: &str, kind: &str, data: Value) -> Receipt {
         self.event_as(Uuid::new_v4(), customer, kind, data).await
+    }
+    /// An event that happened at `occurred_at`, arriving now.
+    pub async fn event_at(&self, customer: &str, kind: &str, data: Value, occurred_at: DateTime<Utc>) -> Receipt {
+        let e = Event {
+            event_id: Uuid::new_v4(),
+            event_type: kind.into(),
+            customer_id: customer.into(),
+            occurred_at,
+            data,
+            batch_id: None,
+        };
+        self.intake().event(self.tenant, e).await.unwrap()
     }
     pub async fn event_as(&self, id: Uuid, customer: &str, kind: &str, data: Value) -> Receipt {
         let e = Event {

@@ -50,6 +50,31 @@ pub enum Condition {
     InAudience {
         audience_id: String,
     },
+    /// What became of the message an earlier step of this journey run sent:
+    /// `{"engaged": {"step": "welcome", "reached": "opened"}}`. Only in
+    /// condition steps.
+    Engaged(Engaged),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Engaged {
+    /// The message step.
+    pub step: String,
+    /// `sent`, `delivered`, `opened` or `clicked`. A click counts as an open,
+    /// and either as delivery.
+    pub reached: crate::graph::Reached,
+    /// Opens within two minutes of sending, or marked by the provider as
+    /// machine opens, are mail scanners and do not count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_scanner_opens: bool,
+}
+
+impl Engaged {
+    /// How it is found in `Context::engaged`.
+    pub fn key(&self) -> String {
+        format!("{}:{}:{}", self.step, self.reached.as_str(), self.ignore_scanner_opens)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +94,9 @@ pub struct Context<'a> {
     pub vars: &'a Value,
     /// Audiences the customer is in, of those the condition mentions.
     pub audiences: &'a HashSet<String>,
+    /// The engagement checks that hold, by `Engaged::key`, of those the
+    /// condition mentions.
+    pub engaged: &'a HashSet<String>,
     pub now: DateTime<Utc>,
 }
 
@@ -114,6 +142,11 @@ impl Condition {
                 compared: Some(serde_json::json!({"in_audience": audience_id})),
                 children: vec![],
             },
+            Condition::Engaged(e) => Trace {
+                result: ctx.engaged.contains(&e.key()),
+                compared: Some(serde_json::json!({"engaged": e})),
+                children: vec![],
+            },
             Condition::Compare(c) => {
                 let root = match c.source {
                     Source::Profile => ctx.profile,
@@ -142,7 +175,17 @@ impl Condition {
             Condition::All(cs) | Condition::Any(cs) => cs.iter().any(|c| c.uses(source)),
             Condition::Not(c) => c.uses(source),
             Condition::Compare(c) => c.source == source,
-            Condition::InAudience { .. } => false,
+            Condition::InAudience { .. } | Condition::Engaged(_) => false,
+        }
+    }
+
+    /// The engagement checks it makes.
+    pub fn engagements<'a>(&'a self, out: &mut Vec<&'a Engaged>) {
+        match self {
+            Condition::All(cs) | Condition::Any(cs) => cs.iter().for_each(|c| c.engagements(out)),
+            Condition::Not(c) => c.engagements(out),
+            Condition::Engaged(e) => out.push(e),
+            Condition::Compare(_) | Condition::InAudience { .. } => {}
         }
     }
 
@@ -153,7 +196,7 @@ impl Condition {
             Condition::InAudience { audience_id } => {
                 out.insert(audience_id.clone());
             }
-            Condition::Compare(_) => {}
+            Condition::Compare(_) | Condition::Engaged(_) => {}
         }
     }
 
@@ -170,6 +213,11 @@ impl Condition {
             Condition::InAudience { audience_id } => {
                 if audience_id.trim().is_empty() {
                     out.push("an audience check names no audience".into());
+                }
+            }
+            Condition::Engaged(e) => {
+                if e.step.trim().is_empty() {
+                    out.push("an engagement check names no message step".into());
                 }
             }
             Condition::Compare(c) => {
@@ -270,6 +318,7 @@ mod tests {
             event: &event,
             vars: &json!({"plan": "pro"}),
             audiences: &HashSet::from(["vip".to_string()]),
+            engaged: &HashSet::from(["welcome:opened:false".to_string()]),
             now: "2026-01-10T00:00:00Z".parse().unwrap(),
         })
     }
@@ -280,6 +329,15 @@ mod tests {
             json!({"x": actual}),
         )
         .result
+    }
+
+    #[test]
+    fn engagement_with_an_earlier_message() {
+        let c = |r: &str| json!({"engaged": {"step": "welcome", "reached": r}});
+        assert!(eval(c("opened"), json!({}), json!({})).result);
+        assert!(!eval(c("clicked"), json!({}), json!({})).result);
+        let scanners = json!({"engaged": {"step": "welcome", "reached": "opened", "ignore_scanner_opens": true}});
+        assert!(!eval(scanners, json!({}), json!({})).result);
     }
 
     #[test]

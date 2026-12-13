@@ -51,6 +51,10 @@ pub enum Trigger {
         /// waits only react to events carrying the same value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<Vec<String>>,
+        /// Events that happened longer ago than this, as when data comes in
+        /// late or history is loaded, are recorded but start nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_event_age_hours: Option<u32>,
     },
     /// PyCustomerHub reports that the customer entered this audience.
     AudienceEntered { audience_id: String },
@@ -168,13 +172,17 @@ impl Reached {
     /// Events that show it, for a message on `channel`. A click shows an
     /// open, and an open shows delivery.
     pub fn events(self, channel: Channel) -> Vec<String> {
+        self.events_on(channel.as_str())
+    }
+    /// The same, for a channel named as stored.
+    pub fn events_on(self, channel: &str) -> Vec<String> {
         let shows: &[&str] = match self {
             Reached::Sent => &[],
             Reached::Delivered => &["delivered", "opened", "clicked"],
             Reached::Opened => &["opened", "clicked"],
             Reached::Clicked => &["clicked"],
         };
-        shows.iter().map(|s| format!("{}.{s}", channel.as_str())).collect()
+        shows.iter().map(|s| format!("{channel}.{s}")).collect()
     }
 }
 
@@ -186,6 +194,12 @@ pub enum Method {
     Put,
     Patch,
 }
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+/// The most an event may be reported late and still count.
+pub const MAX_LATE_MINUTES: u32 = 1440;
 
 fn hundred() -> usize {
     100
@@ -211,6 +225,10 @@ pub enum NodeKind {
         branches: Vec<EventBranch>,
         timeout_seconds: i64,
         on_timeout: String,
+        /// Events reported this many minutes late still count, if they
+        /// happened before the timeout. The timeout branch waits that long.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        late_minutes: u32,
     },
     Message {
         channel: Channel,
@@ -230,6 +248,14 @@ pub enum NodeKind {
         within: Option<Wait>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_timeout: Option<String>,
+        /// Opens within two minutes of sending, or marked by the provider as
+        /// machine opens, are mail scanners and do not count.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_scanner_opens: bool,
+        /// Opens and clicks reported this many minutes late still count, if
+        /// they happened in time. `on_timeout` waits that long.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        late_minutes: u32,
         next: String,
     },
     /// Collects events of a type for a while, then goes on once with all of
@@ -532,7 +558,11 @@ impl Graph {
                 event_type,
                 condition,
                 key,
+                max_event_age_hours,
             } => {
+                if max_event_age_hours.is_some_and(|h| !(1..=8784).contains(&h)) {
+                    add("trigger", None, "max_event_age_hours must be 1 to 8784 (a year)".into());
+                }
                 if key
                     .as_ref()
                     .is_some_and(|k| k.is_empty() || k.iter().any(|p| p.is_empty()))
@@ -553,6 +583,15 @@ impl Graph {
                     let mut p = vec![];
                     c.problems(&mut p);
                     p.into_iter().for_each(|m| add("condition", None, m));
+                    let mut e = vec![];
+                    c.engagements(&mut e);
+                    if !e.is_empty() {
+                        add(
+                            "condition",
+                            None,
+                            "the trigger cannot ask about a message; use a condition step".into(),
+                        );
+                    }
                 }
             }
             Trigger::AudienceEntered { audience_id } if audience_id.trim().is_empty() => {
@@ -649,9 +688,21 @@ impl Graph {
                 wait_for,
                 within,
                 on_timeout,
+                ignore_scanner_opens,
+                late_minutes,
                 ..
             } = &n.kind
             {
+                if wait_for.is_none() && (*ignore_scanner_opens || *late_minutes > 0) {
+                    add(
+                        "wait_for",
+                        id,
+                        "ignore_scanner_opens and late_minutes are for waiting for a message: add wait_for".into(),
+                    );
+                }
+                if *late_minutes > MAX_LATE_MINUTES {
+                    add("wait_for", id, format!("late_minutes is at most {MAX_LATE_MINUTES}"));
+                }
                 match (wait_for, within, on_timeout) {
                     (None, None, None) => {}
                     (Some(_), Some(w), Some(_)) => {
@@ -755,10 +806,26 @@ impl Graph {
                 NodeKind::WaitForEvent {
                     branches,
                     timeout_seconds,
+                    late_minutes,
                     ..
                 } => {
                     if branches.is_empty() || branches.iter().any(|b| b.event_type.trim().is_empty()) {
                         add("event", id, "choose which events to wait for".into());
+                    }
+                    if *late_minutes > MAX_LATE_MINUTES {
+                        add("wait_length", id, format!("late_minutes is at most {MAX_LATE_MINUTES}"));
+                    }
+                    let mut e = vec![];
+                    branches
+                        .iter()
+                        .filter_map(|b| b.condition.as_ref())
+                        .for_each(|c| c.engagements(&mut e));
+                    if !e.is_empty() {
+                        add(
+                            "condition",
+                            id,
+                            "an event wait cannot ask about a message; put a condition step after it".into(),
+                        );
                     }
                     if bad_wait(*timeout_seconds) {
                         add(
@@ -786,6 +853,22 @@ impl Graph {
                 let mut p = vec![];
                 c.problems(&mut p);
                 p.into_iter().for_each(|m| add("condition", id, m));
+            }
+            if let NodeKind::Condition { condition, .. } = &n.kind {
+                let mut e = vec![];
+                condition.engagements(&mut e);
+                for e in e {
+                    let is_message = by_id
+                        .get(e.step.as_str())
+                        .is_some_and(|m| matches!(m.kind, NodeKind::Message { .. }));
+                    if !is_message && !e.step.trim().is_empty() {
+                        add(
+                            "condition",
+                            id,
+                            format!("'{}' is not a message step of this journey", e.step),
+                        );
+                    }
+                }
             }
             for t in n.kind.targets() {
                 if !by_id.contains_key(t) {

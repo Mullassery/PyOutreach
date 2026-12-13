@@ -17,6 +17,7 @@ const REPORTS = [
   ["frequency", "Frequency"],
   ["experiments", "Experiments"],
   ["best-time", "Send times"],
+  ["freshness", "Late data"],
   ["goals", "Goals"],
 ];
 
@@ -201,6 +202,7 @@ const REPORT_PAGES = {
         h("div", { class: "tiles" }, metrics.map(([k, l]) => h("button", { class: "tile" + (k === R.metric ? " on" : ""), onclick: () => { R.metric = k; draw(); } }, h("div", { class: "v" }, num(totals[k])), h("div", { class: "l" }, l)))),
         h("h2", {}, metrics.find(([k]) => k === R.metric)[1] + " by day"),
         lineChart(pts, name.toLowerCase(), marks),
+        r.provisional_since ? h("p", { class: "note" }, "Data is still coming in: numbers from " + when(r.provisional_since) + " on may still grow, as 95% of events reach us within " + secs(r.p95_late_seconds) + " of happening. Those days are not judged to stand out yet. See Late data.") : null,
         r.unusual.length ? h("div", {}, h("h3", {}, "Days that stand out"), table([
           { label: "Day", get: (u) => u.day }, { label: "Measure", get: (u) => (METRICS.find((m) => m[0] === u.metric) || [0, u.metric])[1] },
           { label: "Was", num: true, get: (u) => num(u.value) }, { label: "Usual", num: true, get: (u) => num(u.expected) }], r.unusual)) : h("p", { class: "note" }, "No day stands out from the four weeks before it."),
@@ -406,21 +408,46 @@ const REPORT_PAGES = {
       if (!R.customer) return;
       const r = await attempt(() => api("GET", "/v1/customers/" + encodeURIComponent(R.customer) + "/best-time"));
       if (!r) return;
-      const best = r.shares.indexOf(Math.max(...r.shares));
+      const top = (v) => v.indexOf(Math.max(...v));
+      const hh = (i) => String(i).padStart(2, "0");
+      const [wd, we] = [r.weekday.shares, r.weekend.shares];
+      const day = (kind, shares) => h("div", {},
+        h("h3", {}, kind === "weekday" ? "Weekdays" : "Weekends"),
+        barChart(shares.map((v, i) => ({ label: hh(i), v, tip: pct(v) + " of their " + kind + " reading" })), "%", top(shares)));
       out.replaceChildren(
         h("p", {}, r.basis === "none" ? "No opens or clicks yet, from anyone: a best-time wait keeps its planned time."
-          : "Usually reads around " + String(best).padStart(2, "0") + ":00 (" + r.zone + "), from " + (r.basis === "own" ? num(r.why.own_engagements) + " of their own opens and clicks, blended with everyone's" : "everyone's pattern: they have none of their own yet") + ". A best-time wait starting now would send at " + when(r.next_send) + "."),
-        barChart(r.shares.map((s, i) => ({ label: String(i).padStart(2, "0"), v: s, tip: pct(s) + " of their reading" })), "%", best),
+          : "Usually reads around " + hh(top(wd)) + ":00 on weekdays and " + hh(top(we)) + ":00 at weekends (" + r.zone + "), from " + (r.basis === "own" ? num(r.why.own_engagements) + " of their own opens and clicks, blended with everyone's" : "everyone's pattern: they have none of their own yet") + ". A best-time wait starting now would send at " + when(r.next_send) + "."),
+        day("weekday", wd), day("weekend", we),
         h("details", {}, h("summary", {}, "As a table"), table([
-          { label: "Hour", get: (x) => x.h }, { label: "Their opens and clicks", num: true, get: (x) => num(x.own) },
-          { label: "Everyone's", num: true, get: (x) => num(x.everyone) }, { label: "Estimated share", num: true, get: (x) => pct(x.share) },
-        ], r.shares.map((s, i) => ({ h: String(i).padStart(2, "0") + ":00", own: r.own[i], everyone: r.everyone[i], share: s })))));
+          { label: "Hour", get: (x) => x.h },
+          { label: "Their weekday opens and clicks", num: true, get: (x) => num(x.ownWd) }, { label: "Their weekend", num: true, get: (x) => num(x.ownWe) },
+          { label: "Everyone's weekday", num: true, get: (x) => num(x.allWd) }, { label: "Everyone's weekend", num: true, get: (x) => num(x.allWe) },
+          { label: "Weekday share", num: true, get: (x) => pct(x.wd) }, { label: "Weekend share", num: true, get: (x) => pct(x.we) },
+        ], wd.map((v, i) => ({ h: hh(i) + ":00", ownWd: r.weekday.own[i], ownWe: r.weekend.own[i], allWd: r.weekday.everyone[i], allWe: r.weekend.everyone[i], wd: v, we: we[i] })))));
     };
     if (R.customer) show();
     return h("div", {},
-      h("p", { class: "note" }, "Any step's wait can send at the hour each customer usually reads. Look one up to see what it learned."),
+      h("p", { class: "note" }, "Any step's wait can send at the hour each customer usually reads, learned apart for weekdays and weekends. Look one up to see what it learned."),
       h("div", { class: "filters" }, field("Customer", input), h("button", { onclick: show }, "Look up")),
       out);
+  },
+
+  async freshness() {
+    const r = await report("freshness", { goal: undefined });
+    return h("div", {},
+      h("p", {}, r.provisional_since
+        ? "95% of events reach us within " + secs(r.p95_late_seconds) + " of happening, so numbers from " + when(r.provisional_since) + " on are still filling in. Reports count by when things happened: late events change the past, and every report includes them as they come."
+        : "No events from outside arrived in the last " + r.window_days + " days."),
+      table([
+        { label: "Event", get: (e) => e.event_name },
+        { label: "Arrived", num: true, get: (e) => num(e.count) },
+        { label: "Typically late", num: true, get: (e) => secs(e.p50_late_seconds) },
+        { label: "95% within", num: true, get: (e) => secs(e.p95_late_seconds) },
+        { label: "Latest", num: true, get: (e) => secs(e.max_late_seconds) },
+        { label: "Over an hour late", get: (e) => meter(e.late_over_1h_share, pct(e.late_over_1h_share)) },
+        { label: "History loaded", num: true, get: (e) => num(e.history_loaded) },
+      ], r.events),
+      h("p", { class: "note" }, "Arrivals in the last " + r.window_days + " days. Events more than " + r.window_days + " days late are history being loaded, counted apart. Load history or late data with POST /v1/analytics/backfill (JSON, NDJSON or CSV), under a batch id so it can be taken back."));
   },
 
   async goals() {

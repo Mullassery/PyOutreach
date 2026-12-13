@@ -50,15 +50,15 @@ That journey sends a welcome email and goes on as soon as it is opened, or nudge
 |---|---|
 | **Triggers** | An event (with a condition, and one run per order or appointment if you key it), joining an audience, an API call, the journey's own secret webhook address, a one-time or repeating schedule, or another journey finishing |
 | **Steps** | Messages, delays, conditions, weighted splits, waiting for events with a timeout, digests that turn many events into one message, webhook calls, exits |
-| **Timing** | A wait before any step: an interval, a local time or weekday in the customer's time zone, or a date in the data with an offset. Go on once a message was sent, delivered, opened or clicked |
+| **Timing** | A wait before any step: an interval, a local time or weekday in the customer's time zone, or a date in the data with an offset. Go on once a message was sent, delivered, opened or clicked, counting opens reported late and leaving out mail scanners, or ask later in a condition whether an earlier message was opened |
 | **Durability** | One transaction per step, leases, retries with backoff, a dead-letter state, and messages created exactly once |
 | **Journey canvas** | Draw journeys at `/studio`: drag steps, connect outputs, set waits and triggers in a side panel, check and publish. See each step's results and any customer's path on the canvas |
 | **Email Studio** | A visual email editor: blocks, brands, shared sections with versioned roll-out, translations, variants with an experiment report, link checks, previews per customer, test sends, and approval before publishing |
-| **Smart delivery** | Send at the hour each customer usually reads, learned from their opens and clicks and blended with everyone's. Adaptive experiments send more people the variant doing best, by Thompson sampling, while still exploring |
+| **Smart delivery** | Send at the hour each customer usually reads, learned from their opens and clicks for weekdays and weekends apart, and blended with everyone's. Limit it to weekdays or weekends. Adaptive experiments send more people the variant doing best, by Thompson sampling, while still exploring |
 | **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server, Amazon SES included. Open and click tracking, one-click unsubscribe, and a preference page in every email |
 | **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked. SMS and WhatsApp through your delivery webhook |
 | **Governance** | Consent records, topics customers choose, restrictions, contact limits across journeys, quiet hours, holdouts, and transactional messages kept separate from marketing |
-| **Reports** | Screens and an API for funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals |
+| **Reports** | Screens and an API for funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals. Late data counts as it arrives, history loads by backfill (JSON, NDJSON or CSV), and a freshness report says which days are still filling in |
 | **Operations** | Drafts and immutable published versions, inspection of every step a customer took and why, pause, resume, retry and cancel, sandboxes, and roles for admins, designers, ingest and read-only keys |
 | **Privacy** | Access, portability, erasure, restriction and objection requests, with erased people kept only as a fingerprint so a later sync cannot bring them back |
 

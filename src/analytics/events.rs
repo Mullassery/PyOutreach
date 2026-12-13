@@ -1,6 +1,14 @@
 //! Analytics events from outside. They never start or move a journey, so they
 //! may be old, out of order and about people nobody has identified yet.
 //! `POST /v1/events` does both: it reaches journeys and is recorded here.
+//!
+//! What a customer did with one of our messages (`email.opened` with its
+//! `message_id`) is recorded as `message.opened` of that message and its
+//! journey, as `POST /v1/events` does, so engagement reported late or loaded
+//! afterwards counts in every report.
+//!
+//! `backfill` loads many rows at once, as JSON, NDJSON or CSV, always under a
+//! batch id so the whole load can be taken back.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,6 +20,19 @@ use crate::intake::{check_id, lock_customer, Event, Intake};
 use crate::{privacy, Error, Result};
 
 pub const MAX_BATCH: usize = 1000;
+/// Rows in one backfill.
+pub const MAX_BACKFILL: usize = 100_000;
+/// What a customer can do with a message, as in migration 0006.
+const VERBS: [&str; 8] = [
+    "delivered",
+    "displayed",
+    "opened",
+    "clicked",
+    "replied",
+    "bounced",
+    "complained",
+    "unsubscribed",
+];
 const MAX_PROPERTIES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +168,10 @@ pub async fn add(
                 .await?
         }
     };
+    if let Some(n) = engagement(&mut tx, tenant, customer.as_deref(), e, batch, now).await? {
+        tx.commit().await?;
+        return Ok(if n == 1 { Added::Accepted } else { Added::Duplicate });
+    }
     let n = sqlx::query(
         "INSERT INTO analytics_events (tenant_id, event_id, origin, event_name, occurred_at, received_at, customer_id, anonymous_id,
             source, medium, campaign_id, channel, conversion_id, revenue, currency, properties, batch_id)
@@ -177,6 +202,211 @@ pub async fn add(
     .rows_affected();
     tx.commit().await?;
     Ok(if n == 1 { Added::Accepted } else { Added::Duplicate })
+}
+
+/// Records `<channel>.<verb>` about one of our messages as `message.<verb>`
+/// of that message, with its journey. `None` when it is not about one.
+async fn engagement(
+    tx: &mut crate::Tx<'_>,
+    tenant: Uuid,
+    customer: Option<&str>,
+    e: &Canonical,
+    batch: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<u64>> {
+    let Some((channel, verb)) = e.event_name.split_once('.') else {
+        return Ok(None);
+    };
+    let message = e
+        .properties
+        .get("message_id")
+        .and_then(Value::as_str)
+        .and_then(|m| Uuid::parse_str(m).ok());
+    let (Some(customer), Some(message), true) = (customer, message, VERBS.contains(&verb)) else {
+        return Ok(None);
+    };
+    let n = sqlx::query(
+        "INSERT INTO analytics_events (tenant_id, event_id, origin, event_name, occurred_at, received_at, customer_id, source,
+            channel, journey_id, journey_version, journey_step_id, execution_id, message_id, properties, batch_id)
+         SELECT o.tenant_id, $4, 'pyoutreach', 'message.' || $6, $7, $8, o.customer_id, 'journey', o.channel,
+            x.journey_id, x.version, o.node_id, o.execution_id, o.id, $9, $10
+         FROM outbox_messages o JOIN executions x ON x.id=o.execution_id
+         WHERE o.id=$1 AND o.tenant_id=$2 AND o.customer_id=$3 AND o.channel=$5
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(message)
+    .bind(tenant)
+    .bind(customer)
+    .bind(&e.event_id)
+    .bind(channel)
+    .bind(verb)
+    .bind(e.event_timestamp)
+    .bind(now)
+    .bind(Value::Object(e.properties.clone()))
+    .bind(batch)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if n == 1 {
+        return Ok(Some(1));
+    }
+    // A duplicate, or not one of ours: tell them apart.
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM outbox_messages WHERE id=$1 AND tenant_id=$2 AND customer_id=$3 AND channel=$4)",
+    )
+    .bind(message)
+    .bind(tenant)
+    .bind(customer)
+    .bind(channel)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(known.then_some(0))
+}
+
+// ---- Backfill ----
+
+/// What a backfill did.
+#[derive(Debug, Default, Serialize)]
+pub struct Backfilled {
+    pub batch_id: String,
+    #[serde(flatten)]
+    pub taken: Taken,
+    /// When the earliest and latest accepted rows happened: reports for
+    /// this time changed.
+    pub earliest: Option<DateTime<Utc>>,
+    pub latest: Option<DateTime<Utc>>,
+    /// Rows rejected; `rejected` lists the first thousand.
+    pub rejected_total: usize,
+}
+
+/// The rows of a backfill, as sent.
+pub enum Rows<'a> {
+    /// A JSON list, or `{"events": [...]}`.
+    Json(&'a [u8]),
+    /// One JSON object a line.
+    Ndjson(&'a [u8]),
+    /// A header row with `event_id`, `event_name`, `event_timestamp` and
+    /// `customer_id` or `anonymous_id`; other known fields if wanted; any
+    /// other column goes into `properties`.
+    Csv(&'a [u8]),
+}
+
+const COLUMNS: [&str; 12] = [
+    "event_id",
+    "event_name",
+    "event_timestamp",
+    "customer_id",
+    "anonymous_id",
+    "source",
+    "medium",
+    "campaign_id",
+    "channel",
+    "conversion_id",
+    "revenue",
+    "currency",
+];
+
+impl Rows<'_> {
+    fn parse(&self) -> Result<Vec<Value>> {
+        let bad = |what: &str, e: String| Error::Invalid(format!("the {what} is not readable: {e}"));
+        let rows = match self {
+            Rows::Json(raw) => match serde_json::from_slice::<Value>(raw).map_err(|e| bad("JSON", e.to_string()))? {
+                Value::Array(rows) => rows,
+                Value::Object(mut o) => match o.remove("events") {
+                    Some(Value::Array(rows)) => rows,
+                    _ => return Err(Error::Invalid("send a list of events, or {\"events\": [...]}".into())),
+                },
+                _ => return Err(Error::Invalid("send a list of events, or {\"events\": [...]}".into())),
+            },
+            Rows::Ndjson(raw) => std::str::from_utf8(raw)
+                .map_err(|e| bad("NDJSON", e.to_string()))?
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .enumerate()
+                .map(|(i, l)| serde_json::from_str(l).map_err(|e| bad("NDJSON", format!("line {}: {e}", i + 1))))
+                .collect::<Result<_>>()?,
+            Rows::Csv(raw) => {
+                let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(*raw);
+                let headers: Vec<String> = reader
+                    .headers()
+                    .map_err(|e| bad("CSV", e.to_string()))?
+                    .iter()
+                    .map(|h| h.trim().to_string())
+                    .collect();
+                let mut rows = vec![];
+                for record in reader.records() {
+                    let record = record.map_err(|e| bad("CSV", e.to_string()))?;
+                    let (mut row, mut properties) = (Map::new(), Map::new());
+                    for (h, v) in headers.iter().zip(record.iter()) {
+                        if v.is_empty() {
+                            continue;
+                        }
+                        let value = match h.as_str() {
+                            "revenue" => v.parse::<f64>().map(Value::from).unwrap_or_else(|_| Value::from(v)),
+                            _ => Value::from(v),
+                        };
+                        if COLUMNS.contains(&h.as_str()) {
+                            row.insert(h.clone(), value);
+                        } else {
+                            properties.insert(h.strip_prefix("properties.").unwrap_or(h).to_string(), value);
+                        }
+                    }
+                    row.insert("properties".into(), Value::Object(properties));
+                    rows.push(Value::Object(row));
+                }
+                rows
+            }
+        };
+        if rows.is_empty() || rows.len() > MAX_BACKFILL {
+            return Err(Error::Invalid(format!("send 1 to {MAX_BACKFILL} rows at a time")));
+        }
+        Ok(rows)
+    }
+}
+
+/// Loads history or late data for analytics only: nothing here starts,
+/// wakes or moves a journey. Taken back with `POST /v1/batches/:id/cancel`.
+pub async fn backfill(
+    pool: &PgPool,
+    tenant: Uuid,
+    origin: &str,
+    batch: &str,
+    rows: Rows<'_>,
+    now: DateTime<Utc>,
+) -> Result<Backfilled> {
+    let rows = rows.parse()?;
+    let mut out = Backfilled {
+        batch_id: batch.to_string(),
+        ..Default::default()
+    };
+    for (index, raw) in rows.into_iter().enumerate() {
+        let parsed = serde_json::from_value::<Canonical>(raw).map_err(|e| Error::Invalid(e.to_string()));
+        let done = match &parsed {
+            Ok(e) => add(pool, tenant, origin, Some(batch), e, now).await,
+            Err(e) => Err(Error::Invalid(e.to_string())),
+        };
+        match done {
+            Ok(Added::Accepted) => {
+                out.taken.accepted += 1;
+                if let Ok(e) = &parsed {
+                    let at = e.event_timestamp;
+                    out.earliest = Some(out.earliest.map_or(at, |t| t.min(at)));
+                    out.latest = Some(out.latest.map_or(at, |t| t.max(at)));
+                }
+            }
+            Ok(Added::Duplicate) => out.taken.duplicates += 1,
+            Err(Error::Erased) => out.taken.erased += 1,
+            Err(Error::Invalid(problem)) => {
+                out.rejected_total += 1;
+                // The first thousand say why; the count says how many.
+                if out.taken.rejected.len() < 1000 {
+                    out.taken.rejected.push(Rejected { index, problem })
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 // ---- PyTagShield ----

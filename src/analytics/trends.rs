@@ -75,6 +75,9 @@ impl Report<'_> {
             .iter()
             .find(|(_, d)| d.0.values().any(|n| *n > 0))
             .map(|(day, _)| *day);
+        // Days still filling in with late data are not judged unusual.
+        let (late, provisional_since) = self.provisional().await?;
+        let settled = |day: &NaiveDate| provisional_since.is_none_or(|p| *day < p.date_naive());
         let mut unusual = vec![];
         for metric in &metrics {
             let series: Vec<(NaiveDate, f64)> = days
@@ -86,7 +89,7 @@ impl Report<'_> {
                 .collect();
             for i in MIN_BASELINE_DAYS..series.len() {
                 let (day, n) = series[i];
-                if day < self.from.date_naive() {
+                if day < self.from.date_naive() || !settled(&day) {
                     continue;
                 }
                 let before: Vec<f64> = series[i.saturating_sub(BASELINE_DAYS)..i].iter().map(|s| s.1).collect();
@@ -110,7 +113,10 @@ impl Report<'_> {
                 v
             })
             .collect();
-        Ok(json!({"from": self.from, "to": self.to, "days": shown, "unusual": unusual}))
+        Ok(json!({
+            "from": self.from, "to": self.to, "days": shown, "unusual": unusual,
+            "provisional_since": provisional_since, "p95_late_seconds": late.map(f64::round),
+        }))
     }
 }
 

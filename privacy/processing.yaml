@@ -21,8 +21,13 @@ processing_activities:
       addresses the journey sets, unless the customer has an all or
       third_party_sharing restriction; their answers are kept in the journey's
       variables. Topic choices from the preference page are stored here.
+      With an archive policy set, finished journey runs move to archive
+      tables without their rendered message content, and event data older
+      than the policy is cleared, keeping only the event id; archived records
+      are still included in access requests and removed on erasure.
       Waits with best_time choose a sending hour from the customer's past
-      opens and clicks of our messages; customers with an analytics or
+      opens and clicks of our messages, for weekdays and weekends apart;
+      customers with an analytics or
       profiling restriction are left out of this. Adaptive email experiments
       record which variant each customer was given.
     data_categories: [direct_identifier, online_identifier, inferred]

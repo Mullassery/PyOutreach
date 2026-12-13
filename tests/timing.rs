@@ -564,7 +564,8 @@ async fn sends_at_the_hour_each_customer_reads(pool: PgPool) {
     pyoutreach::sendtime::forget();
     let w = World::new(pool);
     let now = w.clock.now();
-    // Ann reads ten hours from now, every day; Bob reads three hours from now.
+    // Ann reads ten hours from now, Bob three. History is whole weeks back,
+    // so it is the same kind of day (weekday or weekend) as today.
     let ann_hour = now
         .with_minute(0)
         .unwrap()
@@ -574,19 +575,19 @@ async fn sends_at_the_hour_each_customer_reads(pool: PgPool) {
         .unwrap()
         + Duration::hours(10);
     let bob_hour = ann_hour - Duration::hours(7);
-    history(&w, "ann", "message.opened", ann_hour - Duration::days(3), 3, None).await;
+    history(&w, "ann", "message.opened", ann_hour - Duration::days(7), 3, None).await;
     history(
         &w,
         "ann",
         "message.clicked",
-        ann_hour - Duration::days(4),
+        ann_hour - Duration::days(14),
         2,
         Some(3600),
     )
     .await;
     // A mail scanner opens everything as it arrives: it does not count.
-    history(&w, "ann", "message.opened", bob_hour - Duration::days(2), 20, Some(30)).await;
-    history(&w, "bob", "message.opened", bob_hour - Duration::days(1), 2, None).await;
+    history(&w, "ann", "message.opened", bob_hour - Duration::days(7), 20, Some(30)).await;
+    history(&w, "bob", "message.opened", bob_hour - Duration::days(7), 2, None).await;
 
     let graph = on(
         "go",
@@ -673,4 +674,229 @@ async fn the_canvas_layout_is_kept_and_ignored(pool: PgPool) {
     entered(&w.event("ann", "go", json!({})).await);
     w.settle().await;
     assert_eq!(w.sent(), ["email:mail"]);
+}
+
+#[sqlx::test]
+async fn weekends_are_learned_apart_and_days_can_be_chosen(pool: PgPool) {
+    use chrono::{Datelike, NaiveTime, TimeZone, Weekday};
+    pyoutreach::sendtime::forget();
+    let w = World::new(pool);
+    // Next Friday at 20:00 UTC.
+    let now = w.clock.now();
+    let mut friday = now.date_naive() + Duration::days(1);
+    while friday.weekday() != Weekday::Fri {
+        friday += Duration::days(1);
+    }
+    let at =
+        |d: chrono::NaiveDate, h: u32| Utc.from_utc_datetime(&d.and_time(NaiveTime::from_hms_opt(h, 0, 0).unwrap()));
+    let start = at(friday, 20);
+    w.clock.advance(start - now);
+    // Dee reads at 8 on weekdays and at 11 at the weekend.
+    for week in 1..=3 {
+        let monday = friday - Duration::days(4 + 7 * week);
+        for d in 0..5 {
+            history(&w, "dee", "message.opened", at(monday + Duration::days(d), 8), 2, None).await;
+        }
+        for d in 5..7 {
+            history(&w, "dee", "message.opened", at(monday + Duration::days(d), 11), 5, None).await;
+        }
+    }
+    let wait = |days: &str| json!({"best_time": {"within_hours": 72, "days": days}});
+    for (key, days) in [("any", "any"), ("weekdays", "weekdays")] {
+        let graph = on(
+            &format!("go_{key}"),
+            "mail",
+            json!([{"id": "mail", "kind": "message", "channel": "email", "template": "mail", "next": "end", "wait": wait(days)}, end()]),
+        );
+        w.publish(key, graph).await;
+    }
+    let any = entered(&w.event("dee", "go_any", json!({})).await);
+    let weekdays = entered(&w.event("dee", "go_weekdays", json!({})).await);
+    w.settle().await;
+    // Saturday at 11, not 8, which is her weekday hour.
+    assert_eq!(ready_at(&w, any).await, at(friday + Duration::days(1), 11));
+    let step = &w.look(any).await.steps[0];
+    assert_eq!(step.detail["best_time"]["day"], "weekend", "{:?}", step.detail);
+    // Only weekdays: Monday at 8.
+    assert_eq!(ready_at(&w, weekdays).await, at(friday + Duration::days(3), 8));
+}
+
+#[sqlx::test]
+async fn later_steps_can_ask_whether_a_message_was_opened(pool: PgPool) {
+    let w = World::new(pool);
+    let graph = on(
+        "go",
+        "mail",
+        json!([
+            msg("mail", "email", "later"),
+            {"id": "later", "kind": "delay", "amount": 1, "unit": "days", "next": "check"},
+            {"id": "check", "kind": "condition",
+             "condition": {"engaged": {"step": "mail", "reached": "opened", "ignore_scanner_opens": true}},
+             "if_true": "thanks", "if_false": "nudge"},
+            msg("thanks", "email", "end"),
+            msg("nudge", "email", "end"),
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let ids: Vec<Uuid> = {
+        let mut ids = vec![];
+        for c in ["ann", "bob", "cara", "dee"] {
+            ids.push(entered(&w.event(c, "go", json!({})).await));
+        }
+        ids
+    };
+    w.settle().await;
+    // Ann's mail scanner opens it as it arrives; Bob opens it an hour later;
+    // Cara's provider marks her open as a machine; Dee never opens it.
+    w.event(
+        "ann",
+        "email.opened",
+        json!({"message_id": message_id(&w, "ann").await}),
+    )
+    .await;
+    w.later(Duration::hours(1)).await;
+    w.event(
+        "bob",
+        "email.opened",
+        json!({"message_id": message_id(&w, "bob").await}),
+    )
+    .await;
+    w.event(
+        "cara",
+        "email.opened",
+        json!({"message_id": message_id(&w, "cara").await, "machine_open": true}),
+    )
+    .await;
+    w.later(Duration::days(1)).await;
+    let mut paths = vec![];
+    for id in &ids {
+        let p = path(&w.look(*id).await);
+        paths.push(p[p.len() - 2].clone());
+    }
+    assert_eq!(paths, ["nudge", "thanks", "nudge", "nudge"]);
+    let check = w.look(ids[1]).await;
+    let step = check
+        .steps
+        .iter()
+        .find(|s| s.node_id == "check" && s.phase == "done")
+        .unwrap();
+    assert_eq!(step.detail["result"], true, "{:?}", step.detail);
+}
+
+#[sqlx::test]
+async fn opens_reported_late_still_count_within_the_late_window(pool: PgPool) {
+    let w = World::new(pool);
+    let graph = on(
+        "go",
+        "mail",
+        json!([
+            {"id": "mail", "kind": "message", "channel": "email", "template": "mail",
+             "wait_for": "opened", "within": {"amount": 1, "unit": "days"}, "late_minutes": 120,
+             "on_timeout": "nudge", "next": "thanks"},
+            msg("nudge", "email", "end"),
+            msg("thanks", "email", "end"),
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let start = w.clock.now();
+    let dan = entered(&w.event("dan", "go", json!({})).await);
+    let eve = entered(&w.event("eve", "go", json!({})).await);
+    w.settle().await;
+    let waiting = w.look(dan).await;
+    let step = waiting.steps.iter().find(|s| s.phase == "waiting").unwrap();
+    assert!(step.detail.get("late_until").is_some(), "{:?}", step.detail);
+    // Past the day: no decision yet, late reports may still come.
+    w.later(Duration::days(1) + Duration::minutes(30)).await;
+    assert_eq!(status(&w, dan).await, "waiting");
+    // Dan opened it in time, reported half an hour late: it counts.
+    w.event_at(
+        "dan",
+        "email.opened",
+        json!({"message_id": message_id(&w, "dan").await}),
+        start + Duration::hours(23),
+    )
+    .await;
+    // Eve opened it after the day: it does not.
+    w.event(
+        "eve",
+        "email.opened",
+        json!({"message_id": message_id(&w, "eve").await}),
+    )
+    .await;
+    w.settle().await;
+    assert_eq!(path(&w.look(dan).await), ["mail", "thanks", "end"]);
+    assert_eq!(status(&w, eve).await, "waiting");
+    w.later(Duration::hours(2)).await;
+    assert_eq!(path(&w.look(eve).await), ["mail", "nudge", "end"]);
+}
+
+#[sqlx::test]
+async fn event_waits_take_events_reported_late(pool: PgPool) {
+    let w = World::new(pool);
+    let graph = on(
+        "go",
+        "wait",
+        json!([
+            {"id": "wait", "kind": "wait_for_event", "branches": [{"event_type": "order.paid", "next": "bought"}],
+             "timeout_seconds": 3600, "late_minutes": 30, "on_timeout": "remind"},
+            msg("bought", "email", "end"),
+            msg("remind", "email", "end"),
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let start = w.clock.now();
+    let ann = entered(&w.event("ann", "go", json!({})).await);
+    w.settle().await;
+    w.later(Duration::minutes(70)).await;
+    assert_eq!(status(&w, ann).await, "waiting");
+    w.event_at("ann", "order.paid", json!({}), start + Duration::minutes(50))
+        .await;
+    w.settle().await;
+    assert_eq!(path(&w.look(ann).await), ["wait", "bought", "end"]);
+
+    // Without a late window the timeout is the timeout.
+    let bob = entered(&w.event("bob", "go", json!({})).await);
+    w.settle().await;
+    w.later(Duration::minutes(91)).await;
+    assert_eq!(path(&w.look(bob).await), ["wait", "remind", "end"]);
+}
+
+#[test]
+fn engagement_checks_and_late_windows_are_checked() {
+    let bad = |trigger: Value, nodes: Value| {
+        let g = json!({"trigger": trigger, "entry": "a", "nodes": nodes});
+        pyoutreach::graph::Graph::parse_and_validate(&g).unwrap_err()
+    };
+    let api = json!({"kind": "api"});
+    let engaged = json!({"engaged": {"step": "nope", "reached": "opened"}});
+    let issues = bad(
+        api.clone(),
+        json!([{"id": "a", "kind": "condition", "condition": engaged, "if_true": "end", "if_false": "end"}, end()]),
+    );
+    assert!(
+        issues.iter().any(|i| i.message.contains("not a message step")),
+        "{issues:?}"
+    );
+    let issues = bad(
+        json!({"kind": "event", "event_type": "go", "condition": {"engaged": {"step": "a", "reached": "opened"}}}),
+        json!([msg("a", "email", "end"), end()]),
+    );
+    assert!(
+        issues.iter().any(|i| i.message.contains("trigger cannot ask")),
+        "{issues:?}"
+    );
+    let issues = bad(
+        api.clone(),
+        json!([{"id": "a", "kind": "message", "channel": "email", "template": "t", "ignore_scanner_opens": true, "next": "end"}, end()]),
+    );
+    assert_eq!(issues[0].code, "wait_for");
+    let issues = bad(
+        api,
+        json!([{"id": "a", "kind": "wait_for_event", "branches": [{"event_type": "x", "next": "end"}],
+                "timeout_seconds": 60, "late_minutes": 5000, "on_timeout": "end"}, end()]),
+    );
+    assert!(issues.iter().any(|i| i.message.contains("late_minutes")), "{issues:?}");
 }

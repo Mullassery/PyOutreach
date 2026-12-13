@@ -42,7 +42,7 @@ To work inside a sandbox, add `X-Sandbox: <id>` or `?sandbox=<id>` to any call.
 
 | Trigger | |
 |---|---|
-| `event` | `event_type`, and optionally a `condition`. With `key`, each value in the event gets its own run, and waits only react to events with the same value |
+| `event` | `event_type`, and optionally a `condition`. With `key`, each value in the event gets its own run, and waits only react to events with the same value. With `max_event_age_hours` (1 to 8784), an event that happened longer ago, as when data comes in late or history is loaded, is recorded but starts nothing (`not_eligible`, saying how old it was) |
 | `audience_entered` | `audience_id` |
 | `api` | Only the trigger call |
 | `webhook` | Any system posting to the journey's address. `customer_path` says where the customer's id is in the body, by default `["customer_id"]`. The body is the journey's `event` |
@@ -81,12 +81,14 @@ Any step can have a `wait`, which passes before it runs. A `delay` step is a wai
 #### Sending when each customer reads
 
 ```json
-{"amount": 2, "unit": "days", "best_time": {"within_hours": 24, "avoid_hours": [22, 23, 0, 1, 2, 3, 4, 5, 6]}}
+{"amount": 2, "unit": "days", "best_time": {"within_hours": 24, "avoid_hours": [22, 23, 0, 1, 2, 3, 4, 5, 6], "days": "weekdays"}}
 ```
 
-With `best_time`, the wait works out its planned time as usual, then moves it to the hour, up to `within_hours` (1 to 168, default 24) later, at which this customer has opened and clicked our messages most, in their time zone. A click counts twice an open. Their own history (180 days) is blended with everyone's: everyone's pattern counts as 8 engagements, so one open does not decide, and someone with no history gets everyone's best hour. With no history at all, the planned time stays. Opens and clicks within two minutes of sending are left out, as mail scanners. `avoid_hours` are never picked, and `weekdays` still apply. It cannot be combined with `at`, and is for the wait before a step or a `delay`, not for `within` or a digest's window. The step's history shows the planned and chosen times and what they came from. Customers who restricted analytics or profiling get everyone's pattern.
+With `best_time`, the wait works out its planned time as usual, then moves it to the hour, up to `within_hours` (1 to 168, default 24) later, at which this customer has opened and clicked our messages most, in their time zone. A click counts twice an open. Their own history (180 days) is blended with everyone's: everyone's pattern counts as 8 engagements, so one open does not decide, and someone with no history gets everyone's best hour. With no history at all, the planned time stays. Opens and clicks within two minutes of sending, or marked by the provider as machine opens (`machine_open` or `is_machine_open` true in the event), are left out, as mail scanners. `avoid_hours` are never picked, and `weekdays` still apply.
 
-`GET /v1/customers/:id/best-time` shows the hours learned for one customer (`own`, `everyone`, `shares`), and when a best-time wait starting now would send. Takes `timezone` and `within_hours`.
+Weekdays (Monday to Friday) and weekends (Saturday and Sunday, where the customer is) are learned apart: someone who reads at 8 on weekdays may read at 11 on Sundays, and each candidate hour is judged by its own kind of day. While a kind of day has little data, it leans on the every-day pattern, and the customer's engagements on the other kind count half. `days` is `any` (the default), `weekdays` or `weekends`: only those days are picked. If none falls within `within_hours`, the first allowed day after it is used, at its best hour, so a Monday plan with `"days": "weekends"` goes out that Saturday. It cannot be combined with `at`, and is for the wait before a step or a `delay`, not for `within` or a digest's window. The step's history shows the planned and chosen times and what they came from. Customers who restricted analytics or profiling get everyone's pattern.
+
+`GET /v1/customers/:id/best-time` shows the hours learned for one customer (`own`, `everyone`, `shares` over all days, and the same under `weekday` and `weekend`), and when a best-time wait starting now would send. Takes `timezone`, `within_hours` and `days`.
 
 #### Going on once a message got somewhere
 
@@ -97,6 +99,23 @@ With `best_time`, the wait works out its planned time as usual, then moves it to
 
 `wait_for` is `sent`, `delivered`, `opened` or `clicked`. A click counts as an open, and either as delivery. A message that is not sent at all (no consent, a restriction, a limit, an error) takes `on_timeout` at once. `delivered` needs your provider's delivery reports, sent as `email.delivered` events with the `message_id`.
 
+- `ignore_scanner_opens: true` leaves out opens within two minutes of sending, or marked as machine opens. Mail privacy features open every message as it arrives, which would send everyone down the "opened" way.
+- `late_minutes` (0 to 1440): opens and clicks reported up to this long after `within` ends still count, if they happened in time. The `on_timeout` way waits that much longer; an open that arrives in time still goes on at once. `wait_for_event` takes `late_minutes` too, for events that happened before its timeout.
+
+Without `late_minutes`, an event counts only if it arrived in time, so the outcome never depends on when a worker ran.
+
+#### Asking later whether a message was opened
+
+A condition step can ask what became of a message an earlier step of the same run sent:
+
+```json
+{"id": "check", "kind": "condition",
+ "condition": {"engaged": {"step": "welcome", "reached": "opened", "ignore_scanner_opens": true}},
+ "if_true": "tips", "if_false": "resend"}
+```
+
+`reached` is `sent`, `delivered`, `opened` or `clicked`; a click counts as an open. It looks at the message the step sent last in this run, and the events received by now. It combines with any other condition (`all`, `any`, `not`), and only works in condition steps: a trigger or event wait cannot ask it, and `step` must be a message step of the journey. The step's history shows the answer.
+
 #### Calling another system
 
 `url`, header values and strings in `body` may use Liquid, with `customer`, `event`, `vars` and `journey`. Without a `body`, the customer id, event and variables are sent. Each call carries `Idempotency-Key: <execution>:<step>`, the same on a retry. With `signing_secret: "CRM"`, the body is signed with `PYOUTREACH_SECRET_CRM` in `X-PyOutreach-Signature: t=<unix time>,v1=<hex HMAC-SHA256 of "t.body">`.
@@ -105,7 +124,7 @@ A JSON answer of up to 64 KB is kept in `vars.<save_as>`, for conditions and tem
 
 A message's `purpose` is `marketing` (the default) or `transactional`. Transactional messages, such as receipts, need no marketing consent and do not count against contact limits. **Marking marketing as transactional sends it to people who refused it.**
 
-Conditions are `{"all": [...]}`, `{"any": [...]}`, `{"not": ...}`, `{"in_audience": {"audience_id"}}`, or:
+Conditions are `{"all": [...]}`, `{"any": [...]}`, `{"not": ...}`, `{"in_audience": {"audience_id"}}`, `{"engaged": {"step", "reached", "ignore_scanner_opens"}}` (above), or:
 
 ```json
 {"compare": {"source": "profile", "path": ["core/person@1.0", "country"], "op": "eq", "value": "IN"}}
@@ -179,8 +198,8 @@ Templates are Liquid with `profile`, `event`, `vars` and `customer_id`. A value 
 
 The Studio is at `/studio` on the server. Sign in with an admin or designer key; it is kept in the browser tab only. Everything it does is also an API call.
 
-- **Journeys**: a canvas for the graph. Drag steps from the palette, drag from a step's outputs onto the next step, and set each step in the side panel, including waits and best send times. Check, save (409 if someone else saved first), publish, stop, look at published versions, and make a webhook journey's address. Results lays the `steps` report on the canvas; Runs lists executions and lights up one customer's way through it. Step positions are kept in the draft as `layout`, which the runner ignores.
-- **Reports**: overview by day with unusual days marked, journeys, funnel, attribution, paths, cohorts, retention, lift, overlap, frequency, experiments with the adaptive split, each customer's send times, and goals.
+- **Journeys**: a canvas for the graph. Drag steps from the palette, drag from a step's outputs onto the next step, and set each step in the side panel, including waits, best send times (any day, weekdays or weekends), late windows, scanner opens, and conditions on whether an earlier message was opened. Check, save (409 if someone else saved first), publish, stop, look at published versions, and make a webhook journey's address. Results lays the `steps` report on the canvas; Runs lists executions and lights up one customer's way through it. Step positions are kept in the draft as `layout`, which the runner ignores.
+- **Reports**: overview by day with unusual days marked and days still filling in noted, journeys, funnel, attribution, paths, cohorts, retention, lift, overlap, frequency, experiments with the adaptive split, each customer's send times on weekdays and weekends, late data, and goals.
 - **Emails** and the pages below.
 
 ### Emails
@@ -228,9 +247,18 @@ With PyCustomerHub set, profiles come from it, and only marketing answers can be
 
 | | |
 |---|---|
-| `POST /v1/analytics/events` | Website and app events, with an anonymous id until the person is known |
+| `POST /v1/analytics/events` | Website and app events, with an anonymous id until the person is known. Up to 1,000 |
+| `POST /v1/analytics/backfill` | History or late data: JSON, NDJSON (`application/x-ndjson`) or CSV (`text/csv`), up to 100,000 rows, with a batch id (`X-Batch-Id` or `?batch_id=`) |
 | `GET /v1/analytics/goals`, `PUT`, `DELETE /:key` | `{"name", "event", "match", "unique_by", "revenue_path", "revenue_scale", "currency_path"}` |
-| `GET /v1/analytics/:report` | `overview`, `funnel`, `paths`, `cohorts`, `retention`, `velocity`, `attribution`, `journeys`, `steps`, `lift`, `overlap`, `frequency`, `experiment`, `event-names` |
+| `GET /v1/analytics/:report` | `overview`, `funnel`, `paths`, `cohorts`, `retention`, `velocity`, `attribution`, `journeys`, `steps`, `lift`, `overlap`, `frequency`, `experiment`, `event-names`, `freshness` |
+
+#### Late data and backfill
+
+Reports count by when things happened, and are worked out when they are read, so an event that arrives late changes the past and is in every report from then on. Nothing has to be rebuilt.
+
+- **Engagement reported late or loaded afterwards** (`email.opened`, `push.clicked` and the like, with the `message_id`) is recorded as that message's `message.opened`, with its journey and step, through either endpoint. It counts in open rates, experiments and best send times. Only `POST /v1/events` reaches a journey that is still waiting for it.
+- **Backfill** loads history for analytics only: it never starts, wakes or moves a journey, whatever the events are. CSV needs a header row with `event_id`, `event_name`, `event_timestamp` and `customer_id` or `anonymous_id`. `source`, `medium`, `campaign_id`, `channel`, `conversion_id`, `revenue` and `currency` columns are used as such, and any other column goes into `properties` (`properties.plan` or `plan`). The reply counts `accepted`, `duplicates` (event ids already there: a backfill is safe to send again), `erased` and `rejected` (the first 1,000 with why, and `rejected_total`), and gives the `earliest` and `latest` times loaded. `POST /v1/batches/:id/cancel` takes the whole load back.
+- **`freshness`** says how late events arrive: per event name over the last 30 days of arrivals, `count`, `p50_late_seconds`, `p95_late_seconds`, `max_late_seconds`, `late_over_1h_share`, and `history_loaded` (events more than 30 days late, counted apart). `provisional_since` is now minus the 95th percentile: numbers after it are still filling in. `overview` gives the same `provisional_since` and does not call those days unusual. The engine's own records (entries, sends) are never late and are left out.
 
 Reports take `goal`, `from`, `to` (90 days by default), `by` (up to three dimensions), `where`, `journey_id`, `version`, `template`, and their own options: `steps` for funnels, `touch`, `lookback_days`, `half_life_days` and `weights` for attribution, `window_days` and `start` for cohorts. `lift` compares a journey's holdout with the rest. Differences come with a confidence interval, and none is called a winner below the minimum sample.
 

@@ -5,6 +5,7 @@
 //! * `members`: who is in a cohort, when their clock started, when they
 //!   converted, and how they can be grouped. Most reports are folds over it.
 //! * `cohorts`, `attribution`, `journeys`, `lift`, `trends`, `experiment`: the reports.
+//! * `freshness`: how late data arrives, and from when numbers are provisional.
 //! * `stats`: the arithmetic, with no database in it.
 //!
 //! Reports read the `analytics` view and nothing of the engine's own.
@@ -13,6 +14,7 @@ pub mod attribution;
 pub mod cohorts;
 pub mod events;
 pub mod experiment;
+pub mod freshness;
 pub mod journeys;
 pub mod lift;
 pub mod members;
@@ -198,6 +200,7 @@ pub async fn run(pool: &PgPool, tenant: Uuid, now: DateTime<Utc>, name: &str, p:
         "overlap" => r.overlap().await,
         "frequency" => r.frequency().await,
         "event-names" => r.event_names().await,
+        "freshness" => r.freshness().await,
         _ => Err(Error::NotFound("report")),
     }
 }

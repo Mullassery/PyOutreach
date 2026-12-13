@@ -496,11 +496,20 @@ impl Runner {
                 if_true,
                 if_false,
             } => {
+                let mut asked = vec![];
+                condition.engagements(&mut asked);
+                let mut engaged = HashSet::new();
+                for e in asked {
+                    if engagement(tx, claim, &state.customer_id, e, now).await? {
+                        engaged.insert(e.key());
+                    }
+                }
                 let trace = condition.evaluate(&Context {
                     profile,
                     event: event_data,
                     vars: &state.vars,
                     audiences,
+                    engaged: &engaged,
                     now,
                 });
                 let next = if trace.result { if_true } else { if_false };
@@ -515,8 +524,15 @@ impl Runner {
                 branches,
                 timeout_seconds,
                 on_timeout,
+                late_minutes,
             } => {
-                let deadline = state.deadline.unwrap_or(now + Duration::seconds(*timeout_seconds));
+                // With a late window the stored deadline is the timeout plus
+                // the window; events must have happened by the timeout itself.
+                let late = Duration::minutes(*late_minutes as i64);
+                let deadline = state
+                    .deadline
+                    .unwrap_or(now + Duration::seconds(*timeout_seconds) + late);
+                let cutoff = deadline - late;
                 let events: BTreeSet<String> = branches.iter().map(|b| b.event_type.clone()).collect();
                 // Looks back to when the previous step began, so a purchase
                 // landing between "send" and "wait" counts; never reuses an
@@ -525,6 +541,7 @@ impl Runner {
                 let candidates: Vec<(i64, Uuid, String, DateTime<Utc>, Value)> = sqlx::query_as(
                     "SELECT seq, event_id, event_type, occurred_at, data FROM event_inbox
                      WHERE tenant_id=$1 AND customer_id=$2 AND event_type=ANY($3) AND seq > $4 AND received_at <= $5
+                       AND (received_at <= $6 OR occurred_at <= $6)
                      ORDER BY seq",
                 )
                 .bind(claim.tenant_id)
@@ -532,6 +549,7 @@ impl Runner {
                 .bind(events.iter().cloned().collect::<Vec<_>>())
                 .bind(state.prev_node_seq.max(state.consumed_seq))
                 .bind(deadline)
+                .bind(cutoff)
                 .fetch_all(&mut **tx)
                 .await?;
                 for (seq, id, event_type, occurred_at, data) in candidates {
@@ -547,6 +565,7 @@ impl Runner {
                                 event: &data,
                                 vars: &state.vars,
                                 audiences,
+                                engaged: &HashSet::new(),
                                 now,
                             })
                         });
@@ -562,9 +581,12 @@ impl Runner {
                     }
                 }
                 if now >= deadline {
-                    go(on_timeout, json!({"timed_out": true, "deadline": deadline}))
+                    go(on_timeout, json!({"timed_out": true, "deadline": cutoff}))
                 } else {
-                    let detail = json!({"events": &events, "until": deadline});
+                    let mut detail = json!({"events": &events, "until": cutoff});
+                    if *late_minutes > 0 {
+                        detail["late_until"] = json!(deadline);
+                    }
                     Outcome::Wait {
                         deadline,
                         events,
@@ -595,17 +617,28 @@ impl Runner {
                 wait_for: Some(reached),
                 within,
                 on_timeout,
+                ignore_scanner_opens,
+                late_minutes,
                 ..
             } => {
                 let on_timeout = on_timeout.as_deref().unwrap_or(next);
                 let events: BTreeSet<String> = reached.events(*channel).into_iter().collect();
+                let late = Duration::minutes(*late_minutes as i64);
+                let late_detail = |d: &mut Value, deadline: DateTime<Utc>| {
+                    if *late_minutes > 0 {
+                        d["late_until"] = json!(deadline);
+                    }
+                };
                 let Some(deadline) = state.deadline else {
-                    // Sent now; the wait starts with it.
-                    let deadline = match within.as_ref().map(|w| w.ends(&root(state, profile), now)) {
+                    // Sent now; the wait starts with it. The stored deadline
+                    // includes the late window.
+                    let cutoff = match within.as_ref().map(|w| w.ends(&root(state, profile), now)) {
                         Some(Ends::At(t)) if t > now => t,
                         _ => now + Duration::days(1),
                     };
-                    let detail = json!({"channel": channel, "template": template, "waiting_for": reached.as_str(), "until": deadline});
+                    let deadline = cutoff + late;
+                    let mut detail = json!({"channel": channel, "template": template, "waiting_for": reached.as_str(), "until": cutoff});
+                    late_detail(&mut detail, deadline);
                     return Ok(Outcome::Wait {
                         deadline,
                         events,
@@ -613,15 +646,16 @@ impl Runner {
                         message: Some((channel.as_str(), template.clone(), purpose.as_str())),
                     });
                 };
-                let sent: Option<(Uuid, String)> = sqlx::query_as(
-                    "SELECT id, status FROM outbox_messages WHERE execution_id=$1 AND node_id=$2 AND step_no=$3",
+                let cutoff = deadline - late;
+                let sent: Option<(Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+                    "SELECT id, status, COALESCE(reserved_at, created_at) FROM outbox_messages WHERE execution_id=$1 AND node_id=$2 AND step_no=$3",
                 )
                 .bind(claim.id)
                 .bind(&node.id)
                 .bind(state.step_no)
                 .fetch_optional(&mut **tx)
                 .await?;
-                let Some((message, status)) = sent else {
+                let Some((message, status, sent_at)) = sent else {
                     return Ok(go(on_timeout, json!({"not_sent": "no message"})));
                 };
                 if ["failed", "suppressed", "expired", "cancelled"].contains(&status.as_str()) {
@@ -629,17 +663,17 @@ impl Runner {
                 }
                 let got_there = match reached {
                     Reached::Sent => status == "sent",
-                    _ => sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM event_inbox WHERE tenant_id=$1 AND customer_id=$2 AND event_type=ANY($3)
-                           AND data->>'message_id' = $4 AND received_at <= $5)",
-                    )
-                    .bind(claim.tenant_id)
-                    .bind(&state.customer_id)
-                    .bind(events.iter().cloned().collect::<Vec<_>>())
-                    .bind(message.to_string())
-                    .bind(deadline)
-                    .fetch_one(&mut **tx)
-                    .await?,
+                    _ => {
+                        let seen = Seen {
+                            message,
+                            sent_at,
+                            events: events.iter().cloned().collect(),
+                            ignore_scanner_opens: *ignore_scanner_opens,
+                            cutoff,
+                            until: deadline,
+                        };
+                        seen.found(tx, claim.tenant_id, &state.customer_id).await?
+                    }
                 };
                 if got_there {
                     go(next, json!({"reached": reached.as_str(), "message_id": message}))
@@ -649,10 +683,12 @@ impl Runner {
                         json!({"timed_out": true, "waiting_for": reached.as_str(), "message_id": message}),
                     )
                 } else {
+                    let mut detail = json!({"waiting_for": reached.as_str(), "until": cutoff});
+                    late_detail(&mut detail, deadline);
                     Outcome::Wait {
                         deadline,
                         events,
-                        detail: json!({"waiting_for": reached.as_str(), "until": deadline}),
+                        detail,
                         message: None,
                     }
                 }
@@ -1021,6 +1057,77 @@ async fn signal(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Engagement events with one message: those received by `until` that
+/// happened by `cutoff` (the same moment unless events may come late).
+struct Seen {
+    message: Uuid,
+    sent_at: DateTime<Utc>,
+    events: Vec<String>,
+    ignore_scanner_opens: bool,
+    cutoff: DateTime<Utc>,
+    until: DateTime<Utc>,
+}
+
+impl Seen {
+    async fn found(&self, tx: &mut Tx<'_>, tenant: Uuid, customer: &str) -> Result<bool, StepError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM event_inbox WHERE tenant_id=$1 AND customer_id=$2 AND event_type=ANY($3)
+               AND data->>'message_id' = $4 AND received_at <= $5 AND (received_at <= $6 OR occurred_at <= $6)
+               AND NOT ($7 AND event_type LIKE '%.opened'
+                    AND (COALESCE(data->>'machine_open', data->>'is_machine_open', 'false') = 'true'
+                         OR occurred_at < $8 + make_interval(secs => $9))))",
+        )
+        .bind(tenant)
+        .bind(customer)
+        .bind(&self.events)
+        .bind(self.message.to_string())
+        .bind(self.until)
+        .bind(self.cutoff)
+        .bind(self.ignore_scanner_opens)
+        .bind(self.sent_at)
+        .bind(crate::sendtime::SCANNER_SECONDS as f64)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+}
+
+/// Whether the message the step sent last in this run got that far by now.
+async fn engagement(
+    tx: &mut Tx<'_>,
+    claim: &Claim,
+    customer: &str,
+    e: &crate::condition::Engaged,
+    now: DateTime<Utc>,
+) -> Result<bool, StepError> {
+    let last: Option<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, status, channel, COALESCE(reserved_at, created_at) FROM outbox_messages
+         WHERE execution_id=$1 AND node_id=$2 ORDER BY step_no DESC LIMIT 1",
+    )
+    .bind(claim.id)
+    .bind(&e.step)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((message, status, channel, sent_at)) = last else {
+        return Ok(false);
+    };
+    if e.reached == Reached::Sent {
+        return Ok(status == "sent");
+    }
+    if !["sent", "unknown"].contains(&status.as_str()) {
+        return Ok(false);
+    }
+    Seen {
+        message,
+        sent_at,
+        events: e.reached.events_on(&channel),
+        ignore_scanner_opens: e.ignore_scanner_opens,
+        cutoff: now,
+        until: now,
+    }
+    .found(tx, claim.tenant_id, customer)
+    .await
 }
 
 impl Runner {

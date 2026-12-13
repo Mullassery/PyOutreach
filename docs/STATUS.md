@@ -7,16 +7,17 @@
 | 1. Audit and architecture | Done |
 | 2. Core runtime | Done |
 | 3. Visual designer | Done: a journey canvas and the Email Studio at `/studio`. Validation, publishing, versions, results and runs on the canvas |
-| 4. Behavioural orchestration | Done: event, webhook, schedule and journey-finished triggers; event waits, keys, re-entry, audiences; waits on any step, by interval, local time, weekday or a date in the data; going on once a message was sent, delivered, opened or clicked; digests; webhook steps; sandboxes; data safety |
+| 4. Behavioural orchestration | Done: event, webhook, schedule and journey-finished triggers; event waits, keys, re-entry, audiences; waits on any step, by interval, local time, weekday or a date in the data; going on once a message was sent, delivered, opened or clicked, with late reports counted and scanner opens left out; condition steps that ask whether an earlier message was opened; digests; webhook steps; sandboxes; data safety |
 | 5. Messaging and governance | Done: templates, the Email Studio with brands, shared sections, approval and test sends, email, push, consent, topics and a preference page, restrictions, limits, quiet hours. SMS and WhatsApp go through a webhook |
-| 6. Analytics and debugger | Done: report screens for every report, step results on the canvas, and each run's path lit up with its steps |
-| 7. Fragments, experiments, holdouts, simulation, AI copilot | **Partly.** Shared email sections, email variants with fixed or adaptive (Thompson sampling) splits, send times learned per customer, journey holdouts, splits and sandbox rehearsal. No AI copilot or generated copy |
+| 6. Analytics and debugger | Done: report screens for every report, step results on the canvas, and each run's path lit up with its steps. Late data counts as it comes; history loads by backfill; a freshness report says from when numbers are still filling in |
+| 7. Fragments, experiments, holdouts, simulation, AI copilot | **Partly.** Shared email sections, email variants with fixed or adaptive (Thompson sampling) splits, send times learned per customer for weekdays and weekends, journey holdouts, splits and sandbox rehearsal. No AI copilot or generated copy |
 
 ## What has been tested
 
 | | How |
 |---|---|
 | Engine, races, a crash at each step, four scenarios (abandoned cart, onboarding, renewal, frequency control) | `cargo test` on real Postgres |
+| Journeys over months | Waits of up to a year across month ends and clock changes; a worker dying at month 2; a new version published mid-way; events reported days late or replayed months later; 300 customers waking together after three months under four workers; pauses longer than a wait; archiving running beside busy workers. Each message is sent once and no one enters twice |
 | Server killed again and again under load | 150 customers, 300 messages, 24 kills, 83 deliveries cut off before the answer: every message created once and sent, repeats carry the same id |
 | PyCustomerHub | Its real API and worker in both directions: events, audiences, merges, consent and erasure, and with each part down in turn. Kafka was librdkafka's built-in test broker |
 | PyReverseETL | The real command, syncing incrementally from a real table |

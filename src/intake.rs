@@ -268,6 +268,23 @@ impl Intake {
                     continue;
                 }
             }
+            if let Trigger::Event {
+                max_event_age_hours: Some(hours),
+                ..
+            } = &graph.trigger
+            {
+                let age = now - event.occurred_at;
+                if age > Duration::hours(*hours as i64) {
+                    entries.push(Entry::NotEligible {
+                        journey_id,
+                        reason: format!(
+                            "the event happened {} hours ago; this journey takes events up to {hours} hours old",
+                            age.num_hours()
+                        ),
+                    });
+                    continue;
+                }
+            }
             if let Trigger::Event { condition: Some(c), .. } = &graph.trigger {
                 let mut mentioned = Default::default();
                 c.audiences(&mut mentioned);
@@ -276,6 +293,7 @@ impl Intake {
                     event: &event.data,
                     vars: &Value::Null,
                     audiences: &audiences::memberships(tx, tenant, customer, &mentioned).await?,
+                    engaged: &Default::default(),
                     now,
                 };
                 if !c.evaluate(&ctx).result {

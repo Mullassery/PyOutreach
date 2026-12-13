@@ -815,3 +815,148 @@ async fn agrees_with_a_naive_recalculation(pool: PgPool) {
         close(&m["linear"]["conversions"], linear[source]);
     }
 }
+
+async fn load(w: &World, now: DateTime<Utc>, rows: events::Rows<'_>, batch: &str) -> events::Backfilled {
+    events::backfill(&w.pool, w.tenant, "api:import", batch, rows, now)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn late_data_is_loaded_counted_and_flagged(pool: PgPool) {
+    let w = World::new(pool);
+    let now = w.clock.now();
+    let graph = json!({"trigger": {"kind": "event", "event_type": "order.paid", "max_event_age_hours": 24},
+        "entry": "mail", "nodes": [msg("mail", "email", "end"), end()]});
+    w.publish("thanks", graph).await;
+
+    // An order three days old starts nothing; one from an hour ago does.
+    let old = w
+        .event_at("ann", "order.paid", json!({}), now - Duration::days(3))
+        .await;
+    assert!(
+        matches!(&old.entries[..], [Entry::NotEligible { reason, .. }] if reason.contains("hours old")),
+        "{:?}",
+        old.entries
+    );
+    entered(
+        &w.event_at("ann", "order.paid", json!({}), now - Duration::hours(1))
+            .await,
+    );
+    w.settle().await;
+    let message: Uuid = sqlx::query_scalar("SELECT id FROM outbox_messages WHERE customer_id='ann'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+
+    // The open, reported later to analytics, belongs to that message.
+    let open = json!({"event_id": "open-1", "event_name": "email.opened", "event_timestamp": now,
+        "customer_id": "ann", "properties": {"message_id": message}});
+    let taken = events::take(&w.pool, w.tenant, "api:esp", None, vec![open.clone()], now)
+        .await
+        .unwrap();
+    assert_eq!((taken.accepted, taken.duplicates), (1, 0));
+    let (name, journey): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT event_name, journey_id FROM analytics_events WHERE event_id='open-1'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(name, "message.opened");
+    assert!(journey.is_some());
+    let again = events::take(&w.pool, w.tenant, "api:esp", None, vec![open], now)
+        .await
+        .unwrap();
+    assert_eq!(again.duplicates, 1);
+
+    // A backfill, in each format, starts no journey even of the trigger's event.
+    let runs = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM executions")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    let before = runs().await;
+    let day = |d: i64| (now - Duration::days(d)).to_rfc3339();
+    let csv = format!(
+        "event_id,event_name,event_timestamp,customer_id,revenue,currency,plan\n\
+         o-1,order.paid,{},bea,12.5,eur,pro\n\
+         o-2,order.paid,{},cy,8,EUR,\n\
+         o-3,order.paid,not a time,dee,1,EUR,\n",
+        day(200),
+        day(100)
+    );
+    let b = load(&w, now, events::Rows::Csv(csv.as_bytes()), "history-1").await;
+    assert_eq!((b.taken.accepted, b.rejected_total), (2, 1));
+    assert_eq!(b.taken.rejected[0].index, 2);
+    assert_eq!(b.earliest.unwrap().to_rfc3339(), day(200));
+    let (plan, revenue): (Value, f64) =
+        sqlx::query_as("SELECT properties, revenue::float8 FROM analytics_events WHERE event_id='o-1'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((plan["plan"].as_str(), revenue), (Some("pro"), 12.5));
+    let ndjson = format!(
+        "{{\"event_id\": \"o-4\", \"event_name\": \"order.paid\", \"event_timestamp\": \"{}\", \"customer_id\": \"eve\"}}\n\n",
+        day(50)
+    );
+    assert_eq!(
+        load(&w, now, events::Rows::Ndjson(ndjson.as_bytes()), "history-2")
+            .await
+            .taken
+            .accepted,
+        1
+    );
+    let list = json!({"events": [{"event_id": "o-1", "event_name": "order.paid", "event_timestamp": day(200), "customer_id": "bea"}]});
+    let again = load(&w, now, events::Rows::Json(list.to_string().as_bytes()), "history-3").await;
+    assert_eq!(again.taken.duplicates, 1);
+    assert!(
+        events::backfill(&w.pool, w.tenant, "api:import", "x", events::Rows::Json(b"[]"), now)
+            .await
+            .is_err()
+    );
+    assert_eq!(runs().await, before);
+
+    // Taken back as a whole.
+    w.intake().cancel_batch(w.tenant, "history-1", "t").await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM analytics_events WHERE event_id IN ('o-1','o-2')")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // How late things come: nine clicks a minute late, one six hours late.
+    let mut late = vec![];
+    for i in 0..9 {
+        late.push(
+            json!({"event_id": format!("c-{i}"), "event_name": "page.viewed", "customer_id": "fay",
+            "event_timestamp": now - Duration::seconds(60)}),
+        );
+    }
+    late.push(
+        json!({"event_id": "c-9", "event_name": "page.viewed", "customer_id": "fay",
+        "event_timestamp": now - Duration::hours(6)}),
+    );
+    events::take(&w.pool, w.tenant, "api:web", None, late, now)
+        .await
+        .unwrap();
+    let f = report(&w, now + Duration::seconds(1), "freshness", json!({})).await;
+    let page = f["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_name"] == "page.viewed")
+        .unwrap();
+    assert_eq!(page["count"], 10);
+    assert_eq!(page["p50_late_seconds"], 60.0);
+    close(&page["late_over_1h_share"], 0.1);
+    // History loads (the backfill above) are not lateness.
+    let paid = f["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_name"] == "order.paid");
+    assert_eq!(paid.map(|p| p["history_loaded"].clone()), Some(json!(1)));
+    assert!(f["provisional_since"].as_str().is_some(), "{f}");
+    let o = report(&w, now + Duration::seconds(1), "overview", json!({})).await;
+    assert_eq!(o["provisional_since"], f["provisional_since"]);
+}

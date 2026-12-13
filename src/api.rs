@@ -162,6 +162,10 @@ pub fn router(app: App) -> Router {
             "/v1/analytics/events",
             post(analytics_events).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
+        .route(
+            "/v1/analytics/backfill",
+            post(analytics_backfill).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/v1/analytics/goals", get(list_goals))
         .route("/v1/analytics/goals/:key", put(save_goal).delete(delete_goal))
         .route("/v1/analytics/:report", get(report))
@@ -843,6 +847,37 @@ async fn analytics_events(
     .await?;
     Ok(Json(done))
 }
+#[derive(Deserialize)]
+struct BackfillQuery {
+    batch_id: Option<String>,
+}
+/// History or late data, for analytics only. JSON, NDJSON or CSV by its
+/// content type; always under a batch id, so it can be taken back.
+async fn analytics_backfill(
+    State(app): State<App>,
+    c: Caller,
+    Query(q): Query<BackfillQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply<analytics_in::Backfilled> {
+    let batch = batch_id(&headers, q.batch_id)?.ok_or_else(|| {
+        Error::Invalid("a backfill needs a batch id (X-Batch-Id or ?batch_id=), so it can be taken back".into())
+    })?;
+    let kind = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let rows = if kind.starts_with("text/csv") {
+        analytics_in::Rows::Csv(&body)
+    } else if kind.starts_with("application/x-ndjson") || kind.starts_with("application/jsonl") {
+        analytics_in::Rows::Ndjson(&body)
+    } else {
+        analytics_in::Rows::Json(&body)
+    };
+    let origin = format!("api:{}", c.name);
+    let done = analytics_in::backfill(&app.pool, c.tenant_id, &origin, &batch, rows, c.clock().now()).await?;
+    Ok(Json(done))
+}
 async fn list_goals(State(app): State<App>, c: Caller) -> Reply<Vec<SavedGoal>> {
     Ok(Json(analytics::goals(&app.pool, c.tenant_id).await?))
 }
@@ -1361,6 +1396,8 @@ struct BestTimeQuery {
     timezone: Option<String>,
     #[serde(default)]
     within_hours: Option<u32>,
+    #[serde(default)]
+    days: crate::sendtime::Days,
 }
 /// When this customer usually reads, and when a `best_time` wait starting
 /// now would send.
@@ -1380,6 +1417,7 @@ async fn best_time(
         best_time: Some(crate::sendtime::BestTime {
             within_hours: q.within_hours.unwrap_or(24),
             avoid_hours: vec![],
+            days: q.days,
         }),
         ..Default::default()
     };
@@ -1399,6 +1437,8 @@ async fn best_time(
     Ok(Json(json!({
         "customer_id": id, "zone": zone.name(), "basis": hours.basis(),
         "own": hours.own, "everyone": hours.everyone, "shares": hours.shares(),
+        "weekday": {"own": hours.own_by_day[0], "everyone": hours.everyone_by_day[0], "shares": hours.shares_on(0)},
+        "weekend": {"own": hours.own_by_day[1], "everyone": hours.everyone_by_day[1], "shares": hours.shares_on(1)},
         "next_send": next, "why": why["best_time"],
     })))
 }

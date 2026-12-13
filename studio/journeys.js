@@ -191,7 +191,7 @@ function describeWait(w) {
   else if (w.seconds) parts.push(w.seconds + " seconds");
   if (w.at) parts.push("at " + w.at);
   if (w.weekdays && w.weekdays.length) parts.push("on " + w.weekdays.join(", "));
-  if (w.best_time) parts.push("best hour within " + (w.best_time.within_hours || 24) + "h");
+  if (w.best_time) parts.push("best hour within " + (w.best_time.within_hours || 24) + "h" + (w.best_time.days && w.best_time.days !== "any" ? " on " + w.best_time.days : ""));
   return parts.join(", ");
 }
 
@@ -221,6 +221,7 @@ function conditionText(c) {
   if (!c) return "no condition";
   if (c.compare) return [c.compare.source, (c.compare.path || []).join("."), c.compare.op, c.compare.value === undefined ? "" : JSON.stringify(c.compare.value)].join(" ").trim();
   if (c.in_audience) return "in audience " + c.in_audience.audience_id;
+  if (c.engaged) return "message " + (c.engaged.step || "?") + " was " + c.engaged.reached + (c.engaged.ignore_scanner_opens ? " (by a person)" : "");
   if (c.not) return "not (" + conditionText(c.not) + ")";
   if (c.all) return c.all.map(conditionText).join(" and ");
   if (c.any) return c.any.map(conditionText).join(" or ");
@@ -699,7 +700,9 @@ function startPanel(g, read) {
   if (t.kind === "event") fields.push(
     field("Event type", jin(t, "event_type", "line", { placeholder: "order.paid", list: "event-names" })),
     field("Run per", jin(t, "key", "line", { path: true, placeholder: "appointment_id" }), "Optional: a field in the event. Each value gets its own run, and waits only react to events with the same value"),
-    field("Only when (condition JSON)", jin(t, "condition", "text", { json: true, code: true }), "Optional. See Conditions in the API docs"));
+    field("Only when (condition JSON)", jin(t, "condition", "text", { json: true, code: true }), "Optional. See Conditions in the API docs"),
+    field("Ignore events older than (hours)", jin(t, "max_event_age_hours", "number", { min: 1, max: 8784, placeholder: "any age" }),
+      "Events that come in late, or history being loaded, are recorded but start nothing"));
   if (t.kind === "audience_entered") fields.push(field("Audience", jin(t, "audience_id", "line", { list: "audience-ids" })));
   if (t.kind === "schedule") {
     const who = h("select", {}, h("option", { value: "aud", selected: !t.everyone }, "An audience"), h("option", { value: "all", selected: !!t.everyone }, "Every customer kept here"));
@@ -778,7 +781,9 @@ function stepPanel(n, read) {
       field("Only when (condition JSON)", jin(b, "condition", "text", { json: true, code: true })),
       h("button", { class: "small danger edit", onclick: () => { n.branches.splice(i, 1); changedJ(); drawJProps(); } }, "Remove")))),
       h("button", { class: "small edit", onclick: () => { n.branches.push({ event_type: "", next: "" }); changedJ(); drawJProps(); } }, "Add an event"),
-      field("Give up after (hours)", hoursInput(n, "timeout_seconds"))); break;
+      field("Give up after (hours)", hoursInput(n, "timeout_seconds")),
+      field("Count events reported up to (minutes) late", jin(n, "late_minutes", "number", { min: 0, max: 1440, placeholder: "0" }),
+        "If they happened in time. Giving up waits that much longer.")); break;
     case "digest": own.push(field("Event type", jin(n, "event_type", "line", { keepEmpty: true, list: "event-names" })),
       h("h3", {}, "Collect for"), waitEditor(n.window || (n.window = { amount: 1, unit: "hours" }), false, true),
       field("At most", jin(n, "max", "number", { min: 1, max: 1000, placeholder: "100" })),
@@ -827,7 +832,17 @@ function messageFields(n) {
         if (v) { n.within = n.within || { amount: 2, unit: "days" }; n.on_timeout = n.on_timeout || ""; } else { delete n.within; delete n.on_timeout; }
       },
     }), n.wait_for === "delivered" ? "Needs your provider's delivery reports, sent as events." : null),
-    n.wait_for ? h("div", {}, h("p", { class: "note" }, "Within:"), waitEditor(n.within, false, true)) : null);
+    n.wait_for ? h("div", {}, h("p", { class: "note" }, "Within:"), waitEditor(n.within, false, true),
+      ["opened", "clicked", "delivered"].includes(n.wait_for) ? h("label", { class: "row" }, flagBox(n, "ignore_scanner_opens"), "Leave out mail scanner opens (right after sending, or marked as machine opens)") : null,
+      field("Count opens reported up to (minutes) late", jin(n, "late_minutes", "number", { min: 0, max: 1440, placeholder: "0" }),
+        "If they happened in time. The other way waits that much longer.")) : null);
+}
+
+// A checkbox for a true-or-absent flag.
+function flagBox(obj, name) {
+  const box = h("input", { type: "checkbox", checked: !!obj[name] });
+  box.addEventListener("change", () => { if (box.checked) obj[name] = true; else delete obj[name]; changedJ(); drawJProps(); });
+  return box;
 }
 
 // A wait: an interval or a date in the data, then a local time, weekdays,
@@ -873,6 +888,8 @@ function waitEditor(w, ownWait, plain) {
       ownWait || !plain ? h("label", { class: "row" }, best, "Send at the hour they usually read") : null,
       w.best_time ? h("div", {},
         field("Move by at most (hours)", jin(w.best_time, "within_hours", "number", { min: 1, max: 168 })),
+        field("On", jselect(w.best_time, "days", [["any", "Any day"], ["weekdays", "Weekdays only"], ["weekends", "Weekends only"]], { fallback: "any", after: (v) => { if (v === "any") delete w.best_time.days; } }),
+          "Weekdays and weekends are learned apart. If no allowed day is in reach, the next one is used."),
         h("label", { class: "row" }, quiet, "Never between 22:00 and 07:00"),
         h("p", { class: "note" }, "From each customer's opens and clicks, blended with everyone's while they have little history. Scanner opens right after sending are left out.")) : null));
 }
@@ -880,6 +897,22 @@ function waitEditor(w, ownWait, plain) {
 // A simple condition builder, with JSON for anything more.
 function conditionEditor2(obj, name) {
   const c = obj[name] || (obj[name] = { compare: { source: "event", path: [""], op: "exists" } });
+  const what = h("select", {},
+    h("option", { value: "compare", selected: !!c.compare }, "A field compares"),
+    h("option", { value: "engaged", selected: !!c.engaged }, "An earlier message got somewhere"));
+  what.addEventListener("change", () => {
+    obj[name] = what.value === "engaged" ? { engaged: { step: "", reached: "opened" } } : { compare: { source: "event", path: [""], op: "exists" } };
+    changedJ(); drawJProps();
+  });
+  if (c.engaged) {
+    const e = c.engaged;
+    const steps = graphNow().nodes.filter((m) => m.kind === "message").map((m) => [m.id, m.id]);
+    return h("div", {}, what,
+      field("Message step", jselect(e, "step", [["", "Choose"]].concat(steps), { keepEmpty: true })),
+      field("Was", jselect(e, "reached", [["sent", "Sent"], ["delivered", "Delivered"], ["opened", "Opened"], ["clicked", "Clicked"]])),
+      h("label", { class: "row" }, flagBox(e, "ignore_scanner_opens"), "Leave out mail scanner opens"),
+      h("p", { class: "note" }, "Asks about the message this step sent last in this run, by now. A click counts as an open."));
+  }
   if (!c.compare) return jin(obj, name, "text", { json: true, code: true });
   const k = c.compare;
   const ops = ["eq", "ne", "gt", "gte", "lt", "lte", "contains", "starts_with", "in", "exists", "not_exists", "before", "after"];
@@ -890,7 +923,7 @@ function conditionEditor2(obj, name) {
     changedJ(); drawJProps();
   });
   const raw = h("button", { class: "small edit", onclick: () => { obj[name] = { all: [c] }; changedJ(); drawJProps(); } }, "More conditions (JSON)");
-  return h("div", {},
+  return h("div", {}, what,
     h("div", { class: "split" }, jselect(k, "source", [["event", "Event"], ["profile", "Customer"], ["vars", "Variables"]]), jselect(k, "op", ops.map((o) => [o, o.replace("_", " ")]))),
     field("Field", jin(k, "path", "line", { path: true, placeholder: k.source === "profile" ? "core/person@1.0.country" : "total" }), k.source === "profile" ? "Profile groups have dots in their names: the path is split on every dot" : null),
     ["exists", "not_exists"].includes(k.op) ? null : field("Value", value),
