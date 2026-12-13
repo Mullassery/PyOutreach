@@ -1,12 +1,27 @@
 # Integrations
 
 ```
-Squid-CRM ─► PyCustomerHub ─► PyReverseETL ─► PyOutreach ─► email, push, SMS, WhatsApp
-                  │   signed webhook              ▲  ▲
-                  └───────────────────────────────┘  └── PyConsent events, PyDSR tasks
+PyTagManager ─► PyTagShield ──────────────────────────────┐ webhook (analytics, or events for journeys)
+                    │                                       ▼
+Squid-CRM ─► PyCustomerHub ─► PyReverseETL ─────────► PyOutreach ─► email, push, SMS, WhatsApp
+    │             │   signed webhook                    ▲  ▲  ▲
+    │             └─────────────────────────────────────┘  │  └── PyConsent events, PyDSR tasks
+    └── signed webhook, when there is no PyCustomerHub ────┘
 ```
 
-PyCustomerHub owns profiles, identity, events, audiences and consent decisions. PyOutreach owns journeys. A `customer_id` here is a PyCustomerHub profile id.
+PyCustomerHub owns profiles, identity, events, audiences and consent decisions. PyOutreach owns journeys. A `customer_id` here is a PyCustomerHub profile id, or, without PyCustomerHub, the id PyOutreach was given (a Squid-CRM person id when Squid-CRM sends people directly).
+
+| Repository | How it connects | Tested by |
+|---|---|---|
+| PyCustomerHub | Profiles and consent decisions read on demand; its signed webhook sends events, audience changes, merges and erasures | `tests/integration/test_pycustomerhub.py`, against the real API and worker |
+| Squid-CRM | Through PyCustomerHub, or directly with its signed webhook | `tests/integration/test_squid_crm.py`, against the real `squid-crm-server` |
+| PyReverseETL | Incremental audience changes, or a journey's own address | `tests/integration/test_pyreverseetl.py`, running the real command |
+| PyTagShield | Its webhook destination, for website and app events | `tests/integration/test_pytagshield.py`, against the real `pytagshield-server` |
+| PyTagManager | Through PyTagShield; no direct link | |
+| PyConsent | Signed `consent-event.v1` changes; the same `evaluate` rules | `tests/integration/test_privacy.py`, with the real package |
+| PyDSR | Signed tasks for every request type | `tests/integration/test_privacy.py`, with the real package |
+| PyPrivacyCore | `privacy/processing.yaml` declares what PyOutreach processes | `pyprivacycore validate privacy/` in CI |
+| OmniPilot | Checks on a device that pushes arrive and taps are reported; no direct link | |
 
 ## PyCustomerHub
 
@@ -35,6 +50,28 @@ x-pch-signature: sha256=<hex HMAC-SHA256 of "<delivery>.<timestamp>.<body>">
 | `profile.merged` | `tenant_id`, `profile_id` (survivor), `merged_profile_id` |
 | `profile.erased` | `tenant_id`, `profile_id` |
 
+## Squid-CRM
+
+With PyCustomerHub, connect Squid-CRM to PyCustomerHub, and PyOutreach hears about people from it. Without PyCustomerHub, Squid-CRM can call PyOutreach directly. Set, on PyOutreach:
+
+```bash
+PYOUTREACH_SQUID_CRM_WORKSPACES='{"<squid-crm workspace id>": {"tenant_id": "<uuid>", "secrets": ["<webhook secret>"]}}'
+```
+
+(the older name `PYOUTREACH_SQUID_WORKSPACES` still works), and in Squid-CRM add a webhook to `https://outreach.example/v1/webhooks/squid-crm` with the same secret. The two settings `PYOUTREACH_HUB_URL` and `PYOUTREACH_SQUID_CRM_WORKSPACES` cannot be used together. List more than one secret while rotating.
+
+Each delivery is a Squid-CRM envelope (`schemaVersion` `1.0`) signed with `x-squid-crm-signature: sha256=<hex HMAC-SHA256 of the body>`. The older `x-squid-signature` is accepted too. `x-squid-crm-workspace-id` and `x-squid-crm-event-id` are not signed, so when they are sent they must match the body, or the delivery is refused.
+
+| Squid-CRM | PyOutreach |
+|---|---|
+| `person.created`, `person.updated` | The customer's profile: names, email and phone where PyCustomerHub would put them, so templates work unchanged if it is added later. Also an event of the same name (with `id`, `jobTitle` and `companyId`) that journeys can start on |
+| `person.soft_deleted` | The customer is archived and their journeys stop |
+| `person.deleted` | The customer is erased, and later changes are ignored |
+| `opportunity.*` | An event of the same name for the opportunity's point of contact (`pointOfContactId`), except deletions |
+| Companies, tasks, notes | Ignored: not about one customer |
+
+Changes arrive out of order and may repeat: each is dated, so an older change never overwrites a newer one, and a repeat does nothing. Webhooks only send changes, so load existing people once with `Client.load_squid_crm_people(squid_url, squid_token)` (set up the webhook first). Squid-CRM carries no consent: record permission with `PUT /v1/customers/:id` or PyConsent.
+
 ## PyReverseETL
 
 This is the incremental route for audiences. PyCustomerHub has the view it reads, `pyoutreach_audience_changes` ([definition](pyreverseetl_source.sql)):
@@ -50,6 +87,36 @@ pyreverseetl execute to_pyoutreach --idempotency-store sent.db --dlq-store dlq.d
 Run `execute` on a schedule. The idempotency store is what makes each run send only new changes. If it is lost, everything is sent again and nobody enters twice. For the first load of an existing audience, add `?seed=true` to the URL: members are recorded and no journey starts.
 
 A row needs `audience_id` (or `?audience_id=`) and `profile_id` or `customer_id`. `kind` is `entered` or `exited`, and `created_at` orders changes. Other columns are ignored and not stored.
+
+## PyTagShield
+
+PyTagShield collects website and app events, applies consent, and minimizes them. Add PyOutreach as a webhook destination:
+
+```yaml
+destinations:
+  - name: outreach
+    type: webhook
+    purpose: analytics
+    webhook:
+      url: "https://outreach.example/v1/sources/pytagshield?identity=visitor"
+      headers:
+        authorization: "Bearer <PyOutreach ingest key>"
+routes:
+  - name: to-outreach
+    match: {events: ["*"]}
+    destinations: [outreach]
+```
+
+`identity` says what PyTagShield's `distinct_id` is:
+
+- `visitor` (the default): an anonymous visitor. Events are kept for analytics only and never start or move a journey. This is right with PyTagShield's default minimization, which pseudonymizes `distinct_id` (`sha256:...`). An event with a `customer_id` property links the visitor to that customer, earlier events included, so funnels and attribution see the whole path. Keep `customer_id` in `allowlist_properties` if you use an allowlist.
+- `customer`: the customer id itself. Events also reach journeys, like `POST /v1/events`. Use it only with `pseudonymize_ids: false`, or every hash becomes a customer. `event_id` must be a UUID (PyTagShield keeps the caller's or makes one), and a repeat of the same id does nothing.
+
+PyTagShield has already applied consent and dropped what it does not forward: PyOutreach keeps only `event`, `event_id`, `distinct_id`, `timestamp` and `properties`, and never sees what was dropped. Consent to be messaged is separate, and is still checked before every message.
+
+## PyTagManager
+
+PyTagManager checks that tags fire and sends its canonical `event.v1` to PyTagShield's `/api/v1/event`. It reaches PyOutreach through PyTagShield, which owns consent and minimization, so there is no direct link.
 
 ## PyConsent
 
@@ -90,6 +157,14 @@ In PyDSR's `connectors.json`:
 | `automated_decision_review` | `not_found` |
 
 Include the PyCustomerHub `profile_id` in `identifiers`. A person linked to a PyConsent subject is also found by `subject_id`. PyOutreach holds no searchable email address, so a task with only an email address is answered `failed` (`needs_profile_id`) rather than `not_found`.
+
+## PyPrivacyCore
+
+[privacy/processing.yaml](../privacy/processing.yaml) is PyOutreach's record of processing: what it holds, why, on what legal basis and for how long. CI runs `pyprivacycore validate privacy/` on every change.
+
+## OmniPilot
+
+OmniPilot drives real devices and simulators and checks what is on screen. It reads no customer data, so it has no link to PyOutreach. Use it for the end-to-end check that unit tests cannot make: send a push from a journey, confirm with OmniPilot that the notification appears, tap it, and confirm the `push.clicked` event in `GET /v1/executions/:id`. See [PUSH.md](PUSH.md) for the SDKs. This is not covered by PyOutreach's tests.
 
 ## Messages without their own provider
 

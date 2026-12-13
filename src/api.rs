@@ -600,18 +600,14 @@ async fn squid_crm(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
     if app.squid.is_empty() {
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
-            "not set up: set PYOUTREACH_SQUID_WORKSPACES",
+            "not set up: set PYOUTREACH_SQUID_CRM_WORKSPACES",
         );
     }
-    let signature = headers
-        .get("x-squid-signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    match squid::receive(&app.squid, &app.intake_at(Clock::default()), signature, &body).await? {
+    match squid::receive(&app.squid, &app.intake_at(Clock::default()), &headers, &body).await? {
         Some(reply) => Ok(Json(reply).into_response()),
         None => refuse(
             StatusCode::UNAUTHORIZED,
-            "unknown workspace or invalid x-squid-signature",
+            "unknown workspace or invalid x-squid-crm-signature",
         ),
     }
 }

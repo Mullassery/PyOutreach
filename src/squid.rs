@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
@@ -35,7 +36,7 @@ struct Workspace {
 }
 
 /// `{"<workspace id>": {"tenant_id": "...", "secrets": ["..."]}}`, the same
-/// format as PyCustomerHub's `PYCUSTOMERHUB_SQUID_WORKSPACES`.
+/// format as PyCustomerHub's `PYCUSTOMERHUB_SQUID_CRM_WORKSPACES`.
 #[derive(Default)]
 pub struct Workspaces(HashMap<Uuid, (Uuid, Vec<String>)>);
 
@@ -70,9 +71,24 @@ struct Envelope {
     data: Map<String, Value>,
 }
 
+/// A Squid-CRM webhook header: `x-squid-crm-<name>`, or the older
+/// `x-squid-<name>` that Squid-CRM still sends beside it.
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(format!("x-squid-crm-{name}"))
+        .or_else(|| headers.get(format!("x-squid-{name}")))
+        .and_then(|v| v.to_str().ok())
+}
+
 /// `None` when the signature is not valid for the workspace it names.
-pub async fn receive(workspaces: &Workspaces, intake: &Intake, signature: &str, body: &[u8]) -> Result<Option<Value>> {
+pub async fn receive(
+    workspaces: &Workspaces,
+    intake: &Intake,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Option<Value>> {
     let invalid = |m: &str| Error::Invalid(m.into());
+    let signature = header(headers, "signature").unwrap_or_default();
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Named {
@@ -98,6 +114,15 @@ pub async fn receive(workspaces: &Workspaces, intake: &Intake, signature: &str, 
         serde_json::from_slice(body).map_err(|_| invalid("the body is not a Squid-CRM webhook envelope"))?;
     if e.schema_version != "1.0" {
         return Err(invalid("unsupported schemaVersion, expected 1.0"));
+    }
+    // The headers are not signed: they must say what the signed body says.
+    let workspace = named.workspace_id.to_string();
+    for (name, signed) in [("workspace-id", workspace.as_str()), ("event-id", &e.id.to_string())] {
+        if header(headers, name).is_some_and(|given| !given.trim().eq_ignore_ascii_case(signed)) {
+            return Err(invalid(&format!(
+                "header x-squid-crm-{name} does not match the signed envelope"
+            )));
+        }
     }
     match apply(intake, *tenant, &e).await {
         // Nothing the CRM could do about it by trying again.

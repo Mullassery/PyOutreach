@@ -39,7 +39,7 @@ Settings (environment variables):
                                    PyOutreach keeps its own
   PYOUTREACH_HUB_API_KEY           API key for PyCustomerHub
   PYOUTREACH_HUB_WEBHOOK_SECRET    Secret that signs PyCustomerHub's webhook
-  PYOUTREACH_SQUID_WORKSPACES      JSON: {\"<workspace id>\": {\"tenant_id\", \"secrets\": []}}, to receive
+  PYOUTREACH_SQUID_CRM_WORKSPACES  JSON: {\"<workspace id>\": {\"tenant_id\", \"secrets\": []}}, to receive
                                    Squid-CRM's webhooks directly. Not with PYOUTREACH_HUB_URL
   PYOUTREACH_CONSENT_SECRET        Secret that signs PyConsent's events
   PYOUTREACH_DSR_SECRET            Secret that signs PyDSR's tasks
@@ -101,20 +101,20 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     let hub_url = var("PYOUTREACH_HUB_URL");
-    let squid = match var("PYOUTREACH_SQUID_WORKSPACES") {
+    // The older name, from before Squid-CRM's rename, still works.
+    let squid_var = ["PYOUTREACH_SQUID_CRM_WORKSPACES", "PYOUTREACH_SQUID_WORKSPACES"]
+        .into_iter()
+        .find_map(|name| var(name).map(|raw| (name, raw)));
+    let squid = match squid_var {
         // Not the parser's own message: it can quote the secrets.
-        Some(raw) => Workspaces::parse(&raw).map_err(|e| match e.downcast::<serde_json::Error>() {
-            Ok(j) => anyhow::anyhow!(
-                "PYOUTREACH_SQUID_WORKSPACES is not valid (line {}, column {})",
-                j.line(),
-                j.column()
-            ),
-            Err(e) => e.context("PYOUTREACH_SQUID_WORKSPACES is not valid"),
+        Some((name, raw)) => Workspaces::parse(&raw).map_err(|e| match e.downcast::<serde_json::Error>() {
+            Ok(j) => anyhow::anyhow!("{name} is not valid (line {}, column {})", j.line(), j.column()),
+            Err(e) => e.context(format!("{name} is not valid")),
         })?,
         None => Workspaces::default(),
     };
     if hub_url.is_some() && !squid.is_empty() {
-        anyhow::bail!("set PYOUTREACH_HUB_URL or PYOUTREACH_SQUID_WORKSPACES, not both: with PyCustomerHub, connect Squid-CRM to it instead");
+        anyhow::bail!("set PYOUTREACH_HUB_URL or PYOUTREACH_SQUID_CRM_WORKSPACES, not both: with PyCustomerHub, connect Squid-CRM to it instead");
     }
     let client_secret = var("PYOUTREACH_CLIENT_SECRET");
     if client_secret.as_ref().is_some_and(|s| s.len() < 32) {

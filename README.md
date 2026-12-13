@@ -126,12 +126,16 @@ PyOutreach works on its own, keeping its own customers. It is also the journey e
 | [PyReverseETL](https://github.com/Mullassery/PyReverseETL) | Syncs audiences from your warehouse incrementally, or posts to a journey's address |
 | [PyConsent](https://github.com/Mullassery/PyConsent) | Consent records, applied by the same rules here as everywhere in the stack |
 | [PyDSR](https://github.com/Mullassery/PyDSR) | Data subject requests |
-| Squid-CRM | Calls PyOutreach directly, or through PyCustomerHub |
+| [Squid-CRM](https://github.com/Mullassery/Squid-CRM) | People and opportunities, through PyCustomerHub or with its own signed webhook |
+| [PyTagShield](https://github.com/Mullassery/PyTagShield) | Website and app events, after consent and minimization, for analytics and journeys |
+| [PyTagManager](https://github.com/Mullassery/PyTagManager) | Tag checks; its events reach PyOutreach through PyTagShield |
+| [PyPrivacyCore](https://github.com/Mullassery/PyPrivacyCore) | Validates PyOutreach's record of processing |
+| [OmniPilot](https://github.com/Mullassery/OmniPilot) | Checks on real devices that pushes arrive and taps are reported |
 
 ## Documentation
 
 - [docs/API.md](docs/API.md): every endpoint, the journey format, waits, best send times, triggers, the Studio, experiments and reports
-- [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md): PyCustomerHub, PyReverseETL, PyConsent, PyDSR, webhooks in and out, and delivery contracts
+- [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md): PyCustomerHub, Squid-CRM, PyReverseETL, PyTagShield, PyConsent, PyDSR, PyPrivacyCore, webhooks in and out, and delivery contracts
 - [docs/PUSH.md](docs/PUSH.md): web, Android and iOS push
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works, the guarantees it gives, and why
 - [docs/STATUS.md](docs/STATUS.md): checklist, test evidence and known limitations

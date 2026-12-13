@@ -730,13 +730,21 @@ impl Http {
         self.squid_raw(&body.to_string(), SQUID_SECRET).await
     }
     async fn squid_raw(&self, body: &str, secret: &str) -> (u16, Value) {
+        self.squid_headers(body, secret, "x-squid-crm-", &[]).await
+    }
+    /// Signed with `secret`, the signature under `prefix`, and more headers.
+    async fn squid_headers(&self, body: &str, secret: &str, prefix: &str, more: &[(&str, &str)]) -> (u16, Value) {
         use hmac::Mac;
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body.as_bytes());
         let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
-        let r = self.request("POST", "/v1/webhooks/squid-crm");
-        self.send(r.header("x-squid-signature", signature).body(body.to_string()))
-            .await
+        let mut r = self
+            .request("POST", "/v1/webhooks/squid-crm")
+            .header(format!("{prefix}signature"), signature);
+        for (k, v) in more {
+            r = r.header(*k, *v);
+        }
+        self.send(r.body(body.to_string())).await
     }
     async fn messages(&self, customer: &str) -> Vec<(String, Value)> {
         sqlx::query_as("SELECT status, detail FROM outbox_messages WHERE customer_id=$1 ORDER BY created_at")
@@ -947,6 +955,44 @@ async fn squid_crm_directly(pool: PgPool) {
         h.squid_raw(&genuine, "an-older-squid-secret").await.0,
         422,
         "signed, but not an envelope"
+    );
+
+    // Squid-CRM sends x-squid-crm-* and, for now, the older x-squid-* too.
+    let envelope = |kind: &str| {
+        let id = Uuid::new_v4();
+        let body = json!({"id": id, "type": kind, "event": kind, "schemaVersion": "1.0",
+            "workspaceId": SQUID_WORKSPACE, "occurredAt": now.to_rfc3339(), "data": {"id": "c"}});
+        (id.to_string(), body.to_string())
+    };
+    let (id, body) = envelope("company.created");
+    let workspace = SQUID_WORKSPACE.to_string();
+    let both = [
+        ("x-squid-crm-event-id", id.as_str()),
+        ("x-squid-crm-workspace-id", workspace.as_str()),
+        ("x-squid-event-id", id.as_str()),
+        ("x-squid-workspace-id", workspace.as_str()),
+    ];
+    assert_eq!(h.squid_headers(&body, SQUID_SECRET, "x-squid-crm-", &both).await.0, 200);
+    let (_, body) = envelope("company.created");
+    assert_eq!(
+        h.squid_headers(&body, SQUID_SECRET, "x-squid-", &[]).await.0,
+        200,
+        "the older header alone still works"
+    );
+    // The headers are not signed, so they must agree with the body.
+    let (_, body) = envelope("company.created");
+    let (status, reply) = h
+        .squid_headers(&body, SQUID_SECRET, "x-squid-crm-", &[("x-squid-crm-event-id", &id)])
+        .await;
+    assert_eq!(status, 422, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("event-id"), "{reply}");
+    let other = Uuid::new_v4().to_string();
+    let (_, body) = envelope("company.created");
+    assert_eq!(
+        h.squid_headers(&body, SQUID_SECRET, "x-squid-crm-", &[("x-squid-workspace-id", &other)])
+            .await
+            .0,
+        422
     );
 
     // Deleted there, erased here, and a late change does not bring them back.

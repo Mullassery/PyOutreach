@@ -56,7 +56,7 @@ class SquidTest(unittest.TestCase):
             {"id": key, "at": "2035-01-01T00:00:00.000Z"})["generateApiKeyToken"]["token"]
         cls.world = World()
         workspaces = {new["workspace"]["id"]: {"tenant_id": TENANT, "secrets": [SECRET]}}
-        cls.server = Server(cls.world, PYOUTREACH_HUB_URL="", PYOUTREACH_SQUID_WORKSPACES=json.dumps(workspaces))
+        cls.server = Server(cls.world, PYOUTREACH_HUB_URL="", PYOUTREACH_SQUID_CRM_WORKSPACES=json.dumps(workspaces))
         cls.addClassCleanup(cls.server.kill)
         cls.client = Client(f"http://127.0.0.1:{cls.server.port}", KEY)
 
