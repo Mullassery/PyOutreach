@@ -41,6 +41,15 @@ struct Http {
     w: World,
     base: String,
     http: reqwest::Client,
+    server: tokio::task::AbortHandle,
+}
+
+impl Drop for Http {
+    /// The server holds a clone of the test's pool: stop it with the test,
+    /// so the pool closes and sqlx can drop the database.
+    fn drop(&mut self) {
+        self.server.abort();
+    }
 }
 
 impl Http {
@@ -58,7 +67,7 @@ impl Http {
         let squid =
             json!({SQUID_WORKSPACE: {"tenant_id": w.tenant, "secrets": ["an-older-squid-secret", SQUID_SECRET]}});
         let app = App {
-            pool,
+            pool: w.pool.clone(),
             keys: Keys::parse(&keys.to_string()).unwrap(),
             hub_secret: Some(HUB_SECRET.into()),
             consent_secret: None,
@@ -76,11 +85,12 @@ impl Http {
                 e
             },
         };
-        let base = serve(router(app)).await;
+        let (base, server) = serve_until_dropped(router(app)).await;
         Http {
             w,
             base,
             http: reqwest::Client::new(),
+            server,
         }
     }
     async fn call(&self, key: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
@@ -127,10 +137,13 @@ fn tracking() -> Tracking {
 }
 
 async fn serve(r: Router) -> String {
+    serve_until_dropped(r).await.0
+}
+async fn serve_until_dropped(r: Router) -> (String, tokio::task::AbortHandle) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
-    base
+    let server = tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    (base, server.abort_handle())
 }
 
 fn simple(event: &str) -> Value {

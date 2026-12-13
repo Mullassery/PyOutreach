@@ -25,11 +25,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # One test at a time: when sqlx's test pools run side by side they can
-      # lose track of the connections they borrow from the shared pool, and
-      # then wait 30 s for one that never comes (failed setups, a stuck
-      # delivery under the fixed test clock).
-      - run: cargo test --locked -- --test-threads=1
+      # Tests run side by side: each uses a pool of its own (tests/support),
+      # not one lent by sqlx, so none can run another out of connections.
+      - run: cargo test --locked
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - run: pip install . git+https://github.com/Mullassery/PyConsent git+https://github.com/Mullassery/PyDSR 'pyprivacycore[yaml]'

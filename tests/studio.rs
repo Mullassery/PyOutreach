@@ -16,8 +16,9 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use support::*;
 
-fn studio(w: &World, actor: &'static str, approver: bool) -> Studio<'static> {
-    let w: &'static World = Box::leak(Box::new(w.clone()));
+// Borrowed, never leaked: a leaked World keeps its pool, and sqlx gets the
+// connections it lent that pool back only when the pool is dropped.
+fn studio<'a>(w: &'a World, actor: &'static str, approver: bool) -> Studio<'a> {
     Studio {
         pool: &w.pool,
         tenant: w.tenant,
@@ -26,7 +27,7 @@ fn studio(w: &World, actor: &'static str, approver: bool) -> Studio<'static> {
         approver,
     }
 }
-fn admin(w: &World) -> Studio<'static> {
+fn admin(w: &World) -> Studio<'_> {
     studio(w, "ops", true)
 }
 fn new(key: &str, starter: Option<&str>, design: Option<Value>) -> NewEmail {

@@ -13,6 +13,7 @@ use pyoutreach::outbox::{ChannelSender, ConsentSource, Decision, Message, Outbox
 use pyoutreach::runner::{ProfileSource, Runner, Scope};
 use pyoutreach::templates::{self, NewTemplate};
 use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -77,9 +78,21 @@ pub struct World {
 }
 
 impl World {
+    /// `pool` is the one `#[sqlx::test]` gives; only its database is used.
+    ///
+    /// sqlx 0.8 lends every test pool connections from one pool of 20 per
+    /// test binary, and gets some back only when nothing of the test is
+    /// still using them. Work cut off when a test ends (an HTTP server, a
+    /// worker task) can keep them, and after a few such tests the next one
+    /// cannot even create its database (`PoolTimedOut` in CI). A pool of the
+    /// test's own borrows nothing. It closes when the test drops its last
+    /// clone, so sqlx can still drop the database.
     pub fn new(pool: PgPool) -> Self {
+        let own = PgPoolOptions::new()
+            .max_connections(10)
+            .connect_lazy_with((*pool.connect_options()).clone());
         World {
-            pool,
+            pool: own,
             clock: Clock::default(),
             fake: Arc::default(),
             tenant: Uuid::new_v4(),
