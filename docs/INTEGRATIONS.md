@@ -84,7 +84,7 @@ pyreverseetl create-activation to_pyoutreach audiences webhook \
 pyreverseetl execute to_pyoutreach --idempotency-store sent.db --dlq-store dlq.db
 ```
 
-Run `execute` on a schedule. The idempotency store is what makes each run send only new changes. If it is lost, everything is sent again and nobody enters twice. For the first load of an existing audience, add `?seed=true` to the URL: members are recorded and no journey starts.
+Run `execute` on a schedule. The idempotency store makes each run send only new changes, but correctness does not depend on it: PyOutreach checks every row against the last change it recorded for that customer and audience. A repeat is ignored, an older row is stale and dropped (an old `entered` cannot undo a later `exited`), and only a newer row that changes membership starts or exits a journey. If the store is lost, everything is sent again and only real changes take effect. For the first load of an existing audience, add `?seed=true` to the URL: members are recorded and no journey starts.
 
 A row needs `audience_id` (or `?audience_id=`) and `profile_id` or `customer_id`. `kind` is `entered` or `exited`, and `created_at` orders changes. Other columns are ignored and not stored.
 
