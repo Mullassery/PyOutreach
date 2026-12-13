@@ -16,7 +16,7 @@ To work inside a sandbox, add `X-Sandbox: <id>` or `?sandbox=<id>` to any call.
 
 | | |
 |---|---|
-| `GET`, `POST /v1/journeys` | List, or create with `{"name", "graph"}` |
+| `GET`, `POST /v1/journeys` | List, or create with `{"name", "graph"}`. `?archived=true` lists the archived and archiving ones instead |
 | `GET /v1/journeys/:id` | One journey with its draft |
 | `PUT /v1/journeys/:id/draft` | `{"graph", "expected_revision"}`. 409 if someone else saved first |
 | `POST /v1/journeys/validate` | Check a graph without saving it |
@@ -136,8 +136,8 @@ Conditions are `{"all": [...]}`, `{"any": [...]}`, `{"not": ...}`, `{"in_audienc
 
 | | |
 |---|---|
-| `GET /v1/executions` | Filter by `journey_id`, `customer_id`, `status`, `limit` |
-| `GET /v1/executions/:id` | Every step with the values it compared, every message with its exact content and why it was not sent, every push device |
+| `GET /v1/executions` | Filter by `journey_id`, `customer_id`, `status`, `limit`. `archived=true` lists archived runs |
+| `GET /v1/executions/:id` | Every step with the values it compared, every message with its exact content and why it was not sent, every push device. An archived run has `archived_at` and its messages no content |
 | `POST /v1/executions/:id/:action` | `pause`, `resume`, `cancel` or `retry` |
 
 A message is `queued`, `sending`, `sent`, `suppressed` (consent, restriction or limit), `failed`, `expired`, `cancelled`, or `unknown`: the provider never answered, so it may or may not have arrived.
@@ -177,7 +177,8 @@ The `event_id` is a UUID, and sending it twice has no further effect. The reply'
 | `GET /v1/audiences`, `/:id` | Members, and the journeys that use each one |
 | `POST /v1/audiences/import` | JSON, or CSV with a `customer_id` column and the options in the query |
 | `POST /v1/audiences/:id/retire` | 409 if journeys use it, unless `force`. `cancel_executions` also stops them |
-| `POST /v1/audiences/:id/reactivate` | |
+| `POST /v1/audiences/:id/reactivate` | An archived audience gets its members back first |
+| `POST /v1/audiences/:id/archive`, `/restore` | Archiving retires it and sets its members aside; 409 while a published journey uses it. Restoring brings them back, still retired |
 
 Import options are `audience_id`, `name`, `mode` (`add` or `replace`), `dry_run`, `start_journeys` (off by default), `skip_invalid`, and `confirm_removals`, which is needed to remove more than half the members.
 
@@ -274,6 +275,28 @@ Reports take `goal`, `from`, `to` (90 days by default), `by` (up to three dimens
 | `DELETE /v1/sandboxes/:id` | |
 
 Nothing in a sandbox reaches a real customer or provider. Promotion needs a finished rehearsal of the exact version, and refuses to overwrite a live journey that changed since it was copied.
+
+## Archive
+
+Journeys can run for months, so history builds up. Archiving moves what is finished out of the working tables, where it slows nothing down, while keeping it readable and keeping every promise made to customers.
+
+| | |
+|---|---|
+| `POST /v1/journeys/:id/archive` | `{"running": "finish" or "cancel", "audiences": false}`. Stops entries at once. With `finish` the journey is `archiving` until the last person inside finishes, then `archived`; with `cancel` everyone inside stops now. `audiences` also archives audiences no other journey uses. A journey being archived cannot be edited or published |
+| `POST /v1/journeys/:id/restore` | Listed and editable again, and still stopped. Its finished runs stay archived |
+| `GET /v1/archive` | How much is archived, and what the policy would archive now |
+| `GET`, `PUT /v1/archive/policy` | `executions_after_days`, `journeys_after_days`, `audiences_after_days`, `events_after_days`. Leave one out and that kind is never archived automatically |
+
+A worker sweeps each tenant hourly, by the policy:
+
+- **Finished runs** older than `executions_after_days` (at least 30, and at least the longest contact limit window) move to the archive with their steps and messages. A run with a message still being sent, or still due to signal another journey, waits for the next sweep. Failed runs are archived too, so retry them first.
+- **Stopped journeys** not changed for `journeys_after_days` are archived once nobody is in them.
+- **Retired audiences** not changed for `audiences_after_days`, and used by no published journey, are archived.
+- **Events** older than `events_after_days` (at least 7) keep their id, so a repeat is still recognised, but lose their data. An event is kept whole while any run of that customer that started after it is still going, because conditions can look back at it.
+
+Archived history still counts everywhere it matters. Re-entry rules (`once`, cooldowns) and entry keys see archived runs, so archiving never lets someone in twice. Opens, clicks and unsubscribes reported months later still reach the right message and journey, and links in old emails keep working. Reports read analytics, which archiving does not touch. Access requests include the archive, erasure and merges reach it, and undoing a load removes archived entries from reports.
+
+Archived messages keep their status, template and variant, not their rendered content. Archived runs cannot be paused, retried or cancelled.
 
 ## Contact limits
 

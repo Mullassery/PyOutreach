@@ -548,6 +548,10 @@ impl Intake {
                 "UPDATE executions SET customer_id=$3, lease_token=NULL, lease_until=NULL,
                  entry_key=CASE WHEN entry_key LIKE 'api:%' THEN entry_key || ':merged:' || $2 ELSE entry_key END
                  WHERE tenant_id=$1 AND customer_id=$2",
+                "UPDATE archived_executions SET customer_id=$3,
+                 entry_key=CASE WHEN entry_key LIKE 'api:%' THEN entry_key || ':merged:' || $2 ELSE entry_key END
+                 WHERE tenant_id=$1 AND customer_id=$2",
+                "UPDATE archived_messages SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE event_subscriptions SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE event_inbox SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE outbox_messages SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
@@ -693,6 +697,8 @@ impl Intake {
         for sql in [
             "DELETE FROM event_inbox WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM audience_members WHERE tenant_id=$1 AND customer_id=$2",
+            "DELETE FROM archived_executions WHERE tenant_id=$1 AND customer_id=$2",
+            "DELETE FROM archived_audience_members WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM devices WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM analytics_events WHERE tenant_id=$1 AND (customer_id=$2 OR (customer_id IS NULL AND anonymous_id=$2))",
             "DELETE FROM analytics_identities WHERE tenant_id=$1 AND customer_id=$2",
@@ -746,7 +752,11 @@ pub(crate) async fn last_seq(tx: &mut Tx<'_>, tenant: Uuid, customer: &str) -> R
 async fn enter(tx: &mut Tx<'_>, now: DateTime<Utc>, tenant: Uuid, c: Candidate<'_>) -> Result<Entry> {
     let journey_id = c.journey_id;
     let existing: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM executions WHERE journey_id=$1 AND customer_id=$2 AND entry_key=$3")
+        // Archived runs count: an event repeated months later is still a repeat.
+        sqlx::query_scalar(
+            "SELECT id FROM executions WHERE journey_id=$1 AND customer_id=$2 AND entry_key=$3
+             UNION ALL SELECT id FROM archived_executions WHERE journey_id=$1 AND customer_id=$2 AND entry_key=$3 LIMIT 1",
+        )
             .bind(journey_id)
             .bind(c.customer)
             .bind(c.entry_key)
@@ -771,8 +781,9 @@ async fn enter(tx: &mut Tx<'_>, now: DateTime<Utc>, tenant: Uuid, c: Candidate<'
     }
 
     let (total, active, last_left): (i64, i64, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE finished_at IS NULL), max(finished_at)
-         FROM executions WHERE journey_id=$1 AND customer_id=$2 AND instance_key=$3",
+        "SELECT count(*), count(*) FILTER (WHERE finished_at IS NULL), max(finished_at) FROM (
+            SELECT finished_at FROM executions WHERE journey_id=$1 AND customer_id=$2 AND instance_key=$3
+            UNION ALL SELECT finished_at FROM archived_executions WHERE journey_id=$1 AND customer_id=$2 AND instance_key=$3) x",
     )
     .bind(journey_id)
     .bind(c.customer)

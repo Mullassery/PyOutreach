@@ -32,7 +32,7 @@ use crate::sandbox::{self, Promote, TestCustomer};
 use crate::squid::{self, Workspaces};
 use crate::templates::{self, NewTemplate, Preview};
 use crate::tracking::{self, Kind, Tracking};
-use crate::{audiences, audit, consent, customers, esp, privacy, push, Error};
+use crate::{archive, audiences, audit, consent, customers, esp, privacy, push, Error};
 
 #[derive(Clone)]
 pub struct App {
@@ -117,6 +117,10 @@ pub fn router(app: App) -> Router {
         .route("/v1/journeys/:id/draft", put(save_draft))
         .route("/v1/journeys/:id/publish", post(publish))
         .route("/v1/journeys/:id/unpublish", post(unpublish))
+        .route("/v1/journeys/:id/archive", post(archive_journey))
+        .route("/v1/journeys/:id/restore", post(restore_journey))
+        .route("/v1/archive", get(archive_overview))
+        .route("/v1/archive/policy", get(get_archive_policy).put(save_archive_policy))
         .route("/v1/journeys/:id/duplicate", post(duplicate))
         .route("/v1/journeys/:id/versions", get(versions))
         .route("/v1/journeys/:id/trigger", post(trigger))
@@ -142,6 +146,8 @@ pub fn router(app: App) -> Router {
         .route("/v1/audiences/:id", get(get_audience).patch(rename_audience))
         .route("/v1/audiences/:id/retire", post(retire_audience))
         .route("/v1/audiences/:id/reactivate", post(reactivate_audience))
+        .route("/v1/audiences/:id/archive", post(archive_audience))
+        .route("/v1/audiences/:id/restore", post(restore_audience))
         .route("/v1/settings", get(get_settings).put(save_settings))
         .route("/v1/event-contracts", get(list_contracts))
         .route("/v1/event-contracts/:type", put(save_contract).delete(delete_contract))
@@ -247,8 +253,59 @@ struct Name {
     name: String,
 }
 
-async fn list_journeys(State(app): State<App>, c: Caller) -> Result<Response, Error> {
-    Ok(Json(app.journeys(&c).list().await?).into_response())
+#[derive(Deserialize)]
+struct JourneyList {
+    #[serde(default)]
+    archived: bool,
+}
+async fn list_journeys(State(app): State<App>, c: Caller, Query(q): Query<JourneyList>) -> Result<Response, Error> {
+    Ok(Json(app.journeys(&c).list_some(q.archived).await?).into_response())
+}
+
+// ---- Archive ----
+
+async fn archive_journey(
+    State(app): State<App>,
+    c: Caller,
+    Path(id): Path<Uuid>,
+    body: Option<Json<archive::ArchiveJourney>>,
+) -> Reply<archive::JourneyArchive> {
+    let how = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(
+        archive::archive_journey(&app.pool, c.tenant_id, id, &how, &c.name, c.clock().now()).await?,
+    ))
+}
+async fn restore_journey(State(app): State<App>, c: Caller, Path(id): Path<Uuid>) -> Result<Response, Error> {
+    archive::restore_journey(&app.pool, c.tenant_id, id, &c.name, c.clock().now()).await?;
+    Ok(Json(app.journeys(&c).get(id).await?).into_response())
+}
+async fn archive_audience(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Reply<Value> {
+    Ok(Json(
+        archive::archive_audience(&app.pool, c.tenant_id, &id, &c.name, c.clock().now()).await?,
+    ))
+}
+async fn restore_audience(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Reply<Value> {
+    Ok(Json(
+        archive::restore_audience(&app.pool, c.tenant_id, &id, &c.name, c.clock().now()).await?,
+    ))
+}
+async fn get_archive_policy(State(app): State<App>, c: Caller) -> Reply<archive::Policy> {
+    Ok(Json(archive::policy(&app.pool, c.tenant_id).await?))
+}
+async fn save_archive_policy(
+    State(app): State<App>,
+    c: Caller,
+    Json(b): Json<archive::Policy>,
+) -> Reply<archive::Policy> {
+    Ok(Json(
+        archive::save_policy(&app.pool, c.tenant_id, &b, &c.name, c.clock().now()).await?,
+    ))
+}
+/// What is archived so far, and what the policy would archive now.
+async fn archive_overview(State(app): State<App>, c: Caller) -> Reply<Value> {
+    let mut out = archive::preview(&app.pool, c.tenant_id, c.clock().now()).await?;
+    out["sizes"] = archive::sizes(&app.pool, c.tenant_id).await?;
+    Ok(Json(out))
 }
 async fn create_journey(State(app): State<App>, c: Caller, Json(b): Json<NewJourney>) -> Result<Response, Error> {
     let j = app.journeys(&c).create(&b.name, &b.graph).await?;
@@ -1015,7 +1072,8 @@ fn escape(s: &str) -> String {
 
 /// Who the link was sent to.
 async fn link_owner(app: &App, message: Uuid) -> Result<(Uuid, String), Error> {
-    sqlx::query_as("SELECT tenant_id, customer_id FROM outbox_messages WHERE id=$1 AND channel='email'")
+    // Archived messages too: an unsubscribe link must keep working.
+    sqlx::query_as("SELECT tenant_id, customer_id FROM all_messages WHERE id=$1 AND channel='email'")
         .bind(message)
         .fetch_optional(&app.pool)
         .await?

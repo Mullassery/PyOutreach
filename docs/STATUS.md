@@ -37,14 +37,17 @@
 - One email provider per tenant.
 - PyConsent records cannot permit SMS, push or WhatsApp, because its taxonomy has no purpose for them. PyCustomerHub must.
 - `transactional` is trusted: nothing checks that such a message really is.
-- Event data, rendered messages and executions are kept until the person is erased. There is no automatic retention period yet.
+- Archiving is off until a tenant sets an archive policy. Then finished runs move to the archive without their rendered content, and old event data is cleared, but archived runs, their message status and event ids are kept until the person is erased. There is no deletion by age.
+- Archiving moves at most 500 runs per tenant per batch and 50 tenants per hourly sweep. A first sweep over years of history takes several hours to catch up.
 - A template loop over a very long list is not limited. Only admins can save templates.
 - Scheduled journeys for `everyone` reach only the customers kept in PyOutreach. With PyCustomerHub, schedule an audience.
 - Waiting for `delivered` needs the provider's delivery reports sent in as events. Opens are counted from an image, which mail scanners and privacy features load too, so opens and clicks run high.
 - A webhook step calls one address per step and keeps up to 64 KB of its answer. There is no rate limit per address.
 - A journey's own address has no rate limit of its own. Keep it secret, and make a new one if it leaks.
 - Erasing a person removes them from past reports too.
-- Best send times learn by hour of the day only, not by weekday, and from opens and clicks, which mail apps and scanners can blur. Everyone's pattern is worked out at most hourly per time zone, per server.
+- Best send times learn by hour, for weekdays and weekends apart, not for each day of the week. Weekend is Saturday and Sunday everywhere. They learn from opens and clicks, which mail apps and scanners can blur; scanner opens are left out only when they come within two minutes of sending or the provider marks them. Everyone's pattern is worked out at most hourly per time zone, per server.
+- A backfill records history for analytics only. To replay late events into journeys that are still waiting, send them to `POST /v1/events`; a journey that already decided does not change its mind. A backfill of 100,000 rows takes minutes, row by row.
+- Asking whether an earlier message was opened looks at the last message that step sent in this run. A step that sends again in a loop is asked about its latest message.
 - An adaptive experiment shifts people between variants, so its report's confidence intervals are a guide, not a test. It steers by opens or clicks, not conversions.
 - The Studio is tested in a desktop browser. On a phone the canvas works but is cramped. It is in English only.
 - An email variant with its own content can only be edited in the code view.

@@ -103,24 +103,37 @@ function triggerText(t) {
   }
 }
 
+let showArchived = false;
+
+function journeyState(j) {
+  if (j.archived_at) return h("span", { class: "tag draft" }, "Archived " + when(j.archived_at));
+  if (j.archive_requested_at) return h("span", { class: "tag draft" }, "Archiving: waiting for people to finish");
+  return j.published_version ? h("span", { class: "tag published" }, "Live, version " + j.published_version) : h("span", { class: "tag draft" }, "Draft");
+}
+
 async function journeysPage() {
-  const list = await api("GET", "/v1/journeys");
+  const list = await api("GET", "/v1/journeys" + (showArchived ? "?archived=true" : ""));
   list.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
   main().replaceChildren(...kids(
     h("div", { class: "bar" },
-      h("h1", { class: "grow", style: "margin:0" }, "Journeys"),
+      h("h1", { class: "grow", style: "margin:0" }, showArchived ? "Archived journeys" : "Journeys"),
+      h("button", { onclick: () => { showArchived = !showArchived; journeysPage(); } }, showArchived ? "Back to journeys" : "Archived"),
       h("a", { class: "button", href: "#/reports/journeys" }, "Reports"),
-      h("button", { class: "primary", onclick: newJourney }, "New journey")),
+      showArchived ? null : h("button", { class: "primary", onclick: newJourney }, "New journey")),
     list.length
       ? h("table", { class: "list" },
         h("tr", {}, ["Name", "Starts", "State", "Changed", ""].map((t) => h("th", {}, t))),
         list.map((j) => h("tr", {},
           h("td", {}, h("a", { href: "#/journey/" + j.id }, j.name)),
           h("td", {}, triggerText(j.draft && j.draft.trigger)),
-          h("td", {}, j.published_version ? h("span", { class: "tag published" }, "Live, version " + j.published_version) : h("span", { class: "tag draft" }, "Draft")),
+          h("td", {}, journeyState(j)),
           h("td", {}, when(j.updated_at)),
-          h("td", {}, h("button", { class: "small", onclick: () => duplicateJourney(j) }, "Duplicate")))))
-      : h("div", { class: "card" }, h("p", {}, "No journeys yet. Make one from a starting point, then publish it when it checks out."))
+          h("td", {}, showArchived
+            ? h("button", { class: "small", onclick: () => restoreJourney(j.id) }, "Restore")
+            : h("button", { class: "small", onclick: () => duplicateJourney(j) }, "Duplicate")))))
+      : h("div", { class: "card" }, h("p", {}, showArchived
+        ? "Nothing archived. Archiving a journey keeps its history and reports, and takes it out of this list."
+        : "No journeys yet. Make one from a starting point, then publish it when it checks out."))
   ));
 }
 
@@ -333,7 +346,10 @@ function drawJHead() {
     J.viewing ? null : h("button", { onclick: () => check(false) }, "Check"),
     J.viewing ? null : h("button", { onclick: saveJourney, disabled: !J.dirty }, "Save"),
     J.viewing ? null : h("button", { class: "primary", onclick: publishJourney }, live ? "Publish changes" : "Publish"),
-    live ? h("button", { class: "danger", onclick: unpublishJourney }, "Stop") : null
+    live ? h("button", { class: "danger", onclick: unpublishJourney }, "Stop") : null,
+    J.journey && J.journey.archive_requested_at
+      ? h("button", { onclick: () => restoreJourney(J.id) }, "Restore")
+      : h("button", { class: "danger", onclick: archiveJourney }, "Archive")
   ));
 }
 
@@ -970,6 +986,23 @@ async function publishJourney() {
   J.journey = await api("GET", "/v1/journeys/" + J.id);
   J.versions = null;
   drawJHead();
+}
+
+async function archiveJourney() {
+  const cancel = confirm("Archive this journey. No one new enters, and it leaves the list once everyone inside has finished.\n\nOK: stop everyone inside now.\nCancel: let them finish first.");
+  const audiences = confirm("Also archive the audiences only this journey uses? Their members are kept aside and come back if you restore them.");
+  const r = await attempt(() => api("POST", "/v1/journeys/" + J.id + "/archive", { running: cancel ? "cancel" : "finish", audiences }),
+    "Archiving");
+  if (!r) return;
+  toast(r.state === "archived" ? "Archived" : r.still_in_it + " people still inside; it is archived once they finish");
+  J.journey = await api("GET", "/v1/journeys/" + J.id);
+  drawJHead();
+}
+
+async function restoreJourney(id) {
+  const j = await attempt(() => api("POST", "/v1/journeys/" + id + "/restore"), "Restored; publish it when you want it live again");
+  if (!j) return;
+  if (J.id === id) { J.journey = j; drawJHead(); } else journeysPage();
 }
 
 async function unpublishJourney() {

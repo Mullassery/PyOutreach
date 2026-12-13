@@ -386,6 +386,8 @@ async fn find(pool: &PgPool, tenant: Uuid, task: &Task) -> Result<Found> {
 
 const HELD_IN: &[&str] = &[
     "executions",
+    "archived_executions",
+    "archived_audience_members",
     "event_inbox",
     "audience_members",
     "devices",
@@ -427,6 +429,13 @@ async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
         ("journeys", "SELECT jsonb_build_object('journey', j.name, 'version', e.version, 'status', e.status, 'started_at', e.created_at,
             'finished_at', e.finished_at, 'event', e.event, 'variables', e.vars) v
             FROM executions e JOIN journeys j ON j.id=e.journey_id WHERE e.tenant_id=$1 AND e.customer_id=ANY($2) ORDER BY e.created_at"),
+        ("archived_journeys", "SELECT jsonb_build_object('journey', j.name, 'version', e.version, 'status', e.status, 'started_at', e.created_at,
+            'finished_at', e.finished_at, 'event', e.event, 'variables', e.vars) v
+            FROM archived_executions e JOIN journeys j ON j.id=e.journey_id WHERE e.tenant_id=$1 AND e.customer_id=ANY($2) ORDER BY e.created_at"),
+        // Archived messages keep no content.
+        ("archived_messages", "SELECT jsonb_build_object('channel', channel, 'purpose', purpose, 'template', template,
+            'status', status, 'created_at', created_at, 'finished_at', finished_at) v
+            FROM archived_messages WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),
         ("messages", "SELECT jsonb_build_object('channel', channel, 'purpose', purpose, 'template', template, 'content', rendered,
             'status', status, 'created_at', created_at, 'finished_at', finished_at) v
             FROM outbox_messages WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),
@@ -435,7 +444,9 @@ async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
         ("unprocessed", "SELECT jsonb_build_object('kind', kind, 'payload', payload, 'received_at', created_at) v
             FROM quarantine WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),
         ("audiences", "SELECT jsonb_build_object('audience', a.name, 'member', m.is_member, 'changed_at', m.changed_at) v
-            FROM audience_members m JOIN audiences a USING (tenant_id, audience_id) WHERE m.tenant_id=$1 AND m.customer_id=ANY($2)"),
+            FROM audience_members m JOIN audiences a USING (tenant_id, audience_id) WHERE m.tenant_id=$1 AND m.customer_id=ANY($2)
+            UNION ALL SELECT jsonb_build_object('audience', a.name, 'member', m.is_member, 'changed_at', m.changed_at, 'archived', true)
+            FROM archived_audience_members m JOIN audiences a USING (tenant_id, audience_id) WHERE m.tenant_id=$1 AND m.customer_id=ANY($2)"),
         // Device tokens are keys for sending to the device, so they stay out.
         ("devices", "SELECT jsonb_build_object('platform', platform, 'registered_at', created_at, 'last_seen_at', last_seen_at) v
             FROM devices WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),

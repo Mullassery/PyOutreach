@@ -45,6 +45,13 @@ finished journeys            quarantine             webhook steps   restrictions
 | Canvas positions live in the draft as `layout` | One document to save and version; the runner ignores it |
 | Best send time blends a customer's hours with everyone's | Most customers have a handful of opens. Their own pattern takes over as it grows |
 | Adaptive experiments use Thompson sampling with a floor | It moves people to the likely winner smoothly, and the floor keeps every variant learning. Assignments are stored so nobody switches |
+| Weekdays and weekends are learned apart, leaning on every day | Many people read at different hours at the weekend. Splitting the data halves it, so a kind of day with little data falls back on the every-day pattern |
+| Late events count only inside a stated window | By default an event counts only if it arrived in time, so a decision never depends on when a worker ran. `late_minutes` waits a known time longer instead of changing past decisions |
+| Reports stay computed on read; late data needs no rebuild | There is nothing to backfill into: a late event is in every report the moment it is stored. A freshness report says how far behind data runs, and the overview stops calling still-filling days unusual |
+| Finished history moves to archive tables in the same database | Months-long journeys pile up runs that are never read again. Moving them keeps the working tables small without a second store to run. Every check that must see the past (re-entry, entry keys, late opens, unsubscribe links, privacy) reads both |
+| Archiving a journey lets people finish by default | Stopping someone half way through a sequence is a decision, not housekeeping. `cancel` is there when it is wanted |
+| Old events lose their data but keep their id | The id is what recognises a repeat delivery months later. The data is only needed while a run that might look back at it is going |
+| Backfill never touches journeys | A history load that started journeys would message people about the past. Only `POST /v1/events` moves journeys, and triggers can refuse old events with `max_event_age_hours` |
 
 Dittofeed, Adobe Journey Optimizer, Braze Canvas, Iterable, Customer.io, Laudspeaker and Novu were studied for concepts. No code was taken from any of them.
 

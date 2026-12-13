@@ -585,7 +585,14 @@ impl Intake {
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;
-        if ids.is_empty() {
+        // Runs of the load already archived are finished; their entries go too.
+        let archived: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM archived_executions WHERE tenant_id=$1 AND batch_id=$2")
+                .bind(tenant)
+                .bind(batch)
+                .fetch_all(&mut *tx)
+                .await?;
+        if ids.is_empty() && archived.is_empty() {
             // A backfill starts nothing: its analytics rows alone make a batch.
             let loaded: bool =
                 sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM analytics_events WHERE tenant_id=$1 AND batch_id=$2)")
@@ -621,10 +628,12 @@ impl Intake {
                 .bind(&ids)
                 .fetch_one(&mut *tx)
                 .await?;
+        let ids: Vec<Uuid> = ids.into_iter().chain(archived).collect();
         // The load's own events and entries never really happened. What was
         // sent because of it did, so messages stay.
         sqlx::query(
-            "DELETE FROM analytics_events WHERE tenant_id=$1 AND (batch_id=$2 OR (execution_id=ANY($3) AND event_name LIKE 'journey.%'))",
+            "DELETE FROM analytics_events WHERE tenant_id=$1 AND (batch_id=$2 OR (execution_id=ANY($3) AND event_name LIKE 'journey.%')
+                OR (event_name='journey.finished' AND properties->>'execution_id' = ANY($3::text[])))",
         )
         .bind(tenant)
         .bind(batch)

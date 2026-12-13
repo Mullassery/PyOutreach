@@ -69,6 +69,10 @@ pub struct Inspection {
     pub steps: Vec<StepRow>,
     pub messages: Vec<MessageRow>,
     pub push: Vec<crate::push::Delivery>,
+    /// Set for a finished run moved to the archive. Its messages keep no
+    /// content, and it cannot be retried.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,6 +81,9 @@ pub struct Filter {
     pub customer_id: Option<String>,
     pub status: Option<String>,
     pub limit: Option<i64>,
+    /// Archived runs instead of those in the working tables.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,9 +98,20 @@ const COLS: &str =
     "id, journey_id, version, customer_id, entry_source, instance_key, batch_id, status, current_node, deadline, vars,
     event, attempts, last_error, exit_reason, created_at, updated_at, finished_at";
 
+/// An archived run in the shape of a working one.
+const ARCHIVED_COLS: &str =
+    "id, journey_id, version, customer_id, entry_source, instance_key, batch_id, status, current_node,
+    NULL::timestamptz AS deadline, vars, event, 0 AS attempts, NULL::text AS last_error, exit_reason, created_at,
+    archived_at AS updated_at, finished_at";
+
 pub async fn list(pool: &PgPool, tenant: Uuid, f: &Filter) -> Result<Vec<Execution>> {
+    let (cols, table) = if f.archived {
+        (ARCHIVED_COLS, "archived_executions")
+    } else {
+        (COLS, "executions")
+    };
     Ok(sqlx::query_as(&format!(
-        "SELECT {COLS} FROM executions WHERE tenant_id=$1 AND ($2::uuid IS NULL OR journey_id=$2)
+        "SELECT {cols} FROM {table} WHERE tenant_id=$1 AND ($2::uuid IS NULL OR journey_id=$2)
            AND ($3::text IS NULL OR customer_id=$3) AND ($4::text IS NULL OR status=$4)
          ORDER BY created_at DESC, id LIMIT $5"
     ))
@@ -107,13 +125,17 @@ pub async fn list(pool: &PgPool, tenant: Uuid, f: &Filter) -> Result<Vec<Executi
 }
 
 pub async fn inspect(pool: &PgPool, tenant: Uuid, id: Uuid) -> Result<Inspection> {
-    let execution: Execution = sqlx::query_as(&format!("SELECT {COLS} FROM executions WHERE tenant_id=$1 AND id=$2"))
-        .bind(tenant)
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or(Error::NotFound("execution"))?;
+    let execution: Option<Execution> =
+        sqlx::query_as(&format!("SELECT {COLS} FROM executions WHERE tenant_id=$1 AND id=$2"))
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(execution) = execution else {
+        return inspect_archived(pool, tenant, id).await;
+    };
     Ok(Inspection {
+        archived_at: None,
         execution,
         waiting_for_events: sqlx::query_scalar(
             "SELECT event_type FROM event_subscriptions WHERE execution_id=$1 ORDER BY event_type",
@@ -140,6 +162,49 @@ pub async fn inspect(pool: &PgPool, tenant: Uuid, id: Uuid) -> Result<Inspection
 
 /// Clearing the lease is what stops a worker that is mid-step: its commit
 /// checks the token and is discarded.
+async fn inspect_archived(pool: &PgPool, tenant: Uuid, id: Uuid) -> Result<Inspection> {
+    let found: Option<(Value, DateTime<Utc>)> =
+        sqlx::query_as("SELECT steps, archived_at FROM archived_executions WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let (steps, archived_at) = found.ok_or(Error::NotFound("execution"))?;
+    let execution = sqlx::query_as(&format!("SELECT {ARCHIVED_COLS} FROM archived_executions WHERE id=$1"))
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    let steps = steps
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| StepRow {
+            step_no: s["step_no"].as_i64().unwrap_or_default() as i32,
+            phase: s["phase"].as_str().unwrap_or_default().into(),
+            node_id: s["node_id"].as_str().unwrap_or_default().into(),
+            node_kind: s["node_kind"].as_str().unwrap_or_default().into(),
+            detail: s["detail"].clone(),
+            created_at: serde_json::from_value(s["at"].clone()).unwrap_or(archived_at),
+        })
+        .collect();
+    Ok(Inspection {
+        execution,
+        waiting_for_events: vec![],
+        steps,
+        messages: sqlx::query_as(
+            "SELECT id, node_id, channel, purpose, template, template_version, NULL::jsonb AS rendered, status,
+                CASE WHEN reason IS NULL THEN NULL ELSE jsonb_build_object('reason', reason) END AS detail,
+                NULL::text AS provider_ref, 0 AS attempts, created_at, finished_at
+             FROM archived_messages WHERE execution_id=$1 ORDER BY created_at",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?,
+        push: vec![],
+        archived_at: Some(archived_at),
+    })
+}
+
 pub async fn control(
     pool: &PgPool,
     tenant: Uuid,

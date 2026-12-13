@@ -196,7 +196,16 @@ class Client:
         return self.request("POST", f"/v1/audiences/{_q(audience_id)}/retire", body)
 
     def reactivate_audience(self, audience_id: str) -> Json:
+        """Back in use. An archived audience gets its members back first."""
         return self.request("POST", f"/v1/audiences/{_q(audience_id)}/reactivate")
+
+    def archive_audience(self, audience_id: str) -> Json:
+        """Retire it and set its members aside. Refused while a published journey uses it."""
+        return self.request("POST", f"/v1/audiences/{_q(audience_id)}/archive")
+
+    def restore_audience(self, audience_id: str) -> Json:
+        """Bring the members back. It stays retired until reactivated."""
+        return self.request("POST", f"/v1/audiences/{_q(audience_id)}/restore")
 
     def set_event_contract(self, event_type: str, fields: Iterable[Mapping[str, Json]]) -> None:
         """Say what an event must look like; anything else is quarantined."""
@@ -242,8 +251,9 @@ class Client:
 
     # ---- Journeys ----
 
-    def journeys(self) -> Json:
-        return self.request("GET", "/v1/journeys")
+    def journeys(self, *, archived: bool = False) -> Json:
+        """Journeys in use, or with ``archived`` those archived or being archived."""
+        return self.request("GET", "/v1/journeys", query={"archived": "true" if archived else None})
 
     def create_journey(self, name: str, graph: Mapping[str, Json]) -> Json:
         return self.request("POST", "/v1/journeys", {"name": name, "graph": graph})
@@ -261,6 +271,48 @@ class Client:
 
     def unpublish(self, journey_id: str) -> Json:
         return self.request("POST", f"/v1/journeys/{_q(journey_id)}/unpublish")
+
+    def archive_journey(self, journey_id: str, *, running: str = "finish", audiences: bool = False) -> Json:
+        """Stop entries and archive it once nobody is in it.
+
+        ``running`` is ``finish`` (people inside carry on) or ``cancel``. With
+        ``audiences``, audiences no other journey uses are archived too. The
+        answer's ``state`` is ``archiving`` or ``archived``.
+        """
+        body = {"running": running, "audiences": audiences}
+        return self.request("POST", f"/v1/journeys/{_q(journey_id)}/archive", body)
+
+    def restore_journey(self, journey_id: str) -> Json:
+        """Listed and editable again, still stopped. Its history stays archived."""
+        return self.request("POST", f"/v1/journeys/{_q(journey_id)}/restore")
+
+    def archive(self) -> Json:
+        """What is archived so far, and what the policy would archive now."""
+        return self.request("GET", "/v1/archive")
+
+    def archive_policy(self) -> Json:
+        return self.request("GET", "/v1/archive/policy")
+
+    def set_archive_policy(
+        self,
+        *,
+        executions_after_days: Optional[int] = None,
+        journeys_after_days: Optional[int] = None,
+        audiences_after_days: Optional[int] = None,
+        events_after_days: Optional[int] = None,
+    ) -> Json:
+        """What the hourly sweep archives, by age in days. ``None`` means never."""
+        body = {
+            k: v
+            for k, v in {
+                "executions_after_days": executions_after_days,
+                "journeys_after_days": journeys_after_days,
+                "audiences_after_days": audiences_after_days,
+                "events_after_days": events_after_days,
+            }.items()
+            if v is not None
+        }
+        return self.request("PUT", "/v1/archive/policy", body)
 
     def trigger(
         self, journey_id: str, customer_id: str, entry_key: str, variables: Optional[Mapping[str, Json]] = None
@@ -296,8 +348,11 @@ class Client:
         customer_id: Optional[str] = None,
         status: Optional[str] = None,
         limit: int = 100,
+        archived: bool = False,
     ) -> Json:
-        query = {"journey_id": journey_id, "customer_id": customer_id, "status": status, "limit": limit}
+        """With ``archived``, finished runs moved to the archive."""
+        query = {"journey_id": journey_id, "customer_id": customer_id, "status": status, "limit": limit,
+                 "archived": "true" if archived else None}
         return self.request("GET", "/v1/executions", query=query)
 
     def execution(self, execution_id: str) -> Json:

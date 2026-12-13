@@ -188,11 +188,11 @@ fn attribute(tag: &str, name: &str) -> Option<(usize, usize)> {
 }
 
 /// Raises `email.clicked` and the like, which journeys can wait for and
-/// analytics counts. Returns false if the message no longer exists.
+/// analytics counts. Archived messages count too. Returns false if the
+/// message no longer exists.
 pub async fn record(intake: &Intake, kind: Kind, message: Uuid, to: &str) -> Result<bool> {
     let found: Option<(Uuid, String, String, Uuid)> = sqlx::query_as(
-        "SELECT o.tenant_id, o.customer_id, o.node_id, e.journey_id FROM outbox_messages o JOIN executions e ON e.id=o.execution_id
-         WHERE o.id=$1 AND o.channel='email'",
+        "SELECT tenant_id, customer_id, node_id, journey_id FROM all_messages WHERE id=$1 AND channel='email'",
     )
     .bind(message)
     .fetch_optional(&intake.pool)

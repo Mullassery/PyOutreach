@@ -237,6 +237,34 @@ class PackageTest(unittest.TestCase):
         late = self.client.report("freshness")
         self.assertEqual(late["window_days"], 30)
 
+    def test_archiving(self):
+        old = self.client.create_journey("old campaign", two_step("old.campaign"))
+        self.client.publish(old["id"])
+        done = self.client.archive_journey(old["id"], running="cancel")
+        self.assertEqual(done["state"], "archived")
+        self.assertNotIn(old["id"], [j["id"] for j in self.client.journeys()])
+        self.assertIn(old["id"], [j["id"] for j in self.client.journeys(archived=True)])
+        with self.assertRaises(OutreachError) as e:
+            self.client.publish(old["id"])
+        self.assertEqual(e.exception.status, 409)
+        back = self.client.restore_journey(old["id"])
+        self.assertIsNone(back["archived_at"])
+        with self.assertRaises(OutreachError) as e:
+            self.client.set_archive_policy(executions_after_days=5)
+        self.assertEqual(e.exception.status, 422)
+        policy = self.client.set_archive_policy(executions_after_days=90, events_after_days=30)
+        self.assertEqual(policy["executions_after_days"], 90)
+        self.assertEqual(self.client.archive_policy()["events_after_days"], 30)
+        overview = self.client.archive()
+        self.assertIn("archived_executions", overview["sizes"])
+        self.assertEqual(self.client.executions(archived=True), [])
+        self.client.import_audience("shelved", ["s1", "s2"])
+        self.assertEqual(self.client.archive_audience("shelved")["members_moved"], 2)
+        self.client.restore_audience("shelved")
+        listed = next(a for a in self.client.audiences() if a["audience_id"] == "shelved")
+        self.assertEqual(listed["members"], 2)
+        self.client.reactivate_audience("shelved")
+
     def test_sandbox_to_live(self):
         box = self.client.create_sandbox("rehearsal")["id"]
         staged = self.client.in_sandbox(box)

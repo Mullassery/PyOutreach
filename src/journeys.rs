@@ -20,6 +20,10 @@ pub struct Journey {
     pub published_version: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Being archived: takes nobody new, and is archived once nobody is in it.
+    pub archive_requested_at: Option<DateTime<Utc>>,
+    /// Hidden from the list and read-only until restored. See `archive`.
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -32,7 +36,8 @@ pub struct Version {
     pub published_at: DateTime<Utc>,
 }
 
-const COLS: &str = "id, name, draft, draft_revision, published_version, created_at, updated_at";
+const COLS: &str =
+    "id, name, draft, draft_revision, published_version, created_at, updated_at, archive_requested_at, archived_at";
 
 pub struct Journeys<'a> {
     pub pool: &'a PgPool,
@@ -76,13 +81,27 @@ impl Journeys<'_> {
         .map_err(name_taken)
     }
 
+    /// Journeys in use, or with `archived` only the archived ones and those
+    /// being archived.
+    pub async fn list_some(&self, archived: bool) -> Result<Vec<Journey>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {COLS} FROM journeys WHERE tenant_id=$1 AND (archive_requested_at IS NOT NULL) = $2 ORDER BY name"
+        ))
+        .bind(self.tenant)
+        .bind(archived)
+        .fetch_all(self.pool)
+        .await?)
+    }
+
     pub async fn list(&self) -> Result<Vec<Journey>> {
-        Ok(
-            sqlx::query_as(&format!("SELECT {COLS} FROM journeys WHERE tenant_id=$1 ORDER BY name"))
-                .bind(self.tenant)
-                .fetch_all(self.pool)
-                .await?,
-        )
+        self.list_some(false).await
+    }
+
+    fn refuse_archived(j: &Journey) -> Result<()> {
+        if j.archive_requested_at.is_some() {
+            return Err(Error::Conflict("this journey is archived; restore it first".into()));
+        }
+        Ok(())
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Journey> {
@@ -96,9 +115,10 @@ impl Journeys<'_> {
 
     /// `expected_revision` stops two editors silently overwriting each other.
     pub async fn save_draft(&self, id: Uuid, draft: &Value, expected_revision: i32) -> Result<Journey> {
+        Self::refuse_archived(&self.get(id).await?)?;
         let saved = sqlx::query_as(&format!(
             "UPDATE journeys SET draft=$3, draft_revision=draft_revision+1, updated_at=$5
-             WHERE tenant_id=$1 AND id=$2 AND draft_revision=$4 RETURNING {COLS}"
+             WHERE tenant_id=$1 AND id=$2 AND draft_revision=$4 AND archive_requested_at IS NULL RETURNING {COLS}"
         ))
         .bind(self.tenant)
         .bind(id)
@@ -124,6 +144,7 @@ impl Journeys<'_> {
     }
 
     pub async fn publish(&self, id: Uuid) -> Result<Version> {
+        Self::refuse_archived(&self.get(id).await?)?;
         if crate::quality::settings(self.pool, self.tenant).await?.require_sandbox {
             return Err(Error::Conflict(
                 "live journeys must be rehearsed here: copy this one to a sandbox and promote it".into(),
@@ -315,12 +336,19 @@ impl Journeys<'_> {
         .bind(template_versions)
         .fetch_one(&mut **tx)
         .await?;
-        sqlx::query("UPDATE journeys SET published_version=$2, updated_at=$3 WHERE id=$1")
-            .bind(id)
-            .bind(version.version)
-            .bind(self.now)
-            .execute(&mut **tx)
-            .await?;
+        // An archive that started meanwhile wins: nothing goes live.
+        let live = sqlx::query(
+            "UPDATE journeys SET published_version=$2, updated_at=$3 WHERE id=$1 AND archive_requested_at IS NULL",
+        )
+        .bind(id)
+        .bind(version.version)
+        .bind(self.now)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if live == 0 {
+            return Err(Error::Conflict("this journey is archived; restore it first".into()));
+        }
         crate::schedules::publish(tx, self.tenant, id, version.version, &graph, self.now).await?;
         let detail = json!({"version": version.version});
         audit(

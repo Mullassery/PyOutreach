@@ -27,6 +27,8 @@ pub struct Audience {
     pub name: String,
     pub origin: String,
     pub retired_at: Option<DateTime<Utc>>,
+    /// Its members are set aside until it is restored. See `archive`.
+    pub archived_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub members: i64,
     /// Published journeys that start from it or test for it.
@@ -42,8 +44,10 @@ pub struct JourneyRef {
 
 pub async fn list(pool: &PgPool, tenant: Uuid) -> Result<Vec<Audience>> {
     let mut audiences: Vec<Audience> = sqlx::query_as(
-        "SELECT a.audience_id, a.name, a.origin, a.retired_at, a.created_at,
-            (SELECT count(*) FROM audience_members m WHERE m.tenant_id=a.tenant_id AND m.audience_id=a.audience_id AND m.is_member) AS members
+        "SELECT a.audience_id, a.name, a.origin, a.retired_at, a.archived_at, a.created_at,
+            (SELECT count(*) FROM audience_members m WHERE m.tenant_id=a.tenant_id AND m.audience_id=a.audience_id AND m.is_member)
+            + (SELECT count(*) FROM archived_audience_members m WHERE m.tenant_id=a.tenant_id AND m.audience_id=a.audience_id
+                AND m.is_member) AS members
          FROM audiences a WHERE a.tenant_id=$1 ORDER BY a.name, a.audience_id",
     )
     .bind(tenant)
@@ -211,8 +215,10 @@ pub async fn retire(
     Ok(result)
 }
 
+/// An archived audience gets its members back first.
 pub async fn reactivate(pool: &PgPool, tenant: Uuid, id: &str, actor: &str, now: DateTime<Utc>) -> Result<Audience> {
     let mut tx = pool.begin().await?;
+    crate::archive::restore_members(&mut tx, tenant, id).await?;
     sqlx::query("UPDATE audiences SET retired_at=NULL WHERE tenant_id=$1 AND audience_id=$2")
         .bind(tenant)
         .bind(id)

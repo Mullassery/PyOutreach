@@ -146,7 +146,7 @@ pub async fn seen(
                   AND NOT EXISTS (SELECT 1 FROM analytics s WHERE s.tenant_id=a.tenant_id AND s.person=a.person
                       AND s.message_id=a.message_id AND s.event_name='message.sent'
                       AND extract(epoch FROM a.occurred_at - s.occurred_at) < $5)))
-         FROM outbox_messages o
+         FROM all_messages o
          WHERE o.tenant_id=$1 AND o.template=$2 AND o.status='sent' AND o.variant IS NOT NULL
            AND COALESCE(o.finished_at, o.created_at) <= $4
          GROUP BY 1",

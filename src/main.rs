@@ -217,6 +217,17 @@ async fn main() -> anyhow::Result<()> {
                 async move { Ok(quality::purge(&db, chrono::Utc::now()).await? as usize) }
             },
         )));
+        let db = pool.clone();
+        tasks.push(tokio::spawn(poll_loop(
+            "archive",
+            i64::MAX,
+            hourly,
+            stopped.clone(),
+            move |_| {
+                let db = db.clone();
+                async move { Ok(pyoutreach::archive::sweep_all(&db, chrono::Utc::now(), 50).await? as usize) }
+            },
+        )));
     }
     if let Some(keys) = keys {
         let app_pool = pool.clone();

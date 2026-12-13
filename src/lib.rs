@@ -8,6 +8,8 @@
 //!   customer's best hour to be sent to.
 //! * `quality`: checks on incoming data, quarantine, undoing a bad load.
 //! * `audiences`: import, retirement and reuse of audiences.
+//! * `archive`: moving finished journeys, their history and old audiences
+//!   out of the working tables, by hand or by each tenant's policy.
 //! * `sandbox`: rehearsing journeys and promoting them to live.
 //! * `outbox`, `quiet`, `templates`, `push`: the only path by which a message leaves.
 //! * `consent`, `canonical`: PyConsent's ledger and its shared rules.
@@ -22,6 +24,7 @@
 
 pub mod analytics;
 pub mod api;
+pub mod archive;
 pub mod audiences;
 pub mod auth;
 pub mod canonical;
