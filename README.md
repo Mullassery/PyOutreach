@@ -65,7 +65,7 @@ uv tool install pyoutreach        # only the server command, in its own environm
 
 The package holds the `pyoutreach` server and a typed Python client with no dependencies. Wheels need no Rust: Linux and macOS on x86 and ARM, and Windows on x86, for Python 3.9 or later.
 
-Until the first release reaches PyPI, install from the repository, which builds with Rust:
+To run unreleased changes from `main`, install from the repository, which builds with Rust:
 
 ```bash
 pip install git+https://github.com/Mullassery/PyOutreach
