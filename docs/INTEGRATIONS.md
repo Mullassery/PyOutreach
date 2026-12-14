@@ -9,13 +9,13 @@ Squid-CRM ─► PyCustomerHub ─► PyReverseETL ─────────�
     └── signed webhook, when there is no PyCustomerHub ────┘
 ```
 
-PyCustomerHub owns profiles, identity, events, audiences and consent decisions. PyOutreach owns journeys. A `customer_id` here is a PyCustomerHub profile id, or, without PyCustomerHub, the id PyOutreach was given (a Squid-CRM person id when Squid-CRM sends people directly).
+PyCustomerHub owns profiles, identity, events, audiences and consent decisions. PyOutreach owns journeys. Audiences travel PyCustomerHub → PyReverseETL → PyOutreach ([below](#pyreverseetl)); PyOutreach reads profiles and consent back from PyCustomerHub when it sends, and PyCustomerHub's signed webhook brings events, merges and erasures. A `customer_id` here is a PyCustomerHub profile id, or, without PyCustomerHub, the id PyOutreach was given (a Squid-CRM person id when Squid-CRM sends people directly).
 
 | Repository | How it connects | Tested by |
 |---|---|---|
-| PyCustomerHub | Profiles and consent decisions read on demand; its signed webhook sends events, audience changes, merges and erasures | `tests/integration/test_pycustomerhub.py`, against the real API and worker |
+| PyCustomerHub | Profiles and consent decisions read on demand; its signed webhook sends events, merges and erasures (and audience changes, which repeat PyReverseETL's) | `tests/integration/test_pycustomerhub.py`, against the real API and worker |
 | Squid-CRM | Through PyCustomerHub, or directly with its signed webhook | `tests/integration/test_squid_crm.py`, against the real `squid-crm-server` |
-| PyReverseETL | Incremental audience changes, or a journey's own address | `tests/integration/test_pyreverseetl.py`, running the real command |
+| PyReverseETL | PyCustomerHub's audience changes, incrementally; or a journey's own address | `tests/integration/test_pyreverseetl.py`, running the real command |
 | PyTagShield | Its webhook destination, for website and app events | `tests/integration/test_pytagshield.py`, against the real `pytagshield-server` |
 | PyTagManager | Through PyTagShield; no direct link | |
 | PyConsent | Signed `consent-event.v1` changes; the same `evaluate` rules | `tests/integration/test_privacy.py`, with the real package |
