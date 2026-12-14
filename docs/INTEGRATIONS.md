@@ -13,7 +13,7 @@ PyCustomerHub owns profiles, identity, events, audiences and consent decisions. 
 
 | Repository | How it connects | Tested by |
 |---|---|---|
-| PyCustomerHub | Profiles and consent decisions read on demand; its signed webhook sends events, merges and erasures (and audience changes, which repeat PyReverseETL's) | `tests/integration/test_pycustomerhub.py`, against the real API and worker |
+| PyCustomerHub | Profiles and consent decisions read on demand; its signed webhook sends events, merges and erasures. Its audience changes come through PyReverseETL | `tests/integration/test_pycustomerhub.py`, against the real API and worker |
 | Squid-CRM | Through PyCustomerHub, or directly with its signed webhook | `tests/integration/test_squid_crm.py`, against the real `squid-crm-server` |
 | PyReverseETL | PyCustomerHub's audience changes, incrementally; or a journey's own address | `tests/integration/test_pyreverseetl.py`, running the real command |
 | PyTagShield | Its webhook destination, for website and app events | `tests/integration/test_pytagshield.py`, against the real `pytagshield-server` |
@@ -46,7 +46,7 @@ x-pch-signature: sha256=<hex HMAC-SHA256 of "<delivery>.<timestamp>.<body>">
 | `type` | Other fields |
 |---|---|
 | `event.resolved` | `tenant_id`, `profile_id`, `event: {event_id, event_type, timestamp, data}` |
-| `audience.entered`, `audience.exited` | `tenant_id`, `profile_id`, `audience_id`, `occurred_at` |
+| `audience.entered`, `audience.exited` | `tenant_id`, `profile_id`, `audience_id`, `occurred_at`. Only from PyCustomerHub before migration 0025, which sends audiences through PyReverseETL instead; still accepted |
 | `profile.merged` | `tenant_id`, `profile_id` (survivor), `merged_profile_id` |
 | `profile.erased` | `tenant_id`, `profile_id` |
 
