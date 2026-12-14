@@ -140,12 +140,21 @@ Build the same journey on the canvas at `/studio`, or through the Python client 
 
 ### How it fits
 
-PyOutreach works on its own, keeping its own customers. It is also the journey engine of the [Mullassery MarTech stack](https://github.com/Mullassery/Mullassery):
+PyOutreach works on its own, keeping its own customers. It is also the journey engine of the [Mullassery MarTech stack](https://github.com/Mullassery/Mullassery), where audiences reach it from the CDP through PyReverseETL:
+
+```
+PyCustomerHub ──audience changes──▶ PyReverseETL ──signed webhook, retries, DLQ, replay──▶ PyOutreach
+      ▲                                                                                       │
+      └──────────────── profile and consent lookups (read on demand, never copied) ──────────┘
+```
+
+PyCustomerHub knows who the customer is; PyOutreach decides what happens next. Real-time events, merges and erasures come from PyCustomerHub directly, in its signed webhook.
+
 
 | | |
 |---|---|
 | [PyCustomerHub](https://github.com/Mullassery/PyCustomerHub) | Optional. Profiles, identity, events, audiences and consent decisions. When it is set, profiles are read from it, never copied |
-| [PyReverseETL](https://github.com/Mullassery/PyReverseETL) | Syncs audiences from your warehouse incrementally, or posts to a journey's address |
+| [PyReverseETL](https://github.com/Mullassery/PyReverseETL) | Carries PyCustomerHub's audience changes here incrementally, with retries and replay. Also syncs warehouse audiences, or posts to a journey's address |
 | [PyConsent](https://github.com/Mullassery/PyConsent) | Consent records, applied by the same rules here as everywhere in the stack |
 | [PyDSR](https://github.com/Mullassery/PyDSR) | Data subject requests |
 | [Squid-CRM](https://github.com/Mullassery/Squid-CRM) | People and opportunities, through PyCustomerHub or with its own signed webhook |
