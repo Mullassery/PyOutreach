@@ -17,11 +17,7 @@ use uuid::Uuid;
 use crate::outbox::{Message, SendError};
 use crate::templates::{render_link, Data, Rendered};
 use crate::tracking::Tracking;
-use crate::{audit, Error, Result};
-
-/// Config may only name variables with this prefix, so it can never be used
-/// to read the server's other secrets.
-pub const SECRET_PREFIX: &str = "PYOUTREACH_SECRET_";
+use crate::{audit, secrets, Error, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -31,7 +27,8 @@ pub struct Config {
     pub from: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
-    /// Environment variable holding the API key or SMTP password.
+    /// Environment variable holding the API key or SMTP password. It must be
+    /// assigned to the tenant, see [`secrets`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_env: Option<String>,
     /// Where the address is in the profile.
@@ -96,7 +93,7 @@ pub enum Tls {
 }
 
 impl Config {
-    fn check(&self) -> Result<(), String> {
+    fn check(&self, tenant: Uuid) -> Result<(), String> {
         for address in [Some(&self.from), self.reply_to.as_ref()].into_iter().flatten() {
             address
                 .parse::<Mailbox>()
@@ -119,15 +116,15 @@ impl Config {
             Provider::Smtp { username: None, .. } => return Ok(()),
             _ => {}
         }
-        self.secret().map(|_| ())
+        self.secret(tenant).map(|_| ())
     }
 
-    fn secret(&self) -> Result<String, String> {
+    fn secret(&self, tenant: Uuid) -> Result<String, String> {
         let name = self.secret_env.as_deref().ok_or("secret_env is required")?;
-        if !name.starts_with(SECRET_PREFIX) {
-            return Err(format!("secret_env must start with {SECRET_PREFIX}"));
-        }
-        std::env::var(name).map_err(|_| format!("the environment variable {name} is not set on the server"))
+        let name = name
+            .strip_prefix(secrets::PREFIX)
+            .ok_or_else(|| format!("secret_env must start with {}", secrets::PREFIX))?;
+        secrets::read(tenant, name)
     }
 }
 
@@ -149,7 +146,7 @@ pub async fn get(pool: &PgPool, tenant: Uuid) -> Result<Option<Saved>> {
 }
 
 pub async fn save(pool: &PgPool, tenant: Uuid, config: &Config, actor: &str, now: DateTime<Utc>) -> Result<Saved> {
-    config.check().map_err(Error::Invalid)?;
+    config.check(tenant).map_err(Error::Invalid)?;
     let mut tx = pool.begin().await?;
     let saved = sqlx::query_as(
         "INSERT INTO email_providers VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id) DO UPDATE SET config=$2, updated_by=$3, updated_at=$4
@@ -296,7 +293,7 @@ impl Email {
         unsubscribe: Option<String>,
     ) -> Result<Option<String>, SendError> {
         // Fixable by the operator, so worth retrying rather than losing.
-        let secret = config.secret().map_err(SendError::NotAccepted)?;
+        let secret = config.secret(m.tenant_id).map_err(SendError::NotAccepted)?;
         let from: Mailbox = c
             .from
             .as_ref()
@@ -486,7 +483,10 @@ async fn smtp(
     .port(port)
     .timeout(Some(Duration::from_secs(15)));
     if let Some(u) = username {
-        server = server.credentials(Credentials::new(u.into(), config.secret().map_err(unavailable)?));
+        server = server.credentials(Credentials::new(
+            u.into(),
+            config.secret(m.tenant_id).map_err(unavailable)?,
+        ));
     }
     match server.build().send(mail).await {
         Ok(_) => Ok(Some(m.id.to_string())),

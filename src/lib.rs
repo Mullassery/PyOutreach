@@ -47,6 +47,7 @@ pub mod quiet;
 pub mod runner;
 pub mod sandbox;
 pub mod schedules;
+pub mod secrets;
 pub mod sendtime;
 pub mod squid;
 pub mod studio;

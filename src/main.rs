@@ -46,7 +46,9 @@ Settings (environment variables):
   PYOUTREACH_DELIVERY_URL          Where messages without their own provider are posted
   PYOUTREACH_DELIVERY_TOKEN        Bearer token for that address
   PYOUTREACH_DELIVERY_DEDUPLICATES Set to 1 if it honours Idempotency-Key
-  PYOUTREACH_SECRET_<NAME>         Keys that an email provider's settings can refer to
+  PYOUTREACH_SECRET_<NAME>         Keys that an email provider's settings or a webhook step can refer to
+  PYOUTREACH_TENANT_SECRETS        JSON: {\"<tenant id>\": [\"<NAME>\"]}, which tenant may use each of those.
+                                   Required when there are any
   PYOUTREACH_CLIENT_SECRET         Turns on push; at least 32 random characters
   PYOUTREACH_PUBLIC_URL            Address customers can reach this server at, for one-click unsubscribe
                                    and, if an email provider asks for it, counting clicks and opens
@@ -100,6 +102,11 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    if api || worker {
+        for name in pyoutreach::secrets::check().map_err(anyhow::Error::msg)? {
+            tracing::warn!("PYOUTREACH_SECRET_{name} is not assigned to any tenant in PYOUTREACH_TENANT_SECRETS");
+        }
+    }
     let hub_url = var("PYOUTREACH_HUB_URL");
     // The older name, from before Squid-CRM's rename, still works.
     let squid_var = ["PYOUTREACH_SQUID_CRM_WORKSPACES", "PYOUTREACH_SQUID_WORKSPACES"]

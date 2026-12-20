@@ -809,7 +809,7 @@ function stepPanel(n, read) {
       field("Method", jselect(n, "method", [["POST", "POST"], ["PUT", "PUT"], ["PATCH", "PATCH"]], { fallback: "POST" })),
       field("Headers (JSON)", jin(n, "headers", "text", { json: true, code: true })),
       field("Body (JSON)", jin(n, "body", "text", { json: true, code: true }), "Without one, the customer id, event and variables are sent"),
-      field("Sign with secret", jin(n, "signing_secret", "line", { placeholder: "CRM" }), "Uses PYOUTREACH_SECRET_<NAME> on the server"),
+      field("Sign with secret", jin(n, "signing_secret", "line", { placeholder: "CRM" }), "Uses PYOUTREACH_SECRET_<NAME> on the server, if it is assigned to you"),
       field("Keep the answer as", jin(n, "save_as", "line", { placeholder: "crm" }), "Then vars.crm in later steps")); break;
     case "exit": own.push(field("Reason", jin(n, "reason", "line", { keepEmpty: true }))); break;
   }

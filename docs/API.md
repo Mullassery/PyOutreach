@@ -118,7 +118,7 @@ A condition step can ask what became of a message an earlier step of the same ru
 
 #### Calling another system
 
-`url`, header values and strings in `body` may use Liquid, with `customer`, `event`, `vars` and `journey`. Without a `body`, the customer id, event and variables are sent. Each call carries `Idempotency-Key: <execution>:<step>`, the same on a retry. With `signing_secret: "CRM"`, the body is signed with `PYOUTREACH_SECRET_CRM` in `X-PyOutreach-Signature: t=<unix time>,v1=<hex HMAC-SHA256 of "t.body">`.
+`url`, header values and strings in `body` may use Liquid, with `customer`, `event`, `vars` and `journey`. Without a `body`, the customer id, event and variables are sent. Each call carries `Idempotency-Key: <execution>:<step>`, the same on a retry. With `signing_secret: "CRM"`, the body is signed with `PYOUTREACH_SECRET_CRM` in `X-PyOutreach-Signature: t=<unix time>,v1=<hex HMAC-SHA256 of "t.body">`. The name must be assigned to the tenant in `PYOUTREACH_TENANT_SECRETS`.
 
 A JSON answer of up to 64 KB is kept in `vars.<save_as>`, for conditions and templates after it. Timeouts (15 seconds), 408, 429 and 5xx are retried with backoff; other answers, and running out of retries, take `on_failure`, or fail the run without it. Only public addresses are called, unless `PYOUTREACH_PRIVATE_WEBHOOKS=1`. A customer with an `all` or `third_party_sharing` restriction is not sent, and takes `on_failure` (or `next`).
 
@@ -190,6 +190,13 @@ Import options are `audience_id`, `name`, `mode` (`add` or `replace`), `dry_run`
 | `PUT /v1/templates/:key` | `{"channel", "subject", "body", "text", "link"}`. Saves a new version |
 | `POST /v1/templates/preview` | `{"template", "profile", "event", "vars"}` |
 | `GET`, `PUT`, `DELETE /v1/email-provider` | `{"provider", "from", "secret_env", "unsubscribe_url", ...}` |
+
+`secret_env` and `signing_secret` name environment variables called `PYOUTREACH_SECRET_<NAME>`. The operator says which tenant may use each, on the API and the workers alike, and the server does not start without it when there are any:
+
+```sh
+PYOUTREACH_SECRET_MAIL=...
+PYOUTREACH_TENANT_SECRETS='{"<tenant id>": ["MAIL"]}'
+```
 
 Publishing a journey fixes the template versions it uses. Editing a template later affects only the next publish.
 

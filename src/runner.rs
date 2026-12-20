@@ -1246,11 +1246,19 @@ impl Runner {
             }
         }
         if let Some(name) = signing_secret {
-            let Some(secret) = std::env::var(format!("PYOUTREACH_SECRET_{name}"))
-                .ok()
-                .filter(|s| !s.is_empty())
-            else {
-                return Ok(Called::Refused(format!("PYOUTREACH_SECRET_{name} is not set")));
+            // A sandbox uses the secrets of the tenant it belongs to.
+            let owner: Option<Uuid> = match self.scope.sandbox() {
+                Some(id) => {
+                    sqlx::query_scalar("SELECT tenant_id FROM sandboxes WHERE id=$1")
+                        .bind(id)
+                        .fetch_optional(&self.pool)
+                        .await?
+                }
+                None => None,
+            };
+            let secret = match crate::secrets::read(owner.unwrap_or(claim.tenant_id), name) {
+                Ok(s) => s,
+                Err(e) => return Ok(Called::Refused(e)),
             };
             use hmac::Mac;
             let at = self.clock.now().timestamp();
