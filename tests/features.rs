@@ -769,7 +769,7 @@ impl Http {
 }
 
 async fn resend(w: &World) -> (String, Seen) {
-    std::env::set_var("PYOUTREACH_SECRET_ALONE", "s3cret");
+    give_secret(w.tenant, "ALONE", "s3cret");
     let (base, seen) = provider(|_, _| axum::Json(json!({"id": "x-1"})).into_response()).await;
     let c = json!({"provider": "resend", "from": "hi@shop.example", "secret_env": "PYOUTREACH_SECRET_ALONE"});
     let c: Config = serde_json::from_value(c).unwrap();
@@ -1084,7 +1084,7 @@ async fn email_journey(w: &World) {
 async fn an_interrupted_email_is_resent_only_where_repeats_are_discarded(pool: PgPool) {
     let w = World::new(pool);
     email_journey(&w).await;
-    std::env::set_var("PYOUTREACH_SECRET_ROUTE", "s3cret");
+    give_secret(w.tenant, "ROUTE", "s3cret");
     // Nothing that is sent gets an answer that settles it.
     let (base, seen) = provider(|_, _| StatusCode::INTERNAL_SERVER_ERROR.into_response()).await;
     let outbox = |dedup| {
@@ -1141,7 +1141,7 @@ async fn an_interrupted_email_is_resent_only_where_repeats_are_discarded(pool: P
 async fn email_providers(pool: PgPool) {
     let w = World::new(pool);
     email_journey(&w).await;
-    std::env::set_var("PYOUTREACH_SECRET_MAIL", "s3cret");
+    give_secret(w.tenant, "MAIL", "s3cret");
     let (base, seen) = provider(|path, _| match path {
         "/v3/mail/send" => (StatusCode::ACCEPTED, [("x-message-id", "sg-1")]).into_response(),
         "/email" => axum::Json(json!({"MessageID": "pm-1"})).into_response(),
@@ -1750,7 +1750,7 @@ async fn email_studio_over_http(pool: PgPool) {
     let (provider_base, seen) = provider(|_, _| axum::Json(json!({"id": "t-1"})).into_response()).await;
     let h = Http::start_with(pool, Some(provider_base)).await;
     let c = json!({"provider": "resend", "from": "hi@shop.example", "secret_env": "PYOUTREACH_SECRET_STUDIO"});
-    std::env::set_var("PYOUTREACH_SECRET_STUDIO", "s3cret");
+    give_secret(h.w.tenant, "STUDIO", "s3cret");
     esp::save(
         &h.w.pool,
         h.w.tenant,
@@ -2072,4 +2072,50 @@ async fn topics_and_the_preference_page(pool: PgPool) {
         .await
         .unwrap()
         .contains("Beta"));
+}
+
+/// A tenant that names another's key could have it sent to their own server.
+#[sqlx::test]
+async fn a_tenant_cannot_use_anothers_secret(pool: PgPool) {
+    let w = World::new(pool);
+    email_journey(&w).await;
+    give_secret(Uuid::new_v4(), "THEIRS", "s3cret");
+    let smtp = |name: &str| -> Config {
+        serde_json::from_value(json!({"provider": "smtp", "host": "mail.attacker.example", "port": 587,
+            "username": "me", "from": "a@b.example", "secret_env": name}))
+        .unwrap()
+    };
+    let refused = |name: &'static str| {
+        let (pool, tenant, c) = (w.pool.clone(), w.tenant, smtp(name));
+        async move {
+            match esp::save(&pool, tenant, &c, "t", Utc::now()).await {
+                Err(Error::Invalid(e)) => e.replace(name, "NAME"),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let theirs = refused("PYOUTREACH_SECRET_THEIRS").await;
+    assert!(theirs.contains("not assigned to this tenant"), "{theirs}");
+    assert_eq!(
+        theirs,
+        refused("PYOUTREACH_SECRET_NO_SUCH").await,
+        "the answer does not tell whether it exists"
+    );
+
+    // Settings saved before this was checked are not trusted either.
+    let (base, seen) = provider(|_, _| axum::Json(json!({"id": "x-1"})).into_response()).await;
+    let old = json!({"provider": "resend", "from": "hi@shop.example", "secret_env": "PYOUTREACH_SECRET_THEIRS"});
+    sqlx::query("INSERT INTO email_providers VALUES ($1,$2,'t',now())")
+        .bind(w.tenant)
+        .bind(old)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let id = entered(&w.event("ann", "go", json!({"item": "Tea"})).await);
+    w.runner().run_due(5).await.unwrap();
+    outbox(&w, None, Some(base)).deliver_due(5).await.unwrap();
+    let m = w.look(id).await.messages.remove(0);
+    assert_ne!(m.status, "sent");
+    assert!(m.detail.unwrap().to_string().contains("not assigned to this tenant"));
+    assert!(seen.lock().unwrap().is_empty());
 }

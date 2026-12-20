@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{Datelike, Duration, Utc};
 use pyoutreach::intake::Entry;
+use pyoutreach::runner::Scope;
 use pyoutreach::schedules;
 use pyoutreach::Error;
 use serde_json::{json, Value};
@@ -262,8 +263,8 @@ async fn other_system(status: u16, answer: Value) -> (String, Arc<Mutex<Vec<(axu
 #[sqlx::test]
 async fn a_webhook_step_calls_out_and_keeps_the_answer(pool: PgPool) {
     std::env::set_var("PYOUTREACH_PRIVATE_WEBHOOKS", "1");
-    std::env::set_var("PYOUTREACH_SECRET_CRM", "s3cret");
     let w = World::new(pool);
+    give_secret(w.tenant, "CRM", "s3cret");
     *w.fake.profile.lock().unwrap() = json!({"first_name": "Ann"});
     let (url, seen) = other_system(200, json!({"score": 7})).await;
     let graph = on(
@@ -292,6 +293,51 @@ async fn a_webhook_step_calls_out_and_keeps_the_answer(pool: PgPool) {
         .unwrap()
         .starts_with(&id.to_string()));
     assert!(headers["x-pyoutreach-signature"].to_str().unwrap().contains(",v1="));
+}
+
+#[sqlx::test]
+async fn a_webhook_is_not_signed_with_anothers_secret(pool: PgPool) {
+    std::env::set_var("PYOUTREACH_PRIVATE_WEBHOOKS", "1");
+    let w = World::new(pool);
+    give_secret(uuid::Uuid::new_v4(), "NOT_OURS", "s3cret");
+    let (url, seen) = other_system(200, json!({})).await;
+    let graph = on(
+        "go",
+        "call",
+        json!([{"id": "call", "kind": "webhook", "url": url, "signing_secret": "NOT_OURS", "next": "end"}, end()]),
+    );
+    w.publish("j", graph).await;
+    let id = entered(&w.event("ann", "go", json!({})).await);
+    w.settle().await;
+    let e = w.look(id).await.execution;
+    assert_eq!(e.status, "failed");
+    assert!(e.last_error.unwrap_or_default().contains("not assigned to this tenant"));
+    assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+#[sqlx::test]
+async fn a_sandbox_signs_with_its_own_tenants_secret(pool: PgPool) {
+    std::env::set_var("PYOUTREACH_PRIVATE_WEBHOOKS", "1");
+    let mut w = World::new(pool);
+    give_secret(w.tenant, "REHEARSED", "s3cret");
+    let s = pyoutreach::sandbox::create(&w.pool, w.tenant, "plan", "t")
+        .await
+        .unwrap();
+    w.tenant = s.id;
+    let (url, seen) = other_system(200, json!({})).await;
+    let graph = on(
+        "go",
+        "call",
+        json!([{"id": "call", "kind": "webhook", "url": url, "signing_secret": "REHEARSED", "next": "end"}, end()]),
+    );
+    w.publish("j", graph).await;
+    entered(&w.event("ann", "go", json!({})).await);
+    let mut runner = w.runner();
+    runner.scope = Scope::Sandbox(s.id);
+    runner.run_due(5).await.unwrap();
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.contains_key("x-pyoutreach-signature"));
 }
 
 #[sqlx::test]

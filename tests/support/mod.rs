@@ -248,3 +248,16 @@ pub fn msg(id: &str, channel: &str, next: &str) -> Value {
 pub fn end() -> Value {
     json!({"id": "end", "kind": "end"})
 }
+
+/// Sets `PYOUTREACH_SECRET_<name>` and assigns it to the tenant. The tests of
+/// a file share one environment, so assignments are added, never replaced.
+#[allow(dead_code)]
+pub fn give_secret(tenant: uuid::Uuid, name: &str, value: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = std::env::var("PYOUTREACH_TENANT_SECRETS").unwrap_or_else(|_| "{}".into());
+    let mut all: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_str(&raw).unwrap();
+    all.entry(tenant.to_string()).or_default().push(name.into());
+    std::env::set_var(format!("PYOUTREACH_SECRET_{name}"), value);
+    std::env::set_var("PYOUTREACH_TENANT_SECRETS", serde_json::to_string(&all).unwrap());
+}
