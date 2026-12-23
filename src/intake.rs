@@ -6,7 +6,7 @@
 //! gap where an event lands while an execution is starting to wait for it,
 //! and it makes entry rules and contact limits exact.
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -430,7 +430,9 @@ impl Intake {
     /// One audience change from any route: PyReverseETL's incremental sync or
     /// PyCustomerHub directly. Only a real transition starts a journey, so
     /// full refreshes, retries and both routes at once are all harmless.
-    pub async fn audience_change(&self, tenant: Uuid, change: AudienceChange) -> Result<AudienceOutcome> {
+    pub async fn audience_change(&self, tenant: Uuid, mut change: AudienceChange) -> Result<AudienceOutcome> {
+        // Postgres keeps microseconds: a finer time would never equal the stored one.
+        change.occurred_at = change.occurred_at.trunc_subsecs(6);
         check_id("profile_id", &change.customer_id)?;
         check_id("audience_id", &change.audience_id)?;
         let (mut tx, customer) = lock_known(&self.pool, tenant, &change.customer_id).await?;

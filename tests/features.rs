@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
 use pyoutreach::api::{router, App};
 use pyoutreach::auth::Keys;
 use pyoutreach::customers::Standalone;
@@ -2482,7 +2482,10 @@ async fn a_merge_does_not_enter_someone_twice(pool: PgPool) {
     h.w.publish("j", audience_journey("7")).await;
     let path = "/v1/sources/pyreverseetl/audience-changes";
     let row = |who: &str, kind: &str, at: DateTime<Utc>| json!({"audience_id": "7", "profile_id": who, "kind": kind, "created_at": at});
-    let start = Utc::now() - Duration::minutes(9);
+    // Finer than Postgres keeps, as clocks on Linux are.
+    let start = (Utc::now() - Duration::minutes(9))
+        .with_nanosecond(123_456_789)
+        .unwrap();
     for (old, new, exit_first) in [("old-1", "new-1", true), ("old-2", "new-2", false)] {
         assert_eq!(
             h.call(INGEST, "POST", path, row(old, "entered", start)).await.1["result"],
