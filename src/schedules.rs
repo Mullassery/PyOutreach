@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool};
 use uuid::Uuid;
 
 use crate::clock::Clock;
@@ -156,87 +156,124 @@ pub async fn run_due(pool: &PgPool, clock: &Clock, scope: Scope, limit: i64) -> 
     };
     let mut started = 0;
     for (journey, tenant, next, run, cursor, raw) in due {
-        let graph = stored_graph(raw)?;
-        let Trigger::Schedule { audience_id, .. } = &graph.trigger else {
-            continue;
-        };
-        let (run, cursor) = match run {
-            Some(r) => (r, cursor.unwrap_or_default()),
-            None => (next.unwrap_or(now), String::new()),
-        };
-        let customers: Vec<String> = match audience_id {
-            Some(a) => sqlx::query_scalar(
-                "SELECT customer_id FROM audience_members WHERE tenant_id=$1 AND audience_id=$2 AND is_member AND customer_id > $3
-                 ORDER BY customer_id LIMIT $4",
-            )
-            .bind(tenant)
-            .bind(a)
-            .bind(&cursor)
-            .bind(PAGE)
-            .fetch_all(&mut *tx)
-            .await?,
-            None => sqlx::query_scalar(
-                "SELECT customer_id FROM customers WHERE tenant_id=$1 AND NOT archived AND customer_id > $2
-                 ORDER BY customer_id LIMIT $3",
-            )
-            .bind(tenant)
-            .bind(&cursor)
-            .bind(PAGE)
-            .fetch_all(&mut *tx)
-            .await?,
-        };
-        let mut reached = cursor;
-        let mut entered = 0i64;
-        let mut stopped = false;
-        let vars = json!({"schedule": {"run_at": run}});
-        for customer in &customers {
-            let key = format!("schedule:{}", run.to_rfc3339());
-            match intake
-                .start(tenant, journey, customer, "schedule", &key, None, vars.clone())
-                .await
-            {
-                Ok(Entry::Entered { .. }) => entered += 1,
-                Ok(_) | Err(Error::Erased) | Err(Error::Invalid(_)) | Err(Error::NotFound(_)) => {}
-                Err(e) => {
-                    tracing::warn!(%journey, error = %e, "a scheduled run stopped part way; it carries on from here");
-                    stopped = true;
-                    break;
-                }
+        // Each schedule in its own savepoint: one that fails rolls back
+        // alone, and the others still run. A failure used to return from
+        // here, rolling back every schedule's progress, and the failing one
+        // came first again on the next pass.
+        let graph = match stored_graph(raw) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!(%journey, error = %e, "a scheduled journey cannot be read; its schedule is paused");
+                pause(&mut tx, journey, now).await?;
+                continue;
             }
-            reached = customer.clone();
-        }
-        started += entered as usize;
-        let done = !stopped && (customers.len() as i64) < PAGE;
-        let following = next_run(&graph.trigger, now + Duration::seconds(1), Some(run));
-        if done {
-            sqlx::query(
-                "UPDATE journey_schedules SET run_at=NULL, cursor=NULL, last_run_at=$2, entered=entered+$3,
-                    next_run_at=$4, updated_at=$5 WHERE journey_id=$1",
-            )
-            .bind(journey)
-            .bind(run)
-            .bind(entered)
-            .bind(following)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
-                "UPDATE journey_schedules SET run_at=$2, cursor=$3, entered=entered+$4, next_run_at=$5, updated_at=$6
-                 WHERE journey_id=$1",
-            )
-            .bind(journey)
-            .bind(run)
-            .bind(&reached)
-            .bind(entered)
-            .bind(following)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+        };
+        let mut one = tx.begin().await?;
+        match run_one(&mut one, &intake, journey, tenant, next, run, cursor, &graph, now).await {
+            Ok(entered) => {
+                one.commit().await?;
+                started += entered;
+            }
+            Err(e) => {
+                one.rollback().await?;
+                tracing::warn!(%journey, error = %e, "a scheduled run failed; it is tried again next pass");
+            }
         }
     }
     tx.commit().await?;
     Ok(started)
+}
+
+/// One page of one schedule's run. Returns how many customers it started.
+#[allow(clippy::too_many_arguments)]
+async fn run_one(
+    tx: &mut Tx<'_>,
+    intake: &Intake,
+    journey: Uuid,
+    tenant: Uuid,
+    next: Option<DateTime<Utc>>,
+    run: Option<DateTime<Utc>>,
+    cursor: Option<String>,
+    graph: &Graph,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let Trigger::Schedule { audience_id, .. } = &graph.trigger else {
+        return Ok(0);
+    };
+    let (run, cursor) = match run {
+        Some(r) => (r, cursor.unwrap_or_default()),
+        None => (next.unwrap_or(now), String::new()),
+    };
+    let customers: Vec<String> = match audience_id {
+        Some(a) => sqlx::query_scalar(
+            "SELECT customer_id FROM audience_members WHERE tenant_id=$1 AND audience_id=$2 AND is_member AND customer_id > $3
+             ORDER BY customer_id LIMIT $4",
+        )
+        .bind(tenant)
+        .bind(a)
+        .bind(&cursor)
+        .bind(PAGE)
+        .fetch_all(&mut **tx)
+        .await?,
+        None => sqlx::query_scalar(
+            "SELECT customer_id FROM customers WHERE tenant_id=$1 AND NOT archived AND customer_id > $2
+             ORDER BY customer_id LIMIT $3",
+        )
+        .bind(tenant)
+        .bind(&cursor)
+        .bind(PAGE)
+        .fetch_all(&mut **tx)
+        .await?,
+    };
+    let mut reached = cursor;
+    let mut entered = 0i64;
+    let mut stopped = false;
+    let vars = json!({"schedule": {"run_at": run}});
+    for customer in &customers {
+        let key = format!("schedule:{}", run.to_rfc3339());
+        match intake
+            .start(tenant, journey, customer, "schedule", &key, None, vars.clone())
+            .await
+        {
+            Ok(Entry::Entered { .. }) => entered += 1,
+            Ok(_) | Err(Error::Erased) | Err(Error::Invalid(_)) | Err(Error::NotFound(_)) => {}
+            Err(e) => {
+                tracing::warn!(%journey, error = %e, "a scheduled run stopped part way; it carries on from here");
+                stopped = true;
+                break;
+            }
+        }
+        reached = customer.clone();
+    }
+    let done = !stopped && (customers.len() as i64) < PAGE;
+    let following = next_run(&graph.trigger, now + Duration::seconds(1), Some(run));
+    if done {
+        sqlx::query(
+            "UPDATE journey_schedules SET run_at=NULL, cursor=NULL, last_run_at=$2, entered=entered+$3,
+                next_run_at=$4, updated_at=$5 WHERE journey_id=$1",
+        )
+        .bind(journey)
+        .bind(run)
+        .bind(entered)
+        .bind(following)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE journey_schedules SET run_at=$2, cursor=$3, entered=entered+$4, next_run_at=$5, updated_at=$6
+             WHERE journey_id=$1",
+        )
+        .bind(journey)
+        .bind(run)
+        .bind(&reached)
+        .bind(entered)
+        .bind(following)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(entered as usize)
 }
 
 // ---- A journey's own address ----

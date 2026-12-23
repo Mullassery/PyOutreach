@@ -1281,18 +1281,34 @@ impl Runner {
             }
         };
         let status = response.status().as_u16();
-        let answer = response.bytes().await.unwrap_or_default();
         match status {
             200..=299 => {
-                let body = (answer.len() <= MAX_ANSWER)
-                    .then(|| serde_json::from_slice(&answer).ok())
-                    .flatten();
+                let body = read_answer(response, MAX_ANSWER)
+                    .await
+                    .and_then(|answer| serde_json::from_slice(&answer).ok());
                 Ok(Called::Answered { status, body })
             }
             408 | 425 | 429 | 500..=599 => give_up(format!("{url} answered {status}")),
             _ => Ok(Called::Refused(format!("{url} answered {status}"))),
         }
     }
+}
+
+/// The answer's body if it is at most `limit` bytes. Read chunk by chunk
+/// and dropped as soon as it passes the limit, so a large or endless answer
+/// is never held in memory (it used to be read whole, then measured).
+async fn read_answer(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return None;
+    }
+    let mut answer = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if answer.len() + chunk.len() > limit {
+            return None;
+        }
+        answer.extend_from_slice(&chunk);
+    }
+    Some(answer)
 }
 
 /// Liquid in every string of a JSON body, each filled in on its own.
