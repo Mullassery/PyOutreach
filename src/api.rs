@@ -32,7 +32,7 @@ use crate::sandbox::{self, Promote, TestCustomer};
 use crate::squid::{self, Workspaces};
 use crate::templates::{self, NewTemplate, Preview};
 use crate::tracking::{self, Kind, Tracking};
-use crate::{archive, audiences, audit, consent, customers, esp, privacy, push, Error};
+use crate::{archive, audiences, audit, consent, customers, esp, feedback, metrics, privacy, push, Error};
 
 #[derive(Clone)]
 pub struct App {
@@ -59,6 +59,8 @@ pub struct App {
     pub profiles: Arc<dyn ProfileSource>,
     /// Sends test email.
     pub email: esp::Email,
+    /// What a monitoring system presents to read /metrics. Unset means off.
+    pub metrics_token: Option<String>,
 }
 
 impl App {
@@ -92,6 +94,7 @@ impl IntoResponse for Error {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
             Error::Erased => StatusCode::GONE,
+            Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Invalid(_) | Error::Issues(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::Db(e) => {
                 tracing::error!(error = %e, "database error");
@@ -99,11 +102,19 @@ impl IntoResponse for Error {
                 return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
             }
         };
+        let wait = match &self {
+            Error::TooMany(seconds) => Some(*seconds),
+            _ => None,
+        };
         let mut body = json!({"error": self.to_string()});
         if let Error::Issues(issues) = self {
             body["issues"] = json!(issues);
         }
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(seconds) = wait {
+            response.headers_mut().insert(header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
 
@@ -138,6 +149,8 @@ pub fn router(app: App) -> Router {
             "/v1/email-provider",
             get(get_email).put(save_email).delete(remove_email),
         )
+        .route("/v1/suppressions", get(list_suppressed).post(add_suppressed))
+        .route("/v1/suppressions/remove", post(remove_suppressed))
         .route("/v1/audiences", get(list_audiences))
         .route(
             "/v1/audiences/import",
@@ -216,10 +229,12 @@ pub fn router(app: App) -> Router {
         );
     Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(metrics_page))
         // Authenticated by signature, not by key.
         .route("/v1/webhooks/pycustomerhub", post(pycustomerhub))
         .route("/v1/webhooks/squid-crm", post(squid_crm))
         .route("/v1/webhooks/pyconsent", post(pyconsent))
+        .route("/v1/webhooks/email/:tenant", post(email_reports))
         .route("/v1/dsr/tasks", post(dsr_task))
         // Signed links in email.
         .route("/v1/hooks/:token", post(hooked))
@@ -236,6 +251,23 @@ pub fn router(app: App) -> Router {
 async fn health(State(app): State<App>) -> Reply<Value> {
     sqlx::query("SELECT 1").execute(&app.pool).await?;
     Ok(Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})))
+}
+
+/// For Prometheus and the like. Totals only: no tenant and no customer.
+async fn metrics_page(State(app): State<App>, headers: HeaderMap) -> Result<Response, Error> {
+    use sha2::{Digest, Sha256};
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let Some(token) = &app.metrics_token else {
+        return Err(Error::NotFound("page"));
+    };
+    if given.is_none_or(|g| Sha256::digest(g) != Sha256::digest(token)) {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    }
+    let text = metrics::render(&app.pool, Utc::now()).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response())
 }
 
 #[derive(Deserialize)]
@@ -975,10 +1007,10 @@ impl App {
         found.ok_or(Error::NotFound("link"))
     }
     /// Never in the way of the reader: a problem here is only logged.
-    async fn note(&self, method: &Method, kind: Kind, message: Uuid, to: &str) {
+    async fn note(&self, method: &Method, kind: Kind, message: Uuid, to: &str, machine: bool) {
         // Link checkers ask with HEAD.
         if method == Method::GET {
-            if let Err(e) = tracking::record(&self.intake_at(Clock::default()), kind, message, to).await {
+            if let Err(e) = tracking::record_as(&self.intake_at(Clock::default()), kind, message, to, machine).await {
                 tracing::warn!(%message, error = %e, "could not record an email link");
             }
         }
@@ -987,7 +1019,7 @@ impl App {
 
 async fn clicked(State(app): State<App>, method: Method, Path(token): Path<String>) -> Result<Response, Error> {
     let (message, to) = app.read_link(Kind::Clicked, &token)?;
-    app.note(&method, Kind::Clicked, message, &to).await;
+    app.note(&method, Kind::Clicked, message, &to, false).await;
     let to = header::HeaderValue::from_str(&to).map_err(|_| Error::NotFound("link"))?;
     let headers = [
         (header::LOCATION, to),
@@ -995,9 +1027,16 @@ async fn clicked(State(app): State<App>, method: Method, Path(token): Path<Strin
     ];
     Ok((StatusCode::FOUND, headers).into_response())
 }
-async fn opened(State(app): State<App>, method: Method, Path(token): Path<String>) -> Result<Response, Error> {
+async fn opened(
+    State(app): State<App>,
+    method: Method,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
     let (message, _) = app.read_link(Kind::Opened, &token)?;
-    app.note(&method, Kind::Opened, message, "").await;
+    let agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
+    let machine = agent.is_some_and(tracking::loaded_in_advance);
+    app.note(&method, Kind::Opened, message, "", machine).await;
     let headers = [(header::CONTENT_TYPE, "image/gif"), (header::CACHE_CONTROL, "no-store")];
     Ok((headers, PIXEL).into_response())
 }
@@ -1020,7 +1059,15 @@ async fn unsubscribe_page(State(app): State<App>, Path(token): Path<String>) -> 
 }
 async fn unsubscribe(State(app): State<App>, Path(token): Path<String>) -> Result<Response, Error> {
     let (message, _) = app.read_link(Kind::Unsubscribed, &token)?;
-    tracking::record(&app.intake_at(Clock::default()), Kind::Unsubscribed, message, "").await?;
+    if !tracking::record(&app.intake_at(Clock::default()), Kind::Unsubscribed, message, "").await? {
+        // Erased, or deleted by age: nobody is left to unsubscribe, and saying
+        // it was done would be untrue.
+        let gone = page(
+            "This link no longer works",
+            "<p>We no longer have the message it came from. If you still get email from us, use the link in the latest one.</p>",
+        );
+        return Ok((StatusCode::GONE, gone).into_response());
+    }
     Ok(page("Unsubscribed", "<p>You will get no more marketing email.</p>"))
 }
 
@@ -1209,6 +1256,83 @@ async fn save_email(State(app): State<App>, c: Caller, Json(b): Json<esp::Config
 async fn remove_email(State(app): State<App>, c: Caller) -> Result<StatusCode, Error> {
     esp::remove(&app.pool, c.tenant_id, &c.name, Utc::now()).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What the tenant's email provider reports. Authenticated the provider's own
+/// way; the tenant in the address only says whose secret to check against.
+async fn email_reports(
+    State(app): State<App>,
+    Path(tenant): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Error> {
+    let refused = || {
+        let body = json!({"error": "unknown tenant, or the signature or password is not right"});
+        // Amazon SNS sends its password only once asked for it.
+        let ask = [(header::WWW_AUTHENTICATE, "Basic realm=\"reports\"")];
+        Ok((StatusCode::UNAUTHORIZED, ask, Json(body)).into_response())
+    };
+    let Some((config, secret)) = feedback::configured(&app.pool, tenant).await? else {
+        return refused();
+    };
+    if !feedback::genuine(&config.provider, &secret, &headers, &body) {
+        return refused();
+    }
+    if matches!(config.provider, esp::Provider::Smtp { .. }) {
+        if let Some(url) = feedback::sns_confirmation(&body) {
+            let timeout = std::time::Duration::from_secs(10);
+            let visit = async {
+                let client = crate::studio::check::public_client(&url, timeout).await?;
+                let r = client.get(url.clone()).send().await.map_err(|e| e.to_string())?;
+                r.error_for_status().map_err(|e| e.to_string())
+            };
+            return match visit.await {
+                Ok(_) => Ok(Json(json!({"confirmed": true})).into_response()),
+                Err(e) => Err(Error::Conflict(format!("could not confirm the subscription: {e}"))),
+            };
+        }
+    }
+    let reports = feedback::parse(&config.provider, &body).map_err(Error::Invalid)?;
+    let own = app.tracking.as_ref().map(Tracking::base);
+    let intake = app.intake_at(Clock::default());
+    let taken = feedback::take(&intake, tenant, config.provider.name(), own, reports).await?;
+    Ok(Json(json!(taken)).into_response())
+}
+
+#[derive(Deserialize)]
+struct ListLimit {
+    limit: Option<i64>,
+}
+#[derive(Deserialize)]
+struct Addresses {
+    addresses: Vec<String>,
+    #[serde(default)]
+    reason: String,
+}
+async fn list_suppressed(
+    State(app): State<App>,
+    c: Caller,
+    Query(q): Query<ListLimit>,
+) -> Reply<Vec<feedback::Suppressed>> {
+    Ok(Json(
+        feedback::list(&app.pool, c.tenant_id, q.limit.unwrap_or(100)).await?,
+    ))
+}
+async fn add_suppressed(State(app): State<App>, c: Caller, Json(b): Json<Addresses>) -> Reply<Value> {
+    let n = feedback::add(
+        &app.pool,
+        c.tenant_id,
+        &b.addresses,
+        &b.reason,
+        &c.name,
+        c.clock().now(),
+    )
+    .await?;
+    Ok(Json(json!({"added": n})))
+}
+async fn remove_suppressed(State(app): State<App>, c: Caller, Json(b): Json<Addresses>) -> Reply<Value> {
+    let n = feedback::remove(&app.pool, c.tenant_id, &b.addresses, &c.name, c.clock().now()).await?;
+    Ok(Json(json!({"removed": n})))
 }
 
 // ---- Audiences ----

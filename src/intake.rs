@@ -449,7 +449,17 @@ impl Intake {
         if known.is_some_and(|(_, at)| change.occurred_at < at) {
             return Ok(AudienceOutcome::Stale);
         }
-        let was_member = known.is_some_and(|(m, _)| m);
+        // When PyCustomerHub merges a profile away, it ends that profile's
+        // membership and enters the survivor at the same instant, and the two
+        // rows can come in either order. Here they are one person, who stayed.
+        let merged_away = customer != change.customer_id;
+        let same_instant = known
+            .filter(|(_, at)| *at == change.occurred_at)
+            .map(|(member, _)| member);
+        if merged_away && !change.entered && same_instant == Some(true) {
+            return Ok(AudienceOutcome::Unchanged);
+        }
+        let was_member = known.is_some_and(|(m, _)| m) || (change.entered && same_instant == Some(false));
         sqlx::query(
             "INSERT INTO audience_members (tenant_id, audience_id, customer_id, is_member, changed_at)
              VALUES ($1,$2,$3,$4,$5) ON CONFLICT (tenant_id, audience_id, customer_id)
@@ -462,7 +472,9 @@ impl Intake {
         .bind(change.occurred_at)
         .execute(&mut *tx)
         .await?;
-        let outcome = if was_member == change.entered {
+        // Whether the survivor is still in is in the survivor's own row, so the
+        // end of the old profile starts and ends nothing.
+        let outcome = if was_member == change.entered || (merged_away && !change.entered) {
             AudienceOutcome::Unchanged
         } else if change.seed {
             AudienceOutcome::Seeded
@@ -556,6 +568,7 @@ impl Intake {
                 "UPDATE event_inbox SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE outbox_messages SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE quarantine SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
+                "UPDATE suppressed_addresses SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE devices SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE analytics_events SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE analytics_identities SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
@@ -705,6 +718,8 @@ impl Intake {
             "DELETE FROM consent_state WHERE tenant_id=$1 AND (customer_id=$2 OR subject_id=$2)",
             "DELETE FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM customers WHERE tenant_id=$1 AND customer_id=$2",
+            // What stays is a fingerprint nobody can be found by.
+            "UPDATE suppressed_addresses SET customer_id=NULL, message_id=NULL, detail=NULL WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM channel_permissions WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM topic_choices WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM journey_signals WHERE tenant_id=$1 AND customer_id=$2",

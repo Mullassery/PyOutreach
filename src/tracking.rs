@@ -7,8 +7,10 @@
 //! another site.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use serde_json::json;
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::intake::{lock_customer, Event, Intake};
@@ -29,6 +31,10 @@ pub enum Kind {
     Opened,
     Unsubscribed,
     Preferences,
+    /// Only ever reported by a provider; there are no such links.
+    Delivered,
+    Bounced,
+    Complained,
 }
 impl Kind {
     fn path(self) -> &'static str {
@@ -37,6 +43,7 @@ impl Kind {
             Kind::Opened => "o",
             Kind::Unsubscribed => "u",
             Kind::Preferences => "p",
+            Kind::Delivered | Kind::Bounced | Kind::Complained => "-",
         }
     }
     fn event(self) -> &'static str {
@@ -45,6 +52,9 @@ impl Kind {
             Kind::Opened => "email.opened",
             Kind::Unsubscribed => "email.unsubscribed",
             Kind::Preferences => "email.preferences",
+            Kind::Delivered => "email.delivered",
+            Kind::Bounced => "email.bounced",
+            Kind::Complained => "email.complained",
         }
     }
 }
@@ -187,46 +197,117 @@ fn attribute(tag: &str, name: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// Something that happened to a message, as our links or the provider say.
+pub struct Happened<'a> {
+    pub kind: Kind,
+    pub message: Uuid,
+    /// The page, for a click.
+    pub to: &'a str,
+    pub at: DateTime<Utc>,
+    /// Known to be a mail app or scanner loading it, not a reader.
+    pub machine: bool,
+    /// Added to the event's data.
+    pub detail: Value,
+}
+
+impl Happened<'_> {
+    /// The same for every repeat, so one open is one event however often and
+    /// by whomever it is reported. What machines do counts apart: a scanner
+    /// opening the email as it arrives must not hide the reader's own open.
+    fn event_id(&self, sent_at: DateTime<Utc>) -> Uuid {
+        let early = self.at - sent_at < Duration::seconds(crate::sendtime::SCANNER_SECONDS);
+        let engaged = matches!(self.kind, Kind::Opened | Kind::Clicked);
+        let by = match (engaged && (self.machine || early), self.kind, &self.detail["permanent"]) {
+            (true, ..) => ":machine",
+            // A message may be put off first and bounce for good later.
+            (_, Kind::Bounced, Value::Bool(true)) => ":permanent",
+            _ => "",
+        };
+        let digest = Sha256::digest(format!("{}:{}:{}{by}", self.kind.event(), self.message, self.to));
+        uuid::Builder::from_custom_bytes(digest[..16].try_into().expect("16 bytes")).into_uuid()
+    }
+}
+
+/// Whether this was recorded before.
+pub(crate) async fn known(pool: &PgPool, tenant: Uuid, h: &Happened<'_>, sent_at: DateTime<Utc>) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM event_inbox WHERE tenant_id=$1 AND event_id=$2)")
+            .bind(tenant)
+            .bind(h.event_id(sent_at))
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// Our own link was used just now. Returns false if the message no longer
+/// exists.
+pub async fn record(intake: &Intake, kind: Kind, message: Uuid, to: &str) -> Result<bool> {
+    record_as(intake, kind, message, to, false).await
+}
+
+pub async fn record_as(intake: &Intake, kind: Kind, message: Uuid, to: &str, machine: bool) -> Result<bool> {
+    let happened = Happened {
+        kind,
+        message,
+        to,
+        at: intake.clock.now(),
+        machine,
+        detail: json!({}),
+    };
+    raise(intake, happened).await
+}
+
 /// Raises `email.clicked` and the like, which journeys can wait for and
 /// analytics counts. Archived messages count too. Returns false if the
 /// message no longer exists.
-pub async fn record(intake: &Intake, kind: Kind, message: Uuid, to: &str) -> Result<bool> {
-    let found: Option<(Uuid, String, String, Uuid)> = sqlx::query_as(
-        "SELECT tenant_id, customer_id, node_id, journey_id FROM all_messages WHERE id=$1 AND channel='email'",
+pub async fn raise(intake: &Intake, h: Happened<'_>) -> Result<bool> {
+    type Found = (Uuid, String, String, Uuid, DateTime<Utc>);
+    let found: Option<Found> = sqlx::query_as(
+        "SELECT tenant_id, customer_id, node_id, journey_id, COALESCE(finished_at, created_at)
+         FROM all_messages WHERE id=$1 AND channel='email'",
     )
-    .bind(message)
+    .bind(h.message)
     .fetch_optional(&intake.pool)
     .await?;
-    let Some((tenant, customer, node, journey)) = found else {
+    let Some((tenant, customer, node, journey, sent_at)) = found else {
         return Ok(false);
     };
-    let now = intake.clock.now();
-    if kind == Kind::Unsubscribed {
+    let refusal = match h.kind {
+        Kind::Unsubscribed => Some("unsubscribe link"),
+        Kind::Complained => Some("spam complaint"),
+        _ => None,
+    };
+    if let Some(source) = refusal {
         let (mut tx, customer) = lock_customer(&intake.pool, tenant, &customer).await?;
         sqlx::query(
-            "INSERT INTO channel_permissions VALUES ($1,$2,'email',false,'unsubscribe link',$3)
+            "INSERT INTO channel_permissions VALUES ($1,$2,'email',false,$4,$3)
              ON CONFLICT (tenant_id, customer_id, channel) DO UPDATE SET allowed=false, source=EXCLUDED.source, decided_at=$3",
         )
         .bind(tenant)
         .bind(&customer)
-        .bind(now)
+        .bind(intake.clock.now())
+        .bind(source)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
     }
-    // Repeated clicks on one link are one event. Queries can carry tokens or
-    // personal data, so only the page is kept.
-    let digest = Sha256::digest(format!("{}:{message}:{to}", kind.event()));
-    let page = to.split(['?', '#']).next().unwrap_or_default();
-    let mut data = json!({"message_id": message, "journey_id": journey, "node_id": node});
+    // Queries can carry tokens or personal data, so only the page is kept.
+    let page = h.to.split(['?', '#']).next().unwrap_or_default();
+    let mut data = json!({"message_id": h.message, "journey_id": journey, "node_id": node});
     if !page.is_empty() {
         data["url"] = json!(page);
     }
+    if h.machine {
+        data["machine_open"] = json!(true);
+    }
+    if let (Some(data), Value::Object(more)) = (data.as_object_mut(), &h.detail) {
+        data.extend(more.clone());
+    }
     let event = Event {
-        event_id: uuid::Builder::from_custom_bytes(digest[..16].try_into().expect("16 bytes")).into_uuid(),
-        event_type: kind.event().into(),
+        event_id: h.event_id(sent_at),
+        event_type: h.kind.event().into(),
         customer_id: customer,
-        occurred_at: now,
+        occurred_at: h.at,
         data,
         batch_id: None,
     };
@@ -235,6 +316,12 @@ pub async fn record(intake: &Intake, kind: Kind, message: Uuid, to: &str) -> Res
         Err(Error::Erased) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Apple Mail loads every image in advance, through servers that name
+/// themselves only this. Gmail's proxy fetches when the reader opens.
+pub fn loaded_in_advance(user_agent: &str) -> bool {
+    user_agent.trim() == "Mozilla/5.0"
 }
 
 #[cfg(test)]

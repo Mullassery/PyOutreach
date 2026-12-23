@@ -684,21 +684,21 @@ async fn provider_failures(pool: PgPool) {
     w.later(Duration::minutes(5)).await;
     let m = w.look(id).await.messages.remove(0);
     assert_eq!((m.status.as_str(), m.attempts, w.sent().len()), ("sent", 2, 1));
-    // And never accepted: stops eventually.
+    // And never accepted: goes on until the message is too old to send.
     *w.fake.fail_with.lock().unwrap() = Some(|| SendError::NotAccepted("429".into()));
     let id = entered(&w.event("bob", "go", json!({})).await);
     w.settle().await;
-    for _ in 0..10 {
+    for _ in 0..25 {
         w.later(Duration::hours(1)).await;
     }
-    assert_eq!(w.look(id).await.messages[0].status, "failed");
+    assert_eq!(w.look(id).await.messages[0].status, "expired");
     // Giving up after a lost answer is not a failure: it may have arrived.
     w.fake.dedup.store(true, SeqCst);
     *w.fake.fail_with.lock().unwrap() = Some(|| SendError::NoAnswer("timeout".into()));
     let id = entered(&w.event("cat", "go", json!({})).await);
     w.settle().await;
     *w.fake.fail_with.lock().unwrap() = Some(|| SendError::NotAccepted("429".into()));
-    for _ in 0..10 {
+    for _ in 0..25 {
         w.later(Duration::hours(1)).await;
     }
     assert_eq!(w.look(id).await.messages[0].status, "unknown");

@@ -2,7 +2,8 @@
 
 Needs two empty databases, PYOUTREACH_TEST_DATABASE_URL and
 PCH_TEST_DATABASE_URL, psql on PATH, and PCH_BIN_DIR: the target directory of
-PyCustomerHub after `cargo build --bins --examples`.
+PyCustomerHub after `cargo build --bins --examples`. Audiences do not come this
+way: see test_audience_route.py.
 """
 
 import hashlib
@@ -68,6 +69,8 @@ class HubTest(unittest.TestCase):
             cls.client.save_template(f"hi-{channel}", channel,
                                      'Hi {{ profile["core/person@1.0"].first_name | default: "there" }}', subject="Hi")
         cls.hub("POST", "/schemas", {"name": "shop", "version": "1.0", "fields": {}})
+        # The Hub refuses events until it has found the broker.
+        eventually(lambda: cls.post_event("ready", {"customer_id": "ready"})[0] == 202, "the Hub takes events")
 
     @classmethod
     def tearDownClass(cls):
@@ -98,16 +101,20 @@ class HubTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.read()
 
-    def event(self, kind, identity, data=None, person=None):
+    @classmethod
+    def post_event(cls, kind, identity, data=None, person=None):
         body = {"event_id": str(uuid.uuid4()), "event_type": kind, "tenant_id": TENANT,
                 "timestamp": datetime.now(timezone.utc).isoformat(), "source": {"type": "web", "name": "shop"},
                 "identity": [{"namespace": n, "value": v, "source": "shop", "primary": i == 0}
                              for i, (n, v) in enumerate(identity.items())],
                 "context": {"profile_updates": {"core/person@1.0": person}} if person else {},
                 "data": data or {}, "schema": {"name": "shop", "version": "1.0"}}
-        status, reply = self.hub("POST", "/events", body)
+        return *cls.hub("POST", "/events", body), body["event_id"]
+
+    def event(self, kind, identity, data=None, person=None):
+        status, reply, event_id = self.post_event(kind, identity, data, person)
         self.assertEqual(status, 202, reply)
-        return body["event_id"]
+        return event_id
 
     def profile_of(self, event_id, seconds=40):
         return eventually(lambda: sql(f"select profile_id from events where id='{event_id}'"), "the event is stored",
@@ -155,19 +162,6 @@ class HubTest(unittest.TestCase):
         self.assertEqual(self.decision(profile, "SMS_MARKTING")[0], 400)
         self.assertFalse(self.decision(str(uuid.uuid4()), "TRANSACTIONAL")[1]["allowed"])
         self.assertEqual(self.decision(profile, "SMS_MARKETING", str(uuid.uuid4()))[0], 403)
-
-    def test_audience_entry_starts_a_journey_once(self):
-        kind = f"viewed-{uuid.uuid4()}"
-        status, audience = self.hub("POST", "/audiences", {
-            "tenant_id": TENANT, "name": kind,
-            "conditions": {"event": {"event_type": kind, "within_days": 7, "min_count": 2}}})
-        self.assertEqual(status, 201, audience)
-        journey = self.journey({"kind": "audience_entered", "audience_id": audience["id"]}, purpose="transactional")
-        who = {"customer_id": str(uuid.uuid4())}
-        profile = self.profile_of(self.event(kind, who))
-        self.event(kind, who)
-        self.event(kind, who)
-        self.message(journey, profile, "sent")
 
     def test_merge_keeps_a_waiting_run(self):
         kind = f"cart-{uuid.uuid4()}"

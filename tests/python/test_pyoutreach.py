@@ -255,6 +255,11 @@ class PackageTest(unittest.TestCase):
         policy = self.client.set_archive_policy(executions_after_days=90, events_after_days=30)
         self.assertEqual(policy["executions_after_days"], 90)
         self.assertEqual(self.client.archive_policy()["events_after_days"], 30)
+        with self.assertRaises(OutreachError):
+            self.client.set_archive_policy(delete_history_after_days=365)
+        policy = self.client.set_archive_policy(executions_after_days=90, delete_history_after_days=365)
+        self.assertEqual(policy["delete_history_after_days"], 365)
+        self.client.set_archive_policy(executions_after_days=90, events_after_days=30)
         overview = self.client.archive()
         self.assertIn("archived_executions", overview["sizes"])
         self.assertEqual(self.client.executions(archived=True), [])

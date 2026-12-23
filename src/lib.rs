@@ -34,10 +34,13 @@ pub mod consent;
 pub mod customers;
 pub mod esp;
 pub mod executions;
+pub mod feedback;
 pub mod graph;
 pub mod hub;
 pub mod intake;
 pub mod journeys;
+pub mod limits;
+pub mod metrics;
 pub mod outbox;
 pub mod preferences;
 pub mod privacy;
@@ -70,6 +73,8 @@ pub enum Error {
     Issues(Vec<graph::Issue>),
     #[error("this customer's data was erased; lift the erasure first if they came back")]
     Erased,
+    #[error("too many requests; try again in {0} seconds")]
+    TooMany(i64),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }

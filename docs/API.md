@@ -97,7 +97,7 @@ Weekdays (Monday to Friday) and weekends (Saturday and Sunday, where the custome
  "wait_for": "opened", "within": {"amount": 3, "unit": "days"}, "on_timeout": "reminder", "next": "thanks"}
 ```
 
-`wait_for` is `sent`, `delivered`, `opened` or `clicked`. A click counts as an open, and either as delivery. A message that is not sent at all (no consent, a restriction, a limit, an error) takes `on_timeout` at once. `delivered` needs your provider's delivery reports, sent as `email.delivered` events with the `message_id`.
+`wait_for` is `sent`, `delivered`, `opened` or `clicked`. A click counts as an open, and either as delivery. A message that is not sent at all (no consent, a restriction, a limit, an error) takes `on_timeout` at once. `delivered` needs your provider's [delivery reports](INTEGRATIONS.md#email-providers-reports).
 
 - `ignore_scanner_opens: true` leaves out opens within two minutes of sending, or marked as machine opens. Mail privacy features open every message as it arrives, which would send everyone down the "opened" way.
 - `late_minutes` (0 to 1440): opens and clicks reported up to this long after `within` ends still count, if they happened in time. The `on_timeout` way waits that much longer; an open that arrives in time still goes on at once. `wait_for_event` takes `late_minutes` too, for events that happened before its timeout.
@@ -163,7 +163,7 @@ The `event_id` is a UUID, and sending it twice has no further effect. The reply'
 | | |
 |---|---|
 | `PUT /v1/event-contracts/:type` | `{"fields": [{"path": ["total"], "type": "number", "required": true, "min": 0}]}`. Anything else is quarantined |
-| `GET`, `PUT /v1/settings` | `unknown_events` (`accept` or `quarantine`), `max_event_age_seconds`, `require_sandbox`, `quiet_hours` (`{"start": "21:00", "end": "08:00", "timezone", "timezone_path"}`), `require_email_approval`, `test_recipients` (addresses or `@domain`) |
+| `GET`, `PUT /v1/settings` | `unknown_events` (`accept` or `quarantine`), `max_event_age_seconds`, `require_sandbox`, `quiet_hours` (`{"start": "21:00", "end": "08:00", "timezone", "timezone_path"}`), `require_email_approval`, `test_recipients` (addresses or `@domain`), `webhook_calls_per_minute` (webhook steps' calls to one server, 600 unless set; over it, runs wait their turn), `hook_posts_per_minute` (posts to one journey's address, 600 unless set; over it, 429 with `Retry-After`) |
 | `GET /v1/quarantine` | Held items, kept for 30 days |
 | `POST /v1/quarantine/:id/release` | `{"payload": <corrected>, "force": false}` |
 | `POST /v1/quarantine/:id/discard` | |
@@ -189,9 +189,17 @@ Import options are `audience_id`, `name`, `mode` (`add` or `replace`), `dry_run`
 | `GET /v1/templates`, `/:key` | |
 | `PUT /v1/templates/:key` | `{"channel", "subject", "body", "text", "link"}`. Saves a new version |
 | `POST /v1/templates/preview` | `{"template", "profile", "event", "vars"}` |
-| `GET`, `PUT`, `DELETE /v1/email-provider` | `{"provider", "from", "secret_env", "unsubscribe_url", ...}` |
+| `GET`, `PUT`, `DELETE /v1/email-provider` | `{"provider", "from", "secret_env", "webhook_secret_env", "unsubscribe_url", ...}` |
+| `POST /v1/webhooks/email/:tenant_id` | Your provider's reports of what became of each email: [how to set it up](INTEGRATIONS.md#email-providers-reports) |
+| `GET /v1/suppressions` | Addresses that get no email, newest first (`limit`). The address itself is not kept, so it is not shown |
+| `POST /v1/suppressions` | `{"addresses": [], "reason": "bounced" or "complained"}`, up to 10,000, such as your previous provider's list |
+| `POST /v1/suppressions/remove` | `{"addresses": []}`: they may have email again |
 
-`secret_env` and `signing_secret` name environment variables called `PYOUTREACH_SECRET_<NAME>`. The operator says which tenant may use each, on the API and the workers alike, and the server does not start without it when there are any:
+An address that `bounced` for good gets no email at all, transactional included. One that `complained` gets no marketing. A message to one ends as `suppressed` with the reason `address_suppressed`.
+
+A provider that is down or refuses the connection, the key or the rate loses nothing: the message is tried again, at most ten minutes apart, until it is 24 hours old, and then ends as `expired` with the last error.
+
+`secret_env`, `webhook_secret_env` and `signing_secret` name environment variables called `PYOUTREACH_SECRET_<NAME>`. The operator says which tenant may use each, on the API and the workers alike, and the server does not start without it when there are any:
 
 ```sh
 PYOUTREACH_SECRET_MAIL=...
@@ -292,7 +300,7 @@ Journeys can run for months, so history builds up. Archiving moves what is finis
 | `POST /v1/journeys/:id/archive` | `{"running": "finish" or "cancel", "audiences": false}`. Stops entries at once. With `finish` the journey is `archiving` until the last person inside finishes, then `archived`; with `cancel` everyone inside stops now. `audiences` also archives audiences no other journey uses. A journey being archived cannot be edited or published |
 | `POST /v1/journeys/:id/restore` | Listed and editable again, and still stopped. Its finished runs stay archived |
 | `GET /v1/archive` | How much is archived, and what the policy would archive now |
-| `GET`, `PUT /v1/archive/policy` | `executions_after_days`, `journeys_after_days`, `audiences_after_days`, `events_after_days`. Leave one out and that kind is never archived automatically |
+| `GET`, `PUT /v1/archive/policy` | `executions_after_days`, `journeys_after_days`, `audiences_after_days`, `events_after_days`, and for deleting `delete_history_after_days`, `delete_analytics_after_days`. Leave one out and that is never done automatically |
 
 A worker sweeps each tenant hourly, by the policy:
 
@@ -301,9 +309,29 @@ A worker sweeps each tenant hourly, by the policy:
 - **Retired audiences** not changed for `audiences_after_days`, and used by no published journey, are archived.
 - **Events** older than `events_after_days` (at least 7) keep their id, so a repeat is still recognised, but lose their data. An event is kept whole while any run of that customer that started after it is still going, because conditions can look back at it.
 
+**Deleting** is off unless you ask for it, cannot be undone, and starts at 90 days, because unsubscribe links need the message they came with:
+
+- `delete_history_after_days` deletes archived runs with their messages, and events, past that age. It needs `executions_after_days`. An event a running journey can still look back at stays. Where a journey lets each person in once, or a cooldown is still running, who and when stay, and the rest of the run goes.
+- `delete_analytics_after_days` deletes the events reports are made from. Reports, experiments and best send times then see only what is left.
+
+`GET /v1/archive` says how much would go before it does. After deletion, unsubscribe links in those emails say they no longer work, and a repeat of a deleted event counts as new unless `max_event_age_seconds` refuses it.
+
 Archived history still counts everywhere it matters. Re-entry rules (`once`, cooldowns) and entry keys see archived runs, so archiving never lets someone in twice. Opens, clicks and unsubscribes reported months later still reach the right message and journey, and links in old emails keep working. Reports read analytics, which archiving does not touch. Access requests include the archive, erasure and merges reach it, and undoing a load removes archived entries from reports.
 
 Archived messages keep their status, template and variant, not their rendered content. Archived runs cannot be paused, retried or cancelled.
+
+## Watching it
+
+`GET /healthz` answers when the API can reach the database. `GET /metrics` is for Prometheus: set `PYOUTREACH_METRICS_TOKEN` and send it as a bearer token. It has totals only, no tenants and no customers.
+
+| | Worth an alert when |
+|---|---|
+| `pyoutreach_late_seconds{work}` | Over a few minutes: too few workers, or none |
+| `pyoutreach_worker_ok_seconds_ago{worker}` | `journeys` or `messages` over a minute; `cleanup` or `archive` over two hours |
+| `pyoutreach_retrying_messages` | Rising: a provider is down or refuses your key |
+| `pyoutreach_messages_last_hour{channel,status}` | `failed`, `unknown` or `expired` are more than usual |
+| `pyoutreach_email_reports_last_hour{report}` | `bounced` over about 5% or `complained` over 0.1% of `delivered`: providers suspend accounts for it |
+| `pyoutreach_failed_journeys_last_hour`, `pyoutreach_queued_messages{channel}` | |
 
 ## Contact limits
 

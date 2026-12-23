@@ -36,11 +36,11 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 | **Steps** | Messages, delays, conditions, weighted splits, waiting for events with a timeout, digests that turn many events into one message, webhook calls, exits |
 | **Timing** | A wait before any step: an interval, a local time or weekday in the customer's time zone, or a date in the data with an offset. Go on once a message was sent, delivered, opened or clicked, counting opens reported late and leaving out mail scanners, or ask later in a condition whether an earlier message was opened |
 | **Durability** | One transaction per step, leases, retries with backoff, a dead-letter state, and messages created exactly once. Tested over journeys that run for months, with late and repeated events |
-| **Archive** | Finished runs, stopped journeys and retired audiences move to an archive by a policy you set, or when you archive a journey. Re-entry rules, late opens, unsubscribe links and privacy requests still see them. Restore any time |
+| **Archive** | Finished runs, stopped journeys and retired audiences move to an archive, and can be deleted by age, by a policy you set, or when you archive a journey. Re-entry rules, late opens, unsubscribe links and privacy requests still see them. Restore any time |
 | **Journey canvas** | Draw journeys at `/studio`: drag steps, connect outputs, set waits and triggers in a side panel, check and publish. See each step's results and any customer's path on the canvas |
 | **Email Studio** | A visual email editor: blocks, brands, shared sections with versioned roll-out, translations, variants with an experiment report, link checks, previews per customer, test sends, and approval before publishing |
 | **Smart delivery** | Send at the hour each customer usually reads, learned from their opens and clicks for weekdays and weekends apart, and blended with everyone's. Limit it to weekdays or weekends. Adaptive experiments send more people the variant doing best, by Thompson sampling, while still exploring |
-| **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server, Amazon SES included. Open and click tracking, one-click unsubscribe, and a preference page in every email |
+| **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server, Amazon SES included. Their bounces, complaints and delivery reports are read, and dead addresses get no more. Open and click tracking, one-click unsubscribe, and a preference page in every email |
 | **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked. SMS and WhatsApp through your delivery webhook |
 | **Governance** | Consent records, topics customers choose, restrictions, contact limits across journeys, quiet hours, holdouts, and transactional messages kept separate from marketing |
 | **Reports** | Screens and an API for funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals. Late data counts as it arrives, history loads by backfill (JSON, NDJSON or CSV), and a freshness report says which days are still filling in |
@@ -63,7 +63,25 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 
 ## Project status
 
-**Alpha.** Version `0.1.0`. The engine, API, journey canvas, Email Studio, report screens, push SDKs and integrations are built and tested against real Postgres (CI runs on Postgres 16). [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
+**Beta.** Version `0.2.0`. The engine, API, journey canvas, Email Studio, report screens and integrations are built and tested against real Postgres (CI runs on Postgres 16). **Still alpha:** sending through the real email and push services, and the iOS, Android and web push SDKs, which have only been tested against local stand-ins. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
+
+## What is tested
+
+**Well**: automated tests run the real code, including failures, against the real database or service it needs. **Partly**: only some paths are tested, or a local stand-in replaces the outside service. **No**: no automated test runs it. Try anything not marked **Well** with your own setup before you rely on it.
+
+| Area | Tested | How | Not tested |
+|---|---|---|---|
+| Journeys, waits, schedules, limits | **Well** | Real PostgreSQL, with a crash at each step and waits of up to a year | No known gap |
+| Sending each message once | **Well** | The server killed 24 times under load, provider outages of hours, 4 workers at once | A provider that ignores the repeat id can still send twice |
+| Audiences from PyCustomerHub through PyReverseETL | **Well** | All three real programs, with merges, erasure and outages | Real Kafka (a built-in test broker is used); several tenants in one hub |
+| Consent, restrictions, erasure | **Well** | The real PyConsent, PyDSR and PyCustomerHub | Erasing visits that PyTagShield sent under a scrambled id: name that id in the request too |
+| Analytics, experiments, holdouts | **Well** | Real PostgreSQL | Reports of opens run high, because mail scanners open messages |
+| Journey canvas and Email Studio | **Partly** | The server side is tested; the pages are not in the automated tests | Phones, and languages other than English |
+| Email sending and provider reports (SendGrid, Postmark, Mailgun, Resend, SES) | **Partly** | Local stand-ins, signed the way each provider documents | The providers themselves |
+| Mobile push, and the iOS and Android SDKs | **Partly** | Unit tests, with local stand-ins for Apple and Google | Apple's and Google's services, and real phones |
+| Web push and the web SDK | **Partly** | The standard's own encryption example, and a simulated browser | Real browsers and push services |
+
+Last checked: 2026-12-23.
 
 ## Installation
 
@@ -182,10 +200,9 @@ PyCustomerHub knows who the customer is; PyOutreach decides what happens next. R
 
 ## Known issues and deferred work
 
-- Bounces and spam complaints from email providers are not read; rely on the provider's own suppression list. One email provider per tenant.
-- There is no automatic retention period yet: event data, rendered messages and executions are kept until the person is erased.
-- Opens are counted from an image, which mail scanners and privacy features load too, so opens and clicks run high. Waiting for `delivered` needs the provider's delivery reports sent in as events.
-- Webhook steps and a journey's own address have no rate limit of their own.
+- One email provider per tenant. Its bounce and complaint reports need [setting up](docs/INTEGRATIONS.md#email-providers-reports).
+- Nothing is deleted by age until you set an archive policy; until then it is kept until the person is erased.
+- Opens are counted from an image, which mail scanners and privacy features load too, so opens and clicks run high.
 - The Studio is tested in a desktop browser and is in English only.
 
 The full list is in [docs/STATUS.md](docs/STATUS.md#known-limitations).

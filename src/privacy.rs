@@ -399,6 +399,7 @@ const HELD_IN: &[&str] = &[
     "channel_permissions",
     "topic_choices",
     "analytics_events",
+    "suppressed_addresses",
 ];
 
 async fn known(pool: &PgPool, tenant: Uuid, id: &str) -> Result<bool> {
@@ -455,6 +456,8 @@ async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
         ("profile", "SELECT profile v FROM customers WHERE tenant_id=$1 AND customer_id=ANY($2)"),
         ("channel_permissions", "SELECT jsonb_build_object('channel', channel, 'allowed', allowed, 'source', source, 'decided_at', decided_at) v
             FROM channel_permissions WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY channel"),
+        ("suppressed_addresses", "SELECT jsonb_build_object('reason', reason, 'source', source, 'since', created_at) v
+            FROM suppressed_addresses WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY created_at"),
         ("topic_choices", "SELECT jsonb_build_object('topic', topic, 'wanted', wanted, 'source', source, 'decided_at', decided_at) v
             FROM topic_choices WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY topic"),
         ("analytics", "SELECT jsonb_build_object('event', event_name, 'occurred_at', occurred_at, 'visitor_id', anonymous_id, 'source', source,

@@ -27,7 +27,10 @@ use crate::templates::{self, Data, Rendered};
 use crate::{Result, Tx};
 
 const LEASE_SECONDS: i64 = 60;
-const MAX_ATTEMPTS: i32 = 6;
+/// Sends that got no answer before it is given up as `unknown`. Those that
+/// were certainly not accepted go on until the message is too old to send.
+const MAX_UNANSWERED: i32 = 6;
+const LONGEST_RETRY_SECONDS: i64 = 600;
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Message {
@@ -216,9 +219,19 @@ impl Outbox {
 
     async fn deliver(&self, mut m: Message) -> Result<()> {
         if self.clock.now() >= m.expires_at {
-            return self
-                .finish(&m, "expired", json!({"reason": "too_old_to_send"}), None)
-                .await;
+            let last: Option<Value> = sqlx::query_scalar("SELECT detail FROM outbox_messages WHERE id=$1")
+                .bind(m.id)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten();
+            let mut detail = json!({"reason": "too_old_to_send"});
+            if let Some(last) = last {
+                detail["waiting_for"] = last["reason"].clone();
+                detail["error"] = last["error"].clone();
+            }
+            // Never reported as not sent when nobody knows.
+            let status = if m.may_have_arrived { "unknown" } else { "expired" };
+            return self.finish(&m, status, detail, None).await;
         }
         let local = self.local_consent(&mut *self.pool.acquire().await?, &m).await?;
         let asked = match &local {
@@ -274,6 +287,11 @@ impl Outbox {
             }
             Err(RenderError::Failed(detail)) => return self.finish(&m, "failed", detail, None).await,
         }
+        if m.channel == "email" {
+            if let Some(why) = crate::feedback::suppressed(&self.pool, &m).await? {
+                return self.finish(&m, "suppressed", why, None).await;
+            }
+        }
         let Some(repeatable) = self.reserve(&m).await? else {
             return Ok(());
         };
@@ -287,14 +305,12 @@ impl Outbox {
                 self.finish(&m, "unknown", json!({"reason": "no_answer", "error": e}), None)
                     .await
             }
-            Err(e) if m.attempts + 1 >= MAX_ATTEMPTS => {
-                let maybe = m.may_have_arrived || matches!(e, SendError::NoAnswer(_));
-                let status = if maybe { "unknown" } else { "failed" };
-                self.finish(&m, status, json!({"reason": "gave_up", "error": e.to_string()}), None)
+            Err(SendError::NoAnswer(e)) if m.attempts + 1 >= MAX_UNANSWERED => {
+                self.finish(&m, "unknown", json!({"reason": "gave_up", "error": e}), None)
                     .await
             }
             Err(e) => {
-                let delay = Duration::seconds(10 * (1 << m.attempts.clamp(0, 8)));
+                let delay = Duration::seconds((10 * (1 << m.attempts.clamp(0, 8))).min(LONGEST_RETRY_SECONDS));
                 m.may_have_arrived |= matches!(e, SendError::NoAnswer(_));
                 self.requeue(&m, json!({"reason": "retrying", "error": e.to_string()}), delay)
                     .await

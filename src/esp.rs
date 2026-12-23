@@ -31,6 +31,10 @@ pub struct Config {
     /// assigned to the tenant, see [`secrets`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_env: Option<String>,
+    /// Environment variable that proves the provider's reports are its own:
+    /// see [`crate::feedback`]. Without it, reports are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret_env: Option<String>,
     /// Where the address is in the profile.
     #[serde(default = "contact_email")]
     pub address_path: Vec<String>,
@@ -92,6 +96,18 @@ pub enum Tls {
     None,
 }
 
+impl Provider {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Provider::Sendgrid { .. } => "sendgrid",
+            Provider::Postmark { .. } => "postmark",
+            Provider::Mailgun { .. } => "mailgun",
+            Provider::Resend => "resend",
+            Provider::Smtp { .. } => "smtp",
+        }
+    }
+}
+
 impl Config {
     fn check(&self, tenant: Uuid) -> Result<(), String> {
         for address in [Some(&self.from), self.reply_to.as_ref()].into_iter().flatten() {
@@ -101,6 +117,9 @@ impl Config {
         }
         if self.address_path.is_empty() {
             return Err("address_path is empty".into());
+        }
+        if self.webhook_secret_env.is_some() {
+            self.webhook_secret(tenant)?;
         }
         match &self.provider {
             Provider::Mailgun { domain, .. }
@@ -120,12 +139,33 @@ impl Config {
     }
 
     fn secret(&self, tenant: Uuid) -> Result<String, String> {
-        let name = self.secret_env.as_deref().ok_or("secret_env is required")?;
-        let name = name
-            .strip_prefix(secrets::PREFIX)
-            .ok_or_else(|| format!("secret_env must start with {}", secrets::PREFIX))?;
-        secrets::read(tenant, name)
+        named(tenant, "secret_env", self.secret_env.as_deref())
     }
+
+    pub(crate) fn webhook_secret(&self, tenant: Uuid) -> Result<String, String> {
+        named(tenant, "webhook_secret_env", self.webhook_secret_env.as_deref())
+    }
+}
+
+fn named(tenant: Uuid, setting: &str, name: Option<&str>) -> Result<String, String> {
+    let name = name.ok_or_else(|| format!("{setting} is required"))?;
+    let name = name
+        .strip_prefix(secrets::PREFIX)
+        .ok_or_else(|| format!("{setting} must start with {}", secrets::PREFIX))?;
+    secrets::read(tenant, name)
+}
+
+/// The customer's address, where the provider's settings say it is.
+pub(crate) fn address<'a>(config: Option<&Config>, profile: &'a Value) -> Option<&'a str> {
+    let usual = contact_email();
+    let path = config.map_or(&usual, |c| &c.address_path);
+    path.iter()
+        .try_fold(profile, |v, k| v.get(k))
+        // Your own profiles may simply have `email`.
+        .or_else(|| profile.get("email").filter(|_| *path == usual))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -220,20 +260,7 @@ impl Email {
         tracking: Option<&Tracking>,
     ) -> Result<Option<String>, SendError> {
         let rejected = |e: &str| SendError::Rejected(e.into());
-        let to = config
-            .address_path
-            .iter()
-            .try_fold(&m.profile, |v, k| v.get(k))
-            // Your own profiles may simply have `email`.
-            .or_else(|| {
-                m.profile
-                    .get("email")
-                    .filter(|_| config.address_path == contact_email())
-            })
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| rejected("the customer has no email address"))?;
+        let to = address(Some(config), &m.profile).ok_or_else(|| rejected("the customer has no email address"))?;
         // Parsed, so a malformed address cannot smuggle in a second recipient.
         let to: lettre::Address = to
             .parse()
@@ -380,7 +407,8 @@ impl Email {
                 .header("idempotency-key", m.id.to_string())
                 .json(&compact(
                     json!({"from": c.from.as_ref().unwrap_or(&config.from), "to": [to], "reply_to": config.reply_to, "subject": subject,
-                    "html": c.body, "text": c.text, "headers": header_map}),
+                    "html": c.body, "text": c.text, "headers": header_map,
+                    "tags": [{"name": "message_id", "value": m.id}]}),
                 )),
             Provider::Smtp { .. } => unreachable!("handled by the caller"),
         };
@@ -449,6 +477,12 @@ async fn smtp(
     }
     raw_header!(Unsubscribe, "List-Unsubscribe");
     raw_header!(OneClick, "List-Unsubscribe-Post");
+    #[derive(Clone)]
+    struct Ours(String);
+    #[derive(Clone)]
+    struct SesTags(String);
+    raw_header!(Ours, "X-PyOutreach-Message");
+    raw_header!(SesTags, "X-SES-MESSAGE-TAGS");
 
     let address = to.to_string();
     let broken = |e: String| SendError::Rejected(e.replace(&address, "[address]"));
@@ -457,7 +491,12 @@ async fn smtp(
         .message_id(Some(format!("<{}@pyoutreach>", m.id)))
         .from(parse(c.from.as_ref().unwrap_or(&config.from))?)
         .to(Mailbox::new(None, to))
-        .subject(c.subject.as_deref().unwrap_or_default());
+        .subject(c.subject.as_deref().unwrap_or_default())
+        // Comes back in bounces and in Amazon SES's reports.
+        .header(Ours(m.id.to_string()));
+    if host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn") {
+        mail = mail.header(SesTags(format!("message_id={}", m.id)));
+    }
     if let Some(r) = &config.reply_to {
         mail = mail.reply_to(parse(r)?);
     }

@@ -25,6 +25,11 @@ processing_activities:
       tables without their rendered message content, and event data older
       than the policy is cleared, keeping only the event id; archived records
       are still included in access requests and removed on erasure.
+      The policy can also delete history and analytics past an age. Addresses
+      that bounced for good or complained are kept as a fingerprint per
+      tenant, so they are not mailed again; the fingerprint stays after an
+      erasure, without the person's id. Email providers report deliveries,
+      bounces, complaints, opens and clicks to POST /v1/webhooks/email.
       Waits with best_time choose a sending hour from the customer's past
       opens and clicks of our messages, for weekdays and weekends apart;
       customers with an analytics or
