@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
 use pyoutreach::api::{router, App};
 use pyoutreach::auth::Keys;
 use pyoutreach::customers::Standalone;
@@ -84,6 +84,7 @@ impl Http {
                 e.api_base = email_base;
                 e
             },
+            metrics_token: Some("metrics-token".into()),
         };
         let (base, server) = serve_until_dropped(router(app)).await;
         Http {
@@ -2118,4 +2119,404 @@ async fn a_tenant_cannot_use_anothers_secret(pool: PgPool) {
     assert_ne!(m.status, "sent");
     assert!(m.detail.unwrap().to_string().contains("not assigned to this tenant"));
     assert!(seen.lock().unwrap().is_empty());
+}
+
+// ---- What email providers report ----
+
+impl Http {
+    /// A tenant with this provider, ann's email sent through it, and its id.
+    async fn sent_through(&self, provider: Value, secret: &str) -> (Uuid, String) {
+        let name = format!("HOOK_{}", Uuid::new_v4().simple());
+        give_secret(self.w.tenant, "ALONE", "s3cret");
+        give_secret(self.w.tenant, &name, secret);
+        let mut c = json!({"from": "hi@shop.example", "secret_env": "PYOUTREACH_SECRET_ALONE",
+            "webhook_secret_env": format!("PYOUTREACH_SECRET_{name}")});
+        c.as_object_mut().unwrap().extend(provider.as_object().unwrap().clone());
+        self.ok("PUT", "/v1/email-provider", c).await;
+        email_journey(&self.w).await;
+        let change = json!({"profile": {"email": "Ann@Example.com", "core/person@1.0": {"first_name": "Ann"}}, "marketing": {"email": true}, "source": "form"});
+        self.ok("PATCH", "/v1/customers/ann", change).await;
+        let id = self.mail_ann().await;
+        (id, format!("/v1/webhooks/email/{}", self.w.tenant))
+    }
+    async fn mail_ann(&self) -> Uuid {
+        let (base, _) = provider(|_, _| axum::Json(json!({"id": "ref-1", "MessageID": "ref-1"})).into_response()).await;
+        self.w.event("ann", "go", json!({"item": "Tea"})).await;
+        self.run_alone(&base).await;
+        sqlx::query_scalar("SELECT id FROM outbox_messages WHERE customer_id='ann' ORDER BY created_at DESC LIMIT 1")
+            .fetch_one(&self.w.pool)
+            .await
+            .unwrap()
+    }
+    async fn reported(&self) -> Vec<(String, Value)> {
+        sqlx::query_as(
+            "SELECT event_type, data FROM event_inbox WHERE event_type LIKE 'email.%' AND customer_id='ann' ORDER BY seq",
+        )
+        .fetch_all(&self.w.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[sqlx::test]
+async fn sendgrid_reports_are_verified_and_counted_once(pool: PgPool) {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    use p256::pkcs8::EncodePublicKey;
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let public = B64.encode(key.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let h = Http::start(pool).await;
+    let (id, path) = h.sent_through(json!({"provider": "sendgrid"}), &public).await;
+    let at = Utc::now().timestamp();
+    let e = |kind: &str, more: Value| {
+        let mut e = json!({"event": kind, "message_id": id, "email": "ann@example.com", "timestamp": at});
+        e.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        e
+    };
+    let post = |body: String, signed: String| {
+        let s: Signature = key.sign(format!("{at}{signed}").as_bytes());
+        h.send(
+            h.request("POST", &path)
+                .header("x-twilio-email-event-webhook-timestamp", at)
+                .header("x-twilio-email-event-webhook-signature", B64.encode(s.to_der()))
+                .body(body),
+        )
+    };
+    let body = json!([
+        e("processed", json!({})), e("delivered", json!({"response": "250 OK"})),
+        e("open", json!({"sg_machine_open": true})),
+        e("deferred", json!({})),
+        {"event": "delivered", "message_id": Uuid::new_v4(), "timestamp": at},
+        {"event": "delivered", "timestamp": at},
+    ])
+    .to_string();
+    // Another body under the same signature, and no signature at all.
+    assert_eq!(post(body.clone(), "[]".into()).await.0, 401);
+    assert_eq!(h.send(h.request("POST", &path).body(body.clone())).await.0, 401);
+    assert!(h.reported().await.is_empty());
+    let first = post(body.clone(), body.clone()).await;
+    assert_eq!(first, (200, json!({"recorded": 2, "repeated": 0, "ignored": 2})));
+    let again = post(body.clone(), body).await;
+    assert_eq!(again.1, json!({"recorded": 0, "repeated": 2, "ignored": 2}));
+    let seen = h.reported().await;
+    assert_eq!(
+        (seen[0].0.as_str(), seen[1].0.as_str()),
+        ("email.delivered", "email.opened")
+    );
+    assert_eq!(seen[1].1["machine_open"], true);
+
+    // Refused this time only: the address is not given up.
+    let blocked = json!([e(
+        "bounce",
+        json!({"type": "blocked", "reason": "550 ann@example.com is busy"})
+    )])
+    .to_string();
+    assert_eq!(post(blocked.clone(), blocked).await.1["recorded"], 1);
+    let kept = h.reported().await.pop().unwrap().1;
+    assert_eq!(
+        (&kept["permanent"], &kept["reason"]),
+        (&json!(false), &json!("550 [address] is busy"))
+    );
+    assert_eq!(h.ok("GET", "/v1/suppressions", Value::Null).await, json!([]));
+    // Then for good. That is news, although it bounced before.
+    let gone = json!([e("bounce", json!({"type": "bounce", "reason": "550 no such user"}))]).to_string();
+    assert_eq!(post(gone.clone(), gone).await.1["recorded"], 1);
+    let listed = h.ok("GET", "/v1/suppressions", Value::Null).await;
+    assert_eq!(
+        (&listed[0]["reason"], &listed[0]["customer_id"]),
+        (&json!("bounced"), &json!("ann"))
+    );
+    assert!(!listed.to_string().to_lowercase().contains("example.com"));
+    h.mail_ann().await;
+    let last = h.messages("ann").await.pop().unwrap();
+    assert_eq!((last.0.as_str(), &last.1["because"]), ("suppressed", &json!("bounced")));
+}
+
+#[sqlx::test]
+async fn a_complaint_stops_marketing_and_nothing_else(pool: PgPool) {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use hmac::Mac;
+    let key = b"resend-webhook-key";
+    let h = Http::start(pool).await;
+    let (id, path) = h
+        .sent_through(json!({"provider": "resend"}), &format!("whsec_{}", B64.encode(key)))
+        .await;
+    let post = |body: Value, key: &[u8]| {
+        let body = body.to_string();
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
+        mac.update(format!("msg_1.123.{body}").as_bytes());
+        let good = B64.encode(mac.finalize().into_bytes());
+        h.send(
+            h.request("POST", &path)
+                .header("svix-id", "msg_1")
+                .header("svix-timestamp", "123")
+                .header("svix-signature", format!("v1,b2xk v1,{good}"))
+                .body(body),
+        )
+    };
+    // Without our tag, their own id finds the message.
+    let delivered = json!({"type": "email.delivered", "created_at": "2020-01-01T00:00:00Z",
+        "data": {"email_id": "ref-1", "to": ["ann@example.com"]}});
+    assert_eq!(post(delivered.clone(), b"wrong").await.0, 401);
+    assert_eq!(post(delivered, key).await.1["recorded"], 1);
+    let complaint = json!({"type": "email.complained", "created_at": Utc::now().to_rfc3339(),
+        "data": {"email_id": "ref-1", "to": ["ann@example.com"], "tags": {"message_id": id}}});
+    assert_eq!(post(complaint, key).await.1["recorded"], 1);
+    let ann = h.ok("GET", "/v1/customers/ann", Value::Null).await;
+    assert_eq!(ann["marketing"]["email"]["allowed"], false);
+    assert_eq!(ann["marketing"]["email"]["source"], "spam complaint");
+    // Even if she allows it again elsewhere, this address stays out of it.
+    let yes = json!({"marketing": {"email": true}, "source": "form"});
+    h.ok("PATCH", "/v1/customers/ann", yes).await;
+    h.mail_ann().await;
+    assert_eq!(h.messages("ann").await.pop().unwrap().1["because"], "complained");
+    // A receipt still arrives.
+    sqlx::query("UPDATE outbox_messages SET status='queued', purpose='transactional', finished_at=NULL WHERE status='suppressed'")
+        .execute(&h.w.pool)
+        .await
+        .unwrap();
+    let (base, _) = provider(|_, _| axum::Json(json!({"id": "ref-2"})).into_response()).await;
+    h.run_alone(&base).await;
+    assert_eq!(h.messages("ann").await.pop().unwrap().0, "sent");
+}
+
+#[sqlx::test]
+async fn postmark_mailgun_and_mail_servers_report_too(pool: PgPool) {
+    use hmac::Mac;
+    let h = Http::start(pool).await;
+    let (id, path) = h.sent_through(json!({"provider": "postmark"}), "hook-password").await;
+    let basic = |password: &str, body: Value| {
+        h.send(
+            h.request("POST", &path)
+                .basic_auth("anyone", Some(password))
+                .body(body.to_string()),
+        )
+    };
+    let bounce = json!({"RecordType": "Bounce", "Type": "HardBounce", "Email": "ann@example.com", "MessageID": "ref-1",
+        "Metadata": {"message_id": id}, "BouncedAt": Utc::now().to_rfc3339(), "Description": "gone"});
+    assert_eq!(basic("wrong", bounce.clone()).await.0, 401);
+    assert_eq!(basic("hook-password", bounce).await.1["recorded"], 1);
+    let other = json!({"RecordType": "SubscriptionChange", "SuppressSending": true, "SuppressionReason": "HardBounce"});
+    assert_eq!(
+        basic("hook-password", other).await.1,
+        json!({"recorded": 0, "repeated": 0, "ignored": 0})
+    );
+
+    // Mailgun signs in the body.
+    let use_provider = |mut p: Value| {
+        p["from"] = json!("hi@shop.example");
+        p["secret_env"] = json!("PYOUTREACH_SECRET_ALONE");
+        p["webhook_secret_env"] = json!("PYOUTREACH_SECRET_ALONE");
+        h.ok("PUT", "/v1/email-provider", p)
+    };
+    use_provider(json!({"provider": "mailgun", "domain": "mg.example"})).await;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"s3cret").unwrap();
+    mac.update(b"1700000000token");
+    let good = hex::encode(mac.finalize().into_bytes());
+    let clicked = |signature: &str| {
+        json!({"signature": {"timestamp": "1700000000", "token": "token", "signature": signature},
+            "event-data": {"event": "clicked", "url": "https://shop.example/tea?t=1", "recipient": "ann@example.com",
+                "timestamp": Utc::now().timestamp() as f64, "user-variables": {"message_id": id}}})
+    };
+    let post = |b: Value| h.send(h.request("POST", &path).body(b.to_string()));
+    assert_eq!(post(clicked(&"0".repeat(64))).await.0, 401);
+    assert_eq!(post(clicked(&good)).await.1["recorded"], 1);
+    assert_eq!(h.reported().await.pop().unwrap().1["url"], "https://shop.example/tea");
+
+    // Amazon SES through SNS, then our own form for any other server.
+    use_provider(
+        json!({"provider": "smtp", "host": "email-smtp.eu-west-1.amazonaws.com", "port": 587, "username": "u"}),
+    )
+    .await;
+    let ses = json!({"notificationType": "Complaint", "complaint": {"timestamp": Utc::now().to_rfc3339(),
+            "complainedRecipients": [{"emailAddress": "ann@example.com"}]},
+        "mail": {"headers": [{"name": "X-PyOutreach-Message", "value": id}]}});
+    let sns = json!({"Type": "Notification", "Message": ses.to_string()});
+    let asked = h.request("POST", &path).body(sns.to_string()).send().await.unwrap();
+    assert!(asked.status() == 401 && asked.headers().contains_key("www-authenticate"));
+    assert_eq!(basic("s3cret", sns).await.1["recorded"], 1);
+    let text = json!({"Type": "Notification", "Message": "Successfully validated SNS topic"});
+    assert_eq!(basic("s3cret", text).await.0, 200);
+    // Never led to another address by what the message says.
+    let trick = json!({"Type": "SubscriptionConfirmation", "SubscribeURL": "http://127.0.0.1:1/"});
+    assert_eq!(basic("s3cret", trick).await.0, 422);
+    let own = json!({"events": [{"type": "delivered", "message_id": id}]});
+    assert_eq!(basic("s3cret", own).await.1["recorded"], 1);
+    assert_eq!(
+        basic("s3cret", json!({"events": [{"type": "eaten", "message_id": id}]}))
+            .await
+            .0,
+        422
+    );
+
+    let kinds: Vec<String> = h.reported().await.into_iter().map(|e| e.0).collect();
+    assert_eq!(
+        kinds,
+        ["email.bounced", "email.clicked", "email.complained", "email.delivered"]
+    );
+    // Someone else's address, and no provider: the same answer.
+    let unknown = format!("/v1/webhooks/email/{}", Uuid::new_v4());
+    assert_eq!(
+        h.send(h.request("POST", &unknown).basic_auth("x", Some("s3cret")))
+            .await
+            .0,
+        401
+    );
+}
+
+#[sqlx::test]
+async fn addresses_are_suppressed_by_hand_and_survive_erasure(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let (id, path) = h.sent_through(json!({"provider": "postmark"}), "hook-password").await;
+    let both = json!({"addresses": ["old@example.com", "ANN@example.com "], "reason": "bounced"});
+    assert_eq!(h.call(READER, "POST", "/v1/suppressions", both.clone()).await.0, 403);
+    assert_eq!(h.ok("POST", "/v1/suppressions", both.clone()).await["added"], 2);
+    assert_eq!(h.ok("POST", "/v1/suppressions", both.clone()).await["added"], 0);
+    let (status, why) = h
+        .call(
+            ADMIN,
+            "POST",
+            "/v1/suppressions",
+            json!({"addresses": ["a@b.example", "nobody"], "reason": "bounced"}),
+        )
+        .await;
+    assert!(status == 422 && !why.to_string().contains("nobody"), "{why}");
+    h.mail_ann().await;
+    assert_eq!(h.messages("ann").await.pop().unwrap().0, "suppressed");
+    assert_eq!(h.ok("POST", "/v1/suppressions/remove", both).await["removed"], 2);
+    h.mail_ann().await;
+    assert_eq!(h.messages("ann").await.pop().unwrap().0, "sent");
+
+    let bounce = json!({"RecordType": "Bounce", "Type": "HardBounce", "Email": "ann@example.com", "Metadata": {"message_id": id}});
+    let r = h
+        .request("POST", &path)
+        .basic_auth("x", Some("hook-password"))
+        .body(bounce.to_string());
+    assert_eq!(h.send(r).await.1["recorded"], 1);
+    h.ok("DELETE", "/v1/customers/ann", Value::Null).await;
+    let left = h.ok("GET", "/v1/suppressions", Value::Null).await;
+    assert_eq!(left.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&left[0]["customer_id"], &left[0]["message_id"]),
+        (&Value::Null, &Value::Null)
+    );
+    // A report about someone erased brings nothing back.
+    let again = json!({"RecordType": "Delivery", "Recipient": "ann@example.com", "Metadata": {"message_id": id}});
+    let r = h
+        .request("POST", &path)
+        .basic_auth("x", Some("hook-password"))
+        .body(again.to_string());
+    assert_eq!(h.send(r).await.1["ignored"], 1);
+    // Their unsubscribe link says what is true.
+    let link = tracking().unsubscribe(id).replace("https://go.example", "");
+    assert_eq!(h.request("POST", &link).send().await.unwrap().status(), 410);
+}
+
+#[sqlx::test]
+async fn operators_see_late_and_failing_work(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let get = |token: &str| h.request("GET", "/metrics").bearer_auth(token).send();
+    assert_eq!(get("wrong").await.unwrap().status(), 401);
+    assert_eq!(get(ADMIN).await.unwrap().status(), 401);
+    email_journey(&h.w).await;
+    h.w.event("ann", "go", json!({})).await;
+    h.w.runner().run_due(10).await.unwrap();
+    sqlx::query("UPDATE outbox_messages SET next_attempt_at=now() - interval '10 minutes', attempts=2")
+        .execute(&h.w.pool)
+        .await
+        .unwrap();
+    pyoutreach::metrics::beat(&h.w.pool, "messages", None, Utc::now())
+        .await
+        .unwrap();
+    pyoutreach::metrics::beat(&h.w.pool, "journeys", Some("boom"), Utc::now())
+        .await
+        .unwrap();
+    let text = get("metrics-token").await.unwrap().text().await.unwrap();
+    assert!(
+        text.contains("pyoutreach_queued_messages{channel=\"email\"} 1\n"),
+        "{text}"
+    );
+    assert!(text.contains("pyoutreach_retrying_messages 1\n"));
+    assert!(text.contains("pyoutreach_worker_ok_seconds_ago{worker=\"journeys\"} +Inf\n"));
+    let late: f64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("pyoutreach_late_seconds{work=\"messages\"} "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((595.0..700.0).contains(&late), "{late}");
+    assert!(!text.contains("\"ann") && !text.contains(&h.w.tenant.to_string()));
+}
+
+#[sqlx::test]
+async fn a_journeys_address_has_a_limit(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let graph = json!({"trigger": {"kind": "webhook", "customer_path": ["id"]}, "entry": "end", "nodes": [end()]});
+    let id = h.w.publish("hooked", graph).await;
+    let path = h.ok("POST", &format!("/v1/journeys/{id}/hook"), Value::Null).await["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        h.call(ADMIN, "PUT", "/v1/settings", json!({"hook_posts_per_minute": 0}))
+            .await
+            .0,
+        422
+    );
+    h.ok("PUT", "/v1/settings", json!({"hook_posts_per_minute": 3})).await;
+    let post = |n: i32| h.request("POST", &path).json(&json!({"id": format!("c{n}")})).send();
+    for n in 0..3 {
+        assert_eq!(post(n).await.unwrap().status(), 202, "{n}");
+    }
+    let r = post(3).await.unwrap();
+    assert_eq!(r.status(), 429);
+    let wait: i64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=20).contains(&wait), "{wait}");
+}
+
+/// A merge ends the old profile's membership and enters the survivor at the
+/// same instant. That is one person who stayed, in whichever order it arrives.
+#[sqlx::test]
+async fn a_merge_does_not_enter_someone_twice(pool: PgPool) {
+    let h = Http::start(pool).await;
+    h.w.publish("j", audience_journey("7")).await;
+    let path = "/v1/sources/pyreverseetl/audience-changes";
+    let row = |who: &str, kind: &str, at: DateTime<Utc>| json!({"audience_id": "7", "profile_id": who, "kind": kind, "created_at": at});
+    // Finer than Postgres keeps, as clocks on Linux are.
+    let start = (Utc::now() - Duration::minutes(9))
+        .with_nanosecond(123_456_789)
+        .unwrap();
+    for (old, new, exit_first) in [("old-1", "new-1", true), ("old-2", "new-2", false)] {
+        assert_eq!(
+            h.call(INGEST, "POST", path, row(old, "entered", start)).await.1["result"],
+            "changed"
+        );
+        h.w.intake().merge_customers(h.w.tenant, old, new).await.unwrap();
+        let merged = start + Duration::minutes(1);
+        let mut rows = [row(old, "exited", merged), row(new, "entered", merged)];
+        if !exit_first {
+            rows.reverse();
+        }
+        for r in rows {
+            assert_eq!(h.call(INGEST, "POST", path, r).await.1["result"], "unchanged");
+        }
+        let member: bool = sqlx::query_scalar("SELECT is_member FROM audience_members WHERE customer_id=$1")
+            .bind(new)
+            .fetch_one(&h.w.pool)
+            .await
+            .unwrap();
+        assert!(member, "{new} is still in the audience");
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM executions WHERE customer_id=$1")
+            .bind(new)
+            .fetch_one(&h.w.pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 1);
+
+        // Leaving and coming back later is real.
+        for (minute, kind) in [(2, "exited"), (3, "entered")] {
+            let r = row(new, kind, start + Duration::minutes(minute));
+            assert_eq!(h.call(INGEST, "POST", path, r).await.1["result"], "changed");
+        }
+    }
 }

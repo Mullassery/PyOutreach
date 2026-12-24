@@ -59,6 +59,7 @@ Settings (environment variables):
   PYOUTREACH_APNS_KEY_ID, PYOUTREACH_APNS_TEAM_ID, PYOUTREACH_APNS_TOPIC (bundle id)
   PYOUTREACH_APNS_SANDBOX          Set to 1 for development builds
   PYOUTREACH_APNS_URL              Another address to use instead of Apple's, for tests
+  PYOUTREACH_METRICS_TOKEN         Turns on /metrics for Prometheus, which must send it as a bearer token
   PYOUTREACH_POLL_MS               Worker poll interval (default 500)
   RUST_LOG                         Log level (default info)";
 
@@ -175,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
             scope: Scope::Live,
         };
         tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
             "journeys",
             50,
             poll,
@@ -203,6 +205,7 @@ async fn main() -> anyhow::Result<()> {
             scope: Scope::Live,
         };
         tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
             "messages",
             20,
             poll,
@@ -215,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
         let db = pool.clone();
         let hourly = Duration::from_secs(3600);
         tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
             "cleanup",
             i64::MAX,
             hourly,
@@ -226,6 +230,7 @@ async fn main() -> anyhow::Result<()> {
         )));
         let db = pool.clone();
         tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
             "archive",
             i64::MAX,
             hourly,
@@ -255,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
                 None => Arc::new(Standalone(app_pool.clone())),
             },
             email: Email::default(),
+            metrics_token: var("PYOUTREACH_METRICS_TOKEN"),
         };
         let bind = var("PYOUTREACH_BIND").unwrap_or_else(|| "127.0.0.1:8088".into());
         let listener = tokio::net::TcpListener::bind(&bind)
@@ -311,13 +317,31 @@ fn push_platforms(pool: &PgPool, secret: Option<String>, web: Option<WebPush>) -
     Ok(Some(push))
 }
 
-async fn poll_loop<F, Fut>(what: &str, batch: i64, poll: Duration, mut stopped: watch::Receiver<bool>, work: F)
-where
+/// How often each kind of work notes that it is alive.
+const HEARTBEAT: Duration = Duration::from_secs(15);
+
+async fn poll_loop<F, Fut>(
+    pool: PgPool,
+    what: &str,
+    batch: i64,
+    poll: Duration,
+    mut stopped: watch::Receiver<bool>,
+    work: F,
+) where
     F: Fn(i64) -> Fut,
     Fut: Future<Output = pyoutreach::Result<usize>>,
 {
+    let mut beaten: Option<std::time::Instant> = None;
     while !*stopped.borrow() {
-        let busy = match work(batch).await {
+        let done = work(batch).await;
+        if done.is_err() || beaten.is_none_or(|t| t.elapsed() >= HEARTBEAT) {
+            let error = done.as_ref().err().map(|e| e.to_string());
+            match pyoutreach::metrics::beat(&pool, what, error.as_deref(), chrono::Utc::now()).await {
+                Ok(()) => beaten = error.is_none().then(std::time::Instant::now),
+                Err(e) => tracing::warn!(error = %e, "could not note that the {what} worker is alive"),
+            }
+        }
+        let busy = match done {
             Ok(n) => n as i64 == batch,
             Err(e) => {
                 tracing::error!(error = %e, "{what} worker error");

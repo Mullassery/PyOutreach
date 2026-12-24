@@ -15,6 +15,10 @@
 //! * An old event keeps its id, so a repeat is still recognised, and loses its
 //!   data once no journey a customer is in could still look back at it.
 //!
+//! Deleting is separate, and off unless asked for: a policy can also delete
+//! archived history and analytics past an age. A person who asks to be erased
+//! is erased at once, whatever the policy.
+//!
 //! Each tenant can set a policy that the hourly sweep applies. Everything is
 //! done in small batches, in transactions, and is safe to repeat or run on
 //! several servers at once.
@@ -31,9 +35,13 @@ use crate::{audit, Error, Result, Tx};
 
 /// Rows moved per batch.
 pub const BATCH: i64 = 500;
+const DELETE_BATCH: i64 = 5000;
 /// Finished history younger than this is never archived by a policy.
 pub const MIN_EXECUTION_DAYS: u32 = 30;
 pub const MIN_EVENT_DAYS: u32 = 7;
+/// Unsubscribe links must keep working long after an email; they need its
+/// message. Late reports from providers do too.
+pub const MIN_DELETE_DAYS: u32 = 90;
 /// Events received this long before a run started are never needed by it.
 const LOOKBACK_MARGIN_HOURS: i64 = 1;
 
@@ -55,6 +63,12 @@ pub struct Policy {
     /// The data of events no running journey can still need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events_after_days: Option<u32>,
+    /// Deletes archived runs with their messages, and events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_history_after_days: Option<u32>,
+    /// Deletes what reports are made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_analytics_after_days: Option<u32>,
 }
 
 impl Policy {
@@ -65,6 +79,8 @@ impl Policy {
             ("journeys_after_days", self.journeys_after_days),
             ("audiences_after_days", self.audiences_after_days),
             ("events_after_days", self.events_after_days),
+            ("delete_history_after_days", self.delete_history_after_days),
+            ("delete_analytics_after_days", self.delete_analytics_after_days),
         ] {
             if days.is_some_and(|d| d == 0 || d > 3650) {
                 out.push(format!("{name} is 1 to 3650"));
@@ -83,6 +99,23 @@ impl Policy {
         }
         if self.events_after_days.is_some_and(|d| d < MIN_EVENT_DAYS) {
             out.push(format!("events_after_days is at least {MIN_EVENT_DAYS}"));
+        }
+        if let Some(d) = self.delete_history_after_days {
+            if d < MIN_DELETE_DAYS {
+                out.push(format!("delete_history_after_days is at least {MIN_DELETE_DAYS}"));
+            }
+            match self.executions_after_days {
+                None => {
+                    out.push("delete_history_after_days deletes what is archived: set executions_after_days too".into())
+                }
+                Some(a) if d <= a => {
+                    out.push("delete_history_after_days must be more than executions_after_days".into())
+                }
+                Some(_) => {}
+            }
+        }
+        if self.delete_analytics_after_days.is_some_and(|d| d < MIN_DELETE_DAYS) {
+            out.push(format!("delete_analytics_after_days is at least {MIN_DELETE_DAYS}"));
         }
         out
     }
@@ -497,13 +530,87 @@ pub async fn compact_events(pool: &PgPool, tenant: Uuid, before: DateTime<Utc>, 
     Ok(sqlx::query(&format!(
         "UPDATE event_inbox SET data='{{}}'::jsonb, compacted_at=$3 WHERE seq IN (
             SELECT i.seq FROM event_inbox i WHERE i.tenant_id=$1 AND i.compacted_at IS NULL AND i.received_at < $2
-              AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.tenant_id=i.tenant_id AND e.customer_id=i.customer_id
-                  AND e.finished_at IS NULL AND i.received_at >= e.created_at - interval '{LOOKBACK_MARGIN_HOURS} hours')
-            ORDER BY i.seq LIMIT {BATCH} FOR UPDATE SKIP LOCKED)"
+              AND {} ORDER BY i.seq LIMIT {BATCH} FOR UPDATE SKIP LOCKED)",
+        unneeded_event()
     ))
     .bind(tenant)
     .bind(before)
     .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+// ---- Deleting by age ----
+
+/// Archived runs `a` that must be remembered so that someone is not let into
+/// a journey again: it allows one entry, or its cooldown is not over. $3 is now.
+const REMEMBERED: &str = "EXISTS (SELECT 1 FROM journeys j LEFT JOIN journey_versions v ON v.journey_id=j.id
+        AND v.version=COALESCE(j.published_version, (SELECT max(version) FROM journey_versions WHERE journey_id=j.id))
+    CROSS JOIN LATERAL (VALUES (v.graph->'reentry'), (j.draft->'reentry')) g(rule)
+    WHERE j.id=a.journey_id AND j.archived_at IS NULL AND (g.rule->>'mode'='once' OR (g.rule->>'mode'='after_exit'
+        AND a.finished_at + make_interval(secs => COALESCE((g.rule->>'cooldown_seconds')::float8, 0)) > $3)))";
+
+/// Events `i` that no run of that customer still going could look back at.
+fn unneeded_event() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM executions e WHERE e.tenant_id=i.tenant_id AND e.customer_id=i.customer_id
+            AND e.finished_at IS NULL AND i.received_at >= e.created_at - interval '{LOOKBACK_MARGIN_HOURS} hours')"
+    )
+}
+
+/// Deletes one batch of archived runs that finished before `before`, with
+/// their messages, and of events received before it. A run that must be
+/// remembered for its journey's re-entry rule keeps only who and when.
+pub async fn delete_history(pool: &PgPool, tenant: Uuid, before: DateTime<Utc>, now: DateTime<Utc>) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    let emptied = sqlx::query(&format!(
+        "WITH old AS (SELECT a.id FROM archived_executions a WHERE a.tenant_id=$1 AND a.finished_at < $2 AND {REMEMBERED}
+                AND (a.steps <> '[]' OR a.vars <> '{{}}' OR a.event IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM archived_messages m WHERE m.execution_id=a.id))
+                LIMIT {BATCH} FOR UPDATE OF a SKIP LOCKED),
+              gone AS (DELETE FROM archived_messages WHERE execution_id IN (SELECT id FROM old))
+         UPDATE archived_executions SET steps='[]', vars='{{}}', event=NULL WHERE id IN (SELECT id FROM old)"
+    ))
+    .bind(tenant)
+    .bind(before)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    // Their messages go with them.
+    let deleted = sqlx::query(&format!(
+        "DELETE FROM archived_executions WHERE id IN (SELECT a.id FROM archived_executions a
+            WHERE a.tenant_id=$1 AND a.finished_at < $2 AND NOT {REMEMBERED} LIMIT {BATCH} FOR UPDATE OF a SKIP LOCKED)"
+    ))
+    .bind(tenant)
+    .bind(before)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let events = sqlx::query(&format!(
+        "DELETE FROM event_inbox WHERE seq IN (SELECT i.seq FROM event_inbox i WHERE i.tenant_id=$1 AND i.received_at < $2
+            AND {} ORDER BY i.received_at LIMIT {DELETE_BATCH} FOR UPDATE SKIP LOCKED)",
+        unneeded_event()
+    ))
+    .bind(tenant)
+    .bind(before)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(emptied + deleted + events)
+}
+
+/// Deletes one batch of analytics events that happened before `before`.
+pub async fn delete_analytics(pool: &PgPool, tenant: Uuid, before: DateTime<Utc>) -> Result<u64> {
+    Ok(sqlx::query(&format!(
+        "DELETE FROM analytics_events WHERE ctid IN (SELECT ctid FROM analytics_events
+            WHERE tenant_id=$1 AND occurred_at < $2 LIMIT {DELETE_BATCH} FOR UPDATE SKIP LOCKED)"
+    ))
+    .bind(tenant)
+    .bind(before)
     .execute(pool)
     .await?
     .rows_affected())
@@ -581,6 +688,12 @@ pub async fn sweep(pool: &PgPool, now: DateTime<Utc>) -> Result<u64> {
         if let Some(d) = p.events_after_days {
             done += compact_events(pool, tenant, days(d.max(MIN_EVENT_DAYS)), now).await?;
         }
+        if let Some(d) = p.delete_history_after_days {
+            done += delete_history(pool, tenant, days(d.max(MIN_DELETE_DAYS)), now).await?;
+        }
+        if let Some(d) = p.delete_analytics_after_days {
+            done += delete_analytics(pool, tenant, days(d.max(MIN_DELETE_DAYS))).await?;
+        }
     }
     Ok(done)
 }
@@ -643,13 +756,36 @@ pub async fn preview(pool: &PgPool, tenant: Uuid, now: DateTime<Utc>) -> Result<
             count(
                 format!(
                     "SELECT 1 FROM event_inbox i WHERE i.tenant_id=$1 AND i.compacted_at IS NULL AND i.received_at < $2
-                     AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.tenant_id=i.tenant_id AND e.customer_id=i.customer_id
-                        AND e.finished_at IS NULL AND i.received_at >= e.created_at - interval '{LOOKBACK_MARGIN_HOURS} hours')"
+                     AND {}",
+                    unneeded_event()
                 ),
                 days(d.max(MIN_EVENT_DAYS))
             )
             .await?
         );
+    }
+    if let Some(d) = p.delete_history_after_days {
+        let at = days(d.max(MIN_DELETE_DAYS));
+        let runs: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM archived_executions a WHERE a.tenant_id=$1 AND a.finished_at < $2 AND NOT {REMEMBERED}"
+        ))
+        .bind(tenant)
+        .bind(at)
+        .bind(now)
+        .fetch_one(pool)
+        .await?;
+        let events = count(
+            format!(
+                "SELECT 1 FROM event_inbox i WHERE i.tenant_id=$1 AND i.received_at < $2 AND {}",
+                unneeded_event()
+            ),
+            at,
+        );
+        out["delete"] = json!({"archived_executions": runs, "events": events.await?});
+    }
+    if let Some(d) = p.delete_analytics_after_days {
+        let sql = "SELECT 1 FROM analytics_events WHERE tenant_id=$1 AND occurred_at < $2";
+        out["delete_analytics_events"] = json!(count(sql.into(), days(d.max(MIN_DELETE_DAYS))).await?);
     }
     let pending: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM journeys WHERE tenant_id=$1 AND archive_requested_at IS NOT NULL AND archived_at IS NULL ORDER BY name",

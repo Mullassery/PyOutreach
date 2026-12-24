@@ -127,6 +127,11 @@ pub struct Settings {
     /// Where test email may go: addresses, or `@domain` for a whole domain.
     #[sqlx(json)]
     pub test_recipients: Vec<String>,
+    /// Webhook steps' calls to one server, in all journeys together. Over it,
+    /// steps wait their turn.
+    pub webhook_calls_per_minute: i32,
+    /// Posts to one journey's own address. Over it, they are answered 429.
+    pub hook_posts_per_minute: i32,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -137,13 +142,16 @@ impl Default for Settings {
             quiet_hours: None,
             require_email_approval: false,
             test_recipients: vec![],
+            webhook_calls_per_minute: 600,
+            hook_posts_per_minute: 600,
         }
     }
 }
 
 pub async fn settings(pool: &PgPool, tenant: Uuid) -> Result<Settings> {
     Ok(sqlx::query_as(
-        "SELECT unknown_events, max_event_age_seconds, require_sandbox, quiet_hours, require_email_approval, test_recipients FROM tenant_settings WHERE tenant_id=$1",
+        "SELECT unknown_events, max_event_age_seconds, require_sandbox, quiet_hours, require_email_approval, test_recipients,
+            webhook_calls_per_minute, hook_posts_per_minute FROM tenant_settings WHERE tenant_id=$1",
     )
     .bind(tenant)
     .fetch_optional(pool)
@@ -157,6 +165,14 @@ pub async fn save_settings(pool: &PgPool, tenant: Uuid, s: &Settings, actor: &st
             "unknown_events must be accept or quarantine, and max_event_age_seconds above 0".into(),
         ));
     }
+    for (name, n) in [
+        ("webhook_calls_per_minute", s.webhook_calls_per_minute),
+        ("hook_posts_per_minute", s.hook_posts_per_minute),
+    ] {
+        if !(1..=100_000).contains(&n) {
+            return Err(Error::Invalid(format!("{name} is 1 to 100000")));
+        }
+    }
     if let Some(q) = &s.quiet_hours {
         q.check().map_err(Error::Invalid)?;
     }
@@ -168,9 +184,11 @@ pub async fn save_settings(pool: &PgPool, tenant: Uuid, s: &Settings, actor: &st
     }
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO tenant_settings VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (tenant_id)
+        "INSERT INTO tenant_settings (tenant_id, unknown_events, max_event_age_seconds, require_sandbox, quiet_hours,
+            require_email_approval, test_recipients, webhook_calls_per_minute, hook_posts_per_minute)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (tenant_id)
          DO UPDATE SET unknown_events=$2, max_event_age_seconds=$3, require_sandbox=$4, quiet_hours=$5,
-            require_email_approval=$6, test_recipients=$7",
+            require_email_approval=$6, test_recipients=$7, webhook_calls_per_minute=$8, hook_posts_per_minute=$9",
     )
     .bind(tenant)
     .bind(&s.unknown_events)
@@ -179,6 +197,8 @@ pub async fn save_settings(pool: &PgPool, tenant: Uuid, s: &Settings, actor: &st
     .bind(s.quiet_hours.as_ref().map(|q| json!(q)))
     .bind(s.require_email_approval)
     .bind(json!(s.test_recipients))
+    .bind(s.webhook_calls_per_minute)
+    .bind(s.hook_posts_per_minute)
     .execute(&mut *tx)
     .await?;
     audit(&mut tx, now, tenant, actor, "settings.save", "settings", json!(s)).await?;
@@ -717,6 +737,7 @@ pub async fn health(pool: &PgPool, tenant: Uuid, now: DateTime<Utc>) -> Result<V
 
 /// Quarantine can hold personal data, so it does not keep it for ever.
 pub async fn purge(pool: &PgPool, now: DateTime<Utc>) -> Result<u64> {
+    crate::limits::purge(pool, now).await?;
     Ok(sqlx::query("DELETE FROM quarantine WHERE created_at < $1")
         .bind(now - Duration::days(QUARANTINE_DAYS))
         .execute(pool)

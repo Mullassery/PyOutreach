@@ -15,7 +15,7 @@ PyCustomerHub owns profiles, identity, events, audiences and consent decisions. 
 |---|---|---|
 | PyCustomerHub | Profiles and consent decisions read on demand; its signed webhook sends events, merges and erasures. Its audience changes come through PyReverseETL | `tests/integration/test_pycustomerhub.py`, against the real API and worker |
 | Squid-CRM | Through PyCustomerHub, or directly with its signed webhook | `tests/integration/test_squid_crm.py`, against the real `squid-crm-server` |
-| PyReverseETL | PyCustomerHub's audience changes, incrementally; or a journey's own address | `tests/integration/test_pyreverseetl.py`, running the real command |
+| PyReverseETL | PyCustomerHub's audience changes, incrementally; or a journey's own address | `tests/integration/test_pyreverseetl.py`, running the real command; `tests/integration/test_audience_route.py`, from an event in PyCustomerHub to a sent message |
 | PyTagShield | Its webhook destination, for website and app events | `tests/integration/test_pytagshield.py`, against the real `pytagshield-server` |
 | PyTagManager | Through PyTagShield; no direct link | |
 | PyConsent | Signed `consent-event.v1` changes; the same `evaluate` rules | `tests/integration/test_privacy.py`, with the real package |
@@ -87,6 +87,15 @@ pyreverseetl execute to_pyoutreach --idempotency-store sent.db --dlq-store dlq.d
 Run `execute` on a schedule. The idempotency store makes each run send only new changes, but correctness does not depend on it: PyOutreach checks every row against the last change it recorded for that customer and audience. A repeat is ignored, an older row is stale and dropped (an old `entered` cannot undo a later `exited`), and only a newer row that changes membership starts or exits a journey. If the store is lost, everything is sent again and only real changes take effect. For the first load of an existing audience, add `?seed=true` to the URL: members are recorded and no journey starts.
 
 A row needs `audience_id` (or `?audience_id=`) and `profile_id` or `customer_id`. `kind` is `entered` or `exited`, and `created_at` orders changes. Other columns are ignored and not stored.
+
+When a visitor turns out to be a known customer, PyCustomerHub ends the visitor's membership and enters the customer at the same instant. PyOutreach treats that as one person who stayed: no exit, no second entry.
+
+An ingest key belongs to one tenant, and a row of another tenant is refused. The view holds every tenant's rows, so if PyCustomerHub serves several, give each tenant its own view, workflow and activation:
+
+```sql
+CREATE VIEW pyoutreach_audience_changes_acme AS
+SELECT * FROM pyoutreach_audience_changes WHERE tenant_id = '6f1c1c1e-0000-4000-8000-000000000001';
+```
 
 ## PyTagShield
 
@@ -206,6 +215,26 @@ def verify(secret: str, header: str, body: bytes, tolerance: int = 300) -> bool:
 
 Answer 2xx with a JSON object to have it kept in `vars`. Answer 429 or 5xx to be asked again later, and any other 4xx to refuse.
 
-## Delivery reports
+## Email providers' reports
 
-To use `wait_for: "delivered"`, send your provider's delivery reports in as events: `POST /v1/events` with `event_type` `email.delivered` (or `sms.delivered`, `push.delivered`, `whatsapp.delivered`) and the PyOutreach message id in `data.message_id`. Opens and clicks are recorded by PyOutreach itself.
+Your provider can say what became of each email: delivered, bounced, complained, opened, clicked. PyOutreach records them as `email.delivered`, `email.bounced` and so on, for journeys to wait for and for reports, and stops writing to addresses that bounced for good or complained. A complaint also counts as an unsubscribe.
+
+1. Put the secret below in `PYOUTREACH_SECRET_<NAME>`, assign it to the tenant in `PYOUTREACH_TENANT_SECRETS`, and name it as `webhook_secret_env` in `PUT /v1/email-provider`.
+2. At the provider, send events to `https://<your server>/v1/webhooks/email/<tenant id>`.
+
+| Provider | The secret | Notes |
+|---|---|---|
+| SendGrid | The public key of the signed event webhook | Turn on "Signed Event Webhook" |
+| Mailgun | The HTTP webhook signing key | One webhook per event |
+| Resend | The webhook's signing secret, `whsec_...` | |
+| Postmark | A long random password of your own | Put it in the address: `https://pyoutreach:<password>@<your server>/...` |
+| Amazon SES | A long random password of your own | With `provider: smtp`. An SNS topic with an HTTPS subscription to `https://pyoutreach:<password>@<your server>/...`; the subscription confirms itself. Include the original headers in the notifications, or use event publishing |
+| Any other server | A long random password of your own | With `provider: smtp`. Post `{"events": [{"type", "message_id", "recipient", "permanent", "reason", "url", "occurred_at"}]}` with that password as basic auth. `message_id` is in the email's `X-PyOutreach-Message` header |
+
+A request that cannot prove itself is answered 401 and changes nothing. Reports may come twice or late; each counts once, and an open or click that both PyOutreach and the provider count is one. Temporary bounces are recorded with `permanent: false` and suppress nothing. After changing provider, late reports from the old one are refused.
+
+Opens and clicks in the first two minutes, and opens by Apple Mail's preloading, are recorded apart from the reader's own, so neither hides the other. `ignore_scanner_opens` leaves them out of a journey's decisions.
+
+## Delivery reports of other channels
+
+To use `wait_for: "delivered"`, send that channel's delivery reports in as events: `POST /v1/events` with `event_type` `sms.delivered`, `push.delivered` or `whatsapp.delivered` and the PyOutreach message id in `data.message_id`. `email.bounced` sent this way is recorded but suppresses nothing: use the address above for email.

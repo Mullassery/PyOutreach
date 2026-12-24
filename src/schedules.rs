@@ -323,6 +323,13 @@ pub async fn hooked(intake: &Intake, token: &str, body: Value, key: Option<&str>
     let Some((tenant, journey)) = found else {
         return Err(Error::NotFound("hook"));
     };
+    let limit = crate::quality::settings(&intake.pool, tenant)
+        .await?
+        .hook_posts_per_minute;
+    let now = intake.clock.now();
+    if let Some(wait) = crate::limits::take(&intake.pool, &format!("hook:{journey}"), limit, now).await? {
+        return Err(Error::TooMany(wait.num_seconds()));
+    }
     let raw: Option<Value> = sqlx::query_scalar(
         "SELECT v.graph FROM journeys j JOIN journey_versions v ON v.journey_id=j.id AND v.version=j.published_version
          WHERE j.id=$1",

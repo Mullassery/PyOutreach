@@ -20,6 +20,7 @@ use crate::clock::Clock;
 use crate::condition::Context;
 use crate::graph::{choose_branch, key_value, Graph, Node, NodeKind, Reached, JOURNEY_FINISHED};
 use crate::intake::{event_view, last_seq, lock_customer, stored_graph, Event, Intake};
+use crate::quality::settings;
 use crate::timing::Ends;
 use crate::{audiences, privacy, Error, Tx};
 
@@ -340,7 +341,13 @@ impl Runner {
                 .await?;
                 match peek {
                     Some(p) if self.wait_over(node, &p, &profile, now) => {
-                        Some((p.step_no, self.call(claim, node, &p, &profile).await?))
+                        match self.call(claim, node, &p, &profile).await? {
+                            Called::Later(wait, why) => {
+                                self.put_off(claim, now + wait, &why).await?;
+                                return Ok(Step::Stopped);
+                            }
+                            called => Some((p.step_no, called)),
+                        }
                     }
                     _ => None,
                 }
@@ -785,6 +792,7 @@ impl Runner {
                         Some(f) => go(f, json!({"failed": why})),
                         None => return Err(StepError::Permanent(format!("the webhook failed: {why}"))),
                     },
+                    Called::Later(_, why) => return Err(StepError::Retry(why)),
                     Called::Skipped(why) => go(on_failure.as_deref().unwrap_or(next), json!({"skipped": why})),
                 }
             }
@@ -996,6 +1004,8 @@ pub enum Called {
     Refused(String),
     /// Not called, because the customer's data may not go there.
     Skipped(String),
+    /// Not called yet: that server has had all the calls it may get for now.
+    Later(Duration, String),
 }
 
 async fn queue(
@@ -1162,6 +1172,22 @@ impl Runner {
         }
     }
 
+    /// Hands the execution back until `at`. Waiting its turn is not a failure,
+    /// so it does not count as an attempt.
+    async fn put_off(&self, claim: &Claim, at: DateTime<Utc>, why: &str) -> crate::Result<()> {
+        sqlx::query(
+            "UPDATE executions SET wake_at=$3, last_error=$4, attempts=GREATEST(attempts-1, 0), lease_token=NULL, lease_until=NULL
+             WHERE id=$1 AND lease_token=$2",
+        )
+        .bind(claim.id)
+        .bind(claim.lease_token)
+        .bind(at)
+        .bind(why)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Makes the call a webhook step describes. Fails to retry later when
     /// the other side may come back; gives up as `Refused` when it will not.
     async fn call(&self, claim: &Claim, node: &Node, state: &State, profile: &Value) -> Result<Called, StepError> {
@@ -1216,6 +1242,13 @@ impl Runner {
             },
         };
         let text = body.to_string();
+        let host = url.host_str().unwrap_or_default();
+        let limit = settings(&self.pool, claim.tenant_id).await?.webhook_calls_per_minute;
+        let key = format!("call:{}:{host}", claim.tenant_id);
+        if let Some(wait) = crate::limits::take(&self.pool, &key, limit, self.clock.now()).await? {
+            let why = format!("waiting: {host} gets at most {limit} calls a minute");
+            return Ok(Called::Later(wait, why));
+        }
         let timeout = std::time::Duration::from_secs(WEBHOOK_TIMEOUT_SECONDS);
         let client = if private_webhooks() {
             reqwest::Client::builder()

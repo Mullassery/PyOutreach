@@ -300,8 +300,13 @@ class Client:
         journeys_after_days: Optional[int] = None,
         audiences_after_days: Optional[int] = None,
         events_after_days: Optional[int] = None,
+        delete_history_after_days: Optional[int] = None,
+        delete_analytics_after_days: Optional[int] = None,
     ) -> Json:
-        """What the hourly sweep archives, by age in days. ``None`` means never."""
+        """What the hourly sweep archives and deletes, by age in days.
+
+        ``None`` means never. What is deleted cannot be brought back.
+        """
         body = {
             k: v
             for k, v in {
@@ -309,6 +314,8 @@ class Client:
                 "journeys_after_days": journeys_after_days,
                 "audiences_after_days": audiences_after_days,
                 "events_after_days": events_after_days,
+                "delete_history_after_days": delete_history_after_days,
+                "delete_analytics_after_days": delete_analytics_after_days,
             }.items()
             if v is not None
         }
@@ -412,6 +419,19 @@ class Client:
     def set_email_provider(self, provider: str, sender: str, **settings: Json) -> Json:
         """``provider``: sendgrid, postmark, mailgun, resend or smtp."""
         return self.request("PUT", "/v1/email-provider", {"provider": provider, "from": sender, **settings})
+
+    def suppressions(self, limit: int = 100) -> Json:
+        """Who gets no email because it bounced or they complained, newest first."""
+        return self.request("GET", f"/v1/suppressions?limit={int(limit)}")
+
+    def suppress(self, addresses: Iterable[str], reason: str) -> int:
+        """Add addresses, such as an earlier provider's list. ``reason``: bounced or complained."""
+        body = {"addresses": list(addresses), "reason": reason}
+        return self.request("POST", "/v1/suppressions", body, retry=True)["added"]
+
+    def unsuppress(self, addresses: Iterable[str]) -> int:
+        """Let these addresses have email again."""
+        return self.request("POST", "/v1/suppressions/remove", {"addresses": list(addresses)}, retry=True)["removed"]
 
     def client_token(self, customer_id: str) -> Json:
         """A one-hour token for the push SDK of this signed-in customer."""
