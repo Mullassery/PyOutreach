@@ -136,7 +136,7 @@ pub fn lift((x1, n1): (u64, u64), (x0, n0): (u64, u64)) -> Option<Lift> {
         rate_difference: pa - pb,
         low,
         high,
-        relative: (pb > 0.0).then(|| pa / pb - 1.0),
+        relative: (pb > 0.0).then_some(pa / pb - 1.0),
         p_value,
         verdict: match (enough, low > 0.0, high < 0.0) {
             (false, _, _) => "too_few_people",
