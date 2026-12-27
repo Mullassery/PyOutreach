@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1] - 2026-12-27
+
+### Changed
+
+- Package metadata names Georgi Mammen Mullassery as author.
+
 ## [0.2.0] - 2026-12-24
 
 The database is updated when the server starts (`0012_delivery.sql`).

@@ -4,6 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pyoutreach"
+authors = [{ name = "Georgi Mammen Mullassery", email = "mullassery@gmail.com" }]
 dynamic = ["version"]
 description = "Self-hosted customer journey orchestration on Postgres: journeys, email studio, push and consent, with a Python client"
 readme = "README.md"
@@ -24,6 +25,7 @@ classifiers = [
 ]
 
 [project.urls]
+Homepage = "https://github.com/Mullassery/PyOutreach"
 Repository = "https://github.com/Mullassery/PyOutreach"
 Documentation = "https://github.com/Mullassery/PyOutreach/tree/main/docs"
 Issues = "https://github.com/Mullassery/PyOutreach/issues"
