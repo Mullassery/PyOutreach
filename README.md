@@ -59,7 +59,7 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 - **Not a hosted service.** You run the server and the database yourself.
 - **Not a CDP.** It keeps the customers and events its journeys need. For identity resolution, profile merging and audiences across sources, pair it with [PyCustomerHub](https://github.com/Mullassery/PyCustomerHub).
 - **Not an SMS or WhatsApp gateway.** Those channels go out through your own delivery webhook.
-- **Not hardened at scale.** It is alpha: tested against real Postgres, but not run in production at scale or independently security-reviewed.
+- **Not hardened at scale.** It is beta: tested against real Postgres, but not run in production at scale or independently security-reviewed.
 
 ## Project status
 
