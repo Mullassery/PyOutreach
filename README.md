@@ -63,7 +63,7 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 
 ## Project status
 
-**Beta.** Version `0.2.0`. The engine, API, journey canvas, Email Studio, report screens and integrations are built and tested against real Postgres (CI runs on Postgres 16). **Still alpha:** sending through the real email and push services, and the iOS, Android and web push SDKs, which have only been tested against local stand-ins. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
+**Beta.** Version `0.2.1`. The engine, API, journey canvas, Email Studio, report screens and integrations are built and tested against real Postgres (CI runs on Postgres 16). **Still alpha:** sending through the real email and push services, and the iOS, Android and web push SDKs, which have only been tested against local stand-ins. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
 
 ## What is tested
 

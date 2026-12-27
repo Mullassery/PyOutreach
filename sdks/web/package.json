@@ -1,5 +1,11 @@
 {
   "name": "pyoutreach-web",
+  "author": "Georgi Mammen Mullassery <mullassery@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mullassery/PyOutreach.git",
+    "directory": "sdks/web"
+  },
   "version": "0.1.0",
   "description": "Web push for PyOutreach",
   "license": "Apache-2.0",
