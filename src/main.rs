@@ -43,6 +43,8 @@ Settings (environment variables):
                                    Squid-CRM's webhooks directly. Not with PYOUTREACH_HUB_URL
   PYOUTREACH_CONSENT_SECRET        Secret that signs PyConsent's events
   PYOUTREACH_DSR_SECRET            Secret that signs PyDSR's tasks
+  PYOUTREACH_PYTAGSHIELD_SALT      PyTagShield's pseudonymize_salt, so that erasing someone also finds
+                                   the visits it sent under their scrambled id
   PYOUTREACH_DELIVERY_URL          Where messages without their own provider are posted
   PYOUTREACH_DELIVERY_TOKEN        Bearer token for that address
   PYOUTREACH_DELIVERY_DEDUPLICATES Set to 1 if it honours Idempotency-Key
@@ -249,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
             hub_secret: var("PYOUTREACH_HUB_WEBHOOK_SECRET"),
             consent_secret: var("PYOUTREACH_CONSENT_SECRET"),
             dsr_secret: var("PYOUTREACH_DSR_SECRET"),
+            tag_salt: var("PYOUTREACH_PYTAGSHIELD_SALT"),
             client_secret,
             push_hosts: WEB_PUSH_HOSTS.iter().map(|h| h.to_string()).collect(),
             vapid_public_key,

@@ -153,6 +153,7 @@ pub async fn run_due(pool: &PgPool, clock: &Clock, scope: Scope, limit: i64) -> 
     let intake = Intake {
         pool: pool.clone(),
         clock: clock.clone(),
+        tag_salt: None,
     };
     let mut started = 0;
     for (journey, tenant, next, run, cursor, raw) in due {

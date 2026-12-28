@@ -74,14 +74,14 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 | Journeys, waits, schedules, limits | **Well** | Real PostgreSQL, with a crash at each step and waits of up to a year | No known gap |
 | Sending each message once | **Well** | The server killed 24 times under load, provider outages of hours, 4 workers at once | A provider that ignores the repeat id can still send twice |
 | Audiences from PyCustomerHub through PyReverseETL | **Well** | All three real programs, with merges, erasure and outages | Real Kafka (a built-in test broker is used); several tenants in one hub |
-| Consent, restrictions, erasure | **Well** | The real PyConsent, PyDSR and PyCustomerHub | Erasing visits that PyTagShield sent under a scrambled id: name that id in the request too |
+| Consent, restrictions, erasure | **Well** | The real PyConsent, PyDSR and PyCustomerHub | Without `PYOUTREACH_PYTAGSHIELD_SALT`, visits that PyTagShield sent under a scrambled id are not found: name that id in the request too |
 | Analytics, experiments, holdouts | **Well** | Real PostgreSQL | Reports of opens run high, because mail scanners open messages |
 | Journey canvas and Email Studio | **Partly** | The server side is tested; the pages are not in the automated tests | Phones, and languages other than English |
 | Email sending and provider reports (SendGrid, Postmark, Mailgun, Resend, SES) | **Partly** | Local stand-ins, signed the way each provider documents | The providers themselves |
 | Mobile push, and the iOS and Android SDKs | **Partly** | Unit tests, with local stand-ins for Apple and Google | Apple's and Google's services, and real phones |
 | Web push and the web SDK | **Partly** | The standard's own encryption example, and a simulated browser | Real browsers and push services |
 
-Last checked: 2026-12-23.
+Last checked: 2026-12-28.
 
 ## Installation
 

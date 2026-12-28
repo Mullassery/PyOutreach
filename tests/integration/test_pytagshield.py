@@ -8,6 +8,8 @@ database), psql on PATH, and PYTAGSHIELD_BIN: the pytagshield-server command
 (`cargo build -p pytagshield-server` in PyTagShield).
 """
 
+import hashlib
+import hmac
 import json
 import os
 import subprocess
@@ -154,6 +156,35 @@ class PyTagShieldTest(unittest.TestCase):
                             "consent": {"analytics": False}})
         time.sleep(1)
         self.assertEqual(len(self.rows("event_name='page_view'")), 1)
+
+    def erase(self, customer):
+        body = json.dumps({"schema": "dsr-task.v1", "task_id": "t", "request_id": "r", "request_type": "erasure",
+                           "subject_id": customer, "identifiers": {"customer_id": customer}}).encode()
+        t = int(time.time())
+        mac = hmac.new(b"dsr-test-secret", f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+        request = urllib.request.Request(f"{self.client.url}/v1/dsr/tasks?tenant_id={TENANT}", body, method="POST",
+                                         headers={"content-type": "application/json", "x-dsr-signature": f"t={t},v1={mac}"})
+        with urllib.request.urlopen(request, timeout=10) as r:
+            return json.loads(r.read())["outcome"]
+
+    def test_erasure_covers_visits_under_a_scrambled_id(self):
+        # The site sends the customer id, and PyTagShield scrambles it.
+        def visit(who, name):
+            sent = self.visitors.send({"event": name, "distinct_id": who, "properties": {}, "consent": {"analytics": True}})
+            self.assertLess(sent[0], 300)
+
+        visit("tag-cy", "cy_before")
+        visit("tag-di", "di_before")
+        for name in ("cy_before", "di_before"):
+            eventually(lambda: self.rows(f"event_name='{name}'"), name)  # noqa: B023
+        self.assertEqual(self.erase("tag-cy"), "done")
+        self.assertEqual(self.rows("event_name='cy_before'"), [])
+        visit("tag-cy", "cy_after")
+        visit("tag-di", "di_after")
+        eventually(lambda: self.rows("event_name='di_after'"), "someone else's visits still count")
+        time.sleep(1)
+        self.assertEqual(self.rows("event_name='cy_after'"), [])
+        self.assertEqual(len(self.rows("event_name='di_before'")), 1)
 
     def test_customer_events_reach_journeys(self):
         self.client.save_template("upgraded", "sms", "Thanks for upgrading to {{ event.plan }}")

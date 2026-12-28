@@ -102,6 +102,7 @@ impl World {
         Intake {
             pool: self.pool.clone(),
             clock: self.clock.clone(),
+            tag_salt: None,
         }
     }
     pub fn runner(&self) -> Runner {

@@ -5,7 +5,8 @@
 //! other repositories in the stack:
 //!
 //! * `erasure`: everything about the person is deleted, and their id is kept
-//!   as a fingerprint so a late event or a repeated sync is ignored.
+//!   as a fingerprint so a late event or a repeated sync is ignored. Visits
+//!   that PyTagShield sent under their scrambled id go too, given its salt.
 //! * `access`, `portability`: what is held, in `data`.
 //! * `restriction` (Art. 18): journeys stop, nothing is sent, none starts.
 //! * `objection` (Art. 21): no more marketing; transactional messages go on.
@@ -81,12 +82,99 @@ pub(crate) async fn remember_erased(tx: &mut Tx<'_>, tenant: Uuid, ids: &[String
     Ok(())
 }
 
+/// What PyTagShield sends instead of this `distinct_id`: the same value as
+/// `pytagshield_core::minimize::salted_hash`.
+fn scramble(salt: &str, id: &str) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(format!("{salt}\u{1f}{id}"))))
+}
+
+/// The scrambled forms of these ids. An email address may have been sent as
+/// typed or in lower case.
+fn scrambled<'a>(salt: &str, ids: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for id in ids.into_iter().map(str::trim) {
+        // PyTagShield's own name for an event without an id is not a person,
+        // and an id that is scrambled already is never scrambled again.
+        if id.is_empty() || id == "_anonymous" || id.starts_with("sha256:") {
+            continue;
+        }
+        out.insert(scramble(salt, id));
+        if id.contains('@') {
+            out.insert(scramble(salt, &id.to_lowercase()));
+        }
+    }
+    out
+}
+
+/// Every id known to be this customer: merged ones, consent subjects, visitors.
+pub(crate) async fn ids_of(db: &mut PgConnection, tenant: Uuid, customer: &str) -> Result<Vec<String>> {
+    let mut ids: Vec<String> = sqlx::query_scalar(
+        "SELECT alias_id FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2
+         UNION SELECT subject_id FROM consent_state WHERE tenant_id=$1 AND customer_id=$2
+         UNION SELECT anonymous_id FROM analytics_identities WHERE tenant_id=$1 AND customer_id=$2",
+    )
+    .bind(tenant)
+    .bind(customer)
+    .fetch_all(db)
+    .await?;
+    if !ids.iter().any(|id| id == customer) {
+        ids.push(customer.to_string());
+    }
+    Ok(ids)
+}
+
+/// The scrambled ids PyTagShield may have sent for this customer, given what
+/// `ids_of` found and the email address in a stored profile.
+pub(crate) async fn scrambled_ids_of(
+    db: &mut PgConnection,
+    tenant: Uuid,
+    salt: &str,
+    customer: &str,
+    ids: &[String],
+) -> Result<BTreeSet<String>> {
+    let emails: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT unnest(ARRAY[profile->>'email', profile #>> '{core/contact@1.0,email}'])
+         FROM customers WHERE tenant_id=$1 AND customer_id=$2",
+    )
+    .bind(tenant)
+    .bind(customer)
+    .fetch_all(db)
+    .await?;
+    let emails = emails.iter().flatten();
+    Ok(scrambled(salt, ids.iter().chain(emails).map(String::as_str)))
+}
+
+/// Those of these visitors that are not known to be someone other than
+/// `person`. A browser can be shared.
+pub(crate) async fn not_of_others(
+    db: &mut PgConnection,
+    tenant: Uuid,
+    visitors: &BTreeSet<String>,
+    person: &[String],
+) -> Result<Vec<String>> {
+    let visitors: Vec<&str> = visitors.iter().map(String::as_str).collect();
+    Ok(sqlx::query_scalar(
+        "SELECT v FROM unnest($2::text[]) v WHERE NOT EXISTS (SELECT 1 FROM analytics_identities i
+            WHERE i.tenant_id=$1 AND i.anonymous_id=v AND i.customer_id <> ALL($3))",
+    )
+    .bind(tenant)
+    .bind(visitors)
+    .bind(person)
+    .fetch_all(db)
+    .await?)
+}
+
 /// The person came back: accept their data again.
-pub async fn forget_erasure(pool: &PgPool, tenant: Uuid, id: &str, actor: &str, now: DateTime<Utc>) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    let n = sqlx::query("DELETE FROM erased_customers WHERE tenant_id=$1 AND fingerprint=$2")
+pub async fn forget_erasure(intake: &Intake, tenant: Uuid, id: &str, actor: &str) -> Result<()> {
+    let now = intake.clock.now();
+    let mut prints = vec![fingerprint(tenant, id)];
+    if let Some(salt) = &intake.tag_salt {
+        prints.extend(scrambled(salt, [id]).iter().map(|s| fingerprint(tenant, s)));
+    }
+    let mut tx = intake.pool.begin().await?;
+    let n = sqlx::query("DELETE FROM erased_customers WHERE tenant_id=$1 AND fingerprint=ANY($2)")
         .bind(tenant)
-        .bind(fingerprint(tenant, id))
+        .bind(prints)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -240,17 +328,22 @@ pub async fn handle(intake: &Intake, tenant: Uuid, task: &Task) -> Result<Answer
         return Err(Error::Invalid("unsupported schema, expected dsr-task.v1".into()));
     }
     let now = intake.clock.now();
-    let found = find(&intake.pool, tenant, task).await?;
+    let found = find(intake, tenant, task).await?;
     let result = match task.request_type.as_str() {
         // Does not depend on finding the person.
         "automated_decision_review" => answer("not_found", "no_automated_decisions"),
         // Never report "not found" for someone who could not be looked up.
         _ if found.unsearchable => answer("failed", "needs_profile_id"),
         "erasure" => {
-            let mut deleted = false;
+            // Asked first: erasing the customer deletes these visits as well.
+            let visitors = visitors_of(intake, tenant, &found).await?;
+            let mut deleted = visited(&intake.pool, tenant, &visitors).await?;
             for id in &found.ids {
                 deleted |= known(&intake.pool, tenant, id).await?;
                 intake.erase_customer(tenant, id, "pydsr").await?;
+            }
+            for visitor in &found.visitors {
+                intake.erase_customer(tenant, visitor, "pydsr").await?;
             }
             let mut tx = intake.pool.begin().await?;
             sqlx::query("DELETE FROM consent_state WHERE tenant_id=$1 AND subject_id=ANY($2)")
@@ -267,7 +360,9 @@ pub async fn handle(intake: &Intake, tenant: Uuid, task: &Task) -> Result<Answer
             }
         }
         "access" | "portability" => {
-            let data = export(&intake.pool, tenant, &found.ids).await?;
+            let mut ids = found.ids.clone();
+            ids.extend(visitors_of(intake, tenant, &found).await?);
+            let data = export(&intake.pool, tenant, &ids).await?;
             let empty = data
                 .as_object()
                 .is_some_and(|o| o.values().all(|v| v.as_array().is_some_and(Vec::is_empty)));
@@ -334,12 +429,15 @@ pub async fn handle(intake: &Intake, tenant: Uuid, task: &Task) -> Result<Answer
 struct Found {
     ids: Vec<String>,
     subjects: Vec<String>,
+    /// The scrambled ids PyTagShield may have sent for ids in the task.
+    visitors: Vec<String>,
     /// Only identifiers such as an email address were given, and no stored
     /// profile has them.
     unsearchable: bool,
 }
 
-async fn find(pool: &PgPool, tenant: Uuid, task: &Task) -> Result<Found> {
+async fn find(intake: &Intake, tenant: Uuid, task: &Task) -> Result<Found> {
+    let pool = &intake.pool;
     let given = |names: &[&str]| -> Vec<String> {
         let values = names.iter().filter_map(|n| task.identifiers.get(*n));
         values.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
@@ -371,15 +469,40 @@ async fn find(pool: &PgPool, tenant: Uuid, task: &Task) -> Result<Found> {
             ids.insert(s.clone());
         }
     }
+    if let Some(salt) = &intake.tag_salt {
+        // Visits under the scrambled form of an id that names a person, not a
+        // browser, can say which customer that person is.
+        let names = given(&["profile_id", "customer_id", "email", "phone"]);
+        let named: Vec<String> = scrambled(salt, names.iter().chain(&subjects).map(String::as_str))
+            .into_iter()
+            .collect();
+        let linked: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT customer_id FROM analytics_identities WHERE tenant_id=$1 AND anonymous_id=ANY($2)",
+        )
+        .bind(tenant)
+        .bind(named)
+        .fetch_all(pool)
+        .await?;
+        ids.extend(linked);
+    }
     let others = task.identifiers.keys().any(|k| k != "subject_id");
     let unsearchable = ids.is_empty() && others;
     if ids.is_empty() {
         // The subject id is all there is to go by, and it may be our id.
         ids.extend(subjects.iter().cloned());
     }
+    let ids: Vec<String> = ids.into_iter().collect();
+    let visitors = match &intake.tag_salt {
+        Some(salt) => {
+            let given = task.identifiers.values().chain(&subjects).map(String::as_str);
+            not_of_others(&mut *pool.acquire().await?, tenant, &scrambled(salt, given), &ids).await?
+        }
+        None => vec![],
+    };
     Ok(Found {
-        ids: ids.into_iter().collect(),
+        ids,
         subjects,
+        visitors,
         unsearchable,
     })
 }
@@ -413,6 +536,32 @@ async fn known(pool: &PgPool, tenant: Uuid, id: &str) -> Result<bool> {
         .bind(id)
         .fetch_one(pool)
         .await?)
+}
+
+/// Every scrambled id that may be this person's: of the ids in the task, and
+/// of those known for the customers it is about.
+async fn visitors_of(intake: &Intake, tenant: Uuid, found: &Found) -> Result<Vec<String>> {
+    let mut visitors = found.visitors.clone();
+    if let Some(salt) = &intake.tag_salt {
+        let mut db = intake.pool.acquire().await?;
+        for id in &found.ids {
+            let own = ids_of(&mut db, tenant, id).await?;
+            let scrambled = scrambled_ids_of(&mut db, tenant, salt, id, &own).await?;
+            visitors.extend(not_of_others(&mut db, tenant, &scrambled, &own).await?);
+        }
+    }
+    Ok(visitors)
+}
+
+/// Whether visits are held under these ids that belong to no customer yet.
+async fn visited(pool: &PgPool, tenant: Uuid, visitors: &[String]) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM analytics_events WHERE tenant_id=$1 AND anonymous_id=ANY($2) AND customer_id IS NULL)",
+    )
+    .bind(tenant)
+    .bind(visitors)
+    .fetch_one(pool)
+    .await?)
 }
 
 async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
@@ -462,7 +611,8 @@ async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
             FROM topic_choices WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY topic"),
         ("analytics", "SELECT jsonb_build_object('event', event_name, 'occurred_at', occurred_at, 'visitor_id', anonymous_id, 'source', source,
             'medium', medium, 'campaign', campaign_id, 'channel', channel, 'revenue', revenue, 'currency', currency, 'properties', properties) v
-            FROM analytics_events WHERE tenant_id=$1 AND customer_id=ANY($2) ORDER BY occurred_at"),
+            FROM analytics_events WHERE tenant_id=$1
+            AND (customer_id=ANY($2) OR (customer_id IS NULL AND anonymous_id=ANY($2))) ORDER BY occurred_at"),
         ("restrictions", "SELECT jsonb_build_object('scope', scope, 'created_at', created_at) v
             FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=ANY($2)"),
     ] {
@@ -470,4 +620,18 @@ async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
         out[name] = Value::Array(rows);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrambles_like_pytagshield() {
+        // PyTagShield and PyCustomerHub check the same value.
+        let known = "sha256:5dc19cef9c3a6b5dc52b25d32798a7f2cbceb056ce0ece2349b62a93305a0c6b";
+        assert_eq!(scramble("testsalt", "u-42"), known);
+        assert_eq!(scrambled("testsalt", [" u-42 ", "", "_anonymous", known]).len(), 1);
+        assert_eq!(scrambled("testsalt", ["Ann@Example.com"]).len(), 2);
+    }
 }
