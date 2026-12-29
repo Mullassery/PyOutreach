@@ -26,7 +26,7 @@ use chrono::{DateTime, Datelike, Duration, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::Result;
@@ -313,7 +313,7 @@ fn add(rows: Vec<(f64, f64, f64)>) -> ByDay {
 }
 
 /// One customer's engagement by kind of day and local hour, with everyone's.
-pub async fn hours(pool: &PgPool, tenant: Uuid, customer: &str, zone: Tz, now: DateTime<Utc>) -> Result<Hours> {
+pub async fn hours(db: &mut PgConnection, tenant: Uuid, customer: &str, zone: Tz, now: DateTime<Utc>) -> Result<Hours> {
     let since = now - Duration::days(LOOKBACK_DAYS);
     let own = add(sqlx::query_as(QUERY_ONE)
         .bind(tenant)
@@ -321,7 +321,7 @@ pub async fn hours(pool: &PgPool, tenant: Uuid, customer: &str, zone: Tz, now: D
         .bind(zone.name())
         .bind(since)
         .bind(SCANNER_SECONDS as f64)
-        .fetch_all(pool)
+        .fetch_all(&mut *db)
         .await?);
     let key = (tenant, zone.name().to_string());
     let cached = {
@@ -339,7 +339,7 @@ pub async fn hours(pool: &PgPool, tenant: Uuid, customer: &str, zone: Tz, now: D
                 .bind(zone.name())
                 .bind(since)
                 .bind(SCANNER_SECONDS as f64)
-                .fetch_all(pool)
+                .fetch_all(&mut *db)
                 .await?);
             EVERYONE
                 .lock()

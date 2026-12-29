@@ -394,7 +394,7 @@ impl Runner {
                 Some(_) => {}
                 None => {
                     let (ends, why) = self
-                        .wait_end(w, &root(&state, &profile), claim.tenant_id, &customer, now)
+                        .wait_end(&mut tx, w, &root(&state, &profile), claim.tenant_id, &customer, now)
                         .await?;
                     let until = match ends {
                         Ends::At(t) => t,
@@ -475,7 +475,14 @@ impl Runner {
                     Some(d) => d,
                     None => {
                         let (ends, w) = self
-                            .wait_end(wait, &root(state, profile), claim.tenant_id, &state.customer_id, now)
+                            .wait_end(
+                                tx,
+                                wait,
+                                &root(state, profile),
+                                claim.tenant_id,
+                                &state.customer_id,
+                                now,
+                            )
                             .await?;
                         why = w;
                         match ends {
@@ -1144,8 +1151,12 @@ async fn engagement(
 impl Runner {
     /// When a wait that starts now ends, at this customer's best hour if it
     /// asks for one, with why.
+    ///
+    /// It reads through the step's own transaction: a second connection
+    /// taken while that is open can leave a full batch waiting on itself.
     async fn wait_end(
         &self,
+        tx: &mut Tx<'_>,
         w: &crate::timing::Wait,
         root: &Value,
         tenant: Uuid,
@@ -1155,7 +1166,7 @@ impl Runner {
         if w.best_time.is_none() {
             return Ok((w.ends(root, now), Value::Null));
         }
-        let hours = crate::sendtime::hours(&self.pool, tenant, customer, w.zone(root), now).await?;
+        let hours = crate::sendtime::hours(tx, tenant, customer, w.zone(root), now).await?;
         Ok(w.ends_best(root, now, &hours))
     }
 
