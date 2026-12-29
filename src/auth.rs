@@ -8,7 +8,7 @@ use axum::http::{request::Parts, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -17,13 +17,18 @@ use uuid::Uuid;
 use crate::clock::Clock;
 use crate::sandbox::{self, Sandbox};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Admin,
     /// Data pipelines: may only send events and audience changes.
     Ingest,
     ReadOnly,
+    /// People who answer customers: reads everything, and answers, assigns and
+    /// closes conversations and decides on agents' drafts.
+    Inbox,
+    /// Software agents: may only use `/v1/mcp`, where nothing sends.
+    AiAgent,
     /// Reads everything and edits email in the studio, but cannot approve,
     /// publish, or change brands.
     Designer,
@@ -58,7 +63,7 @@ impl Caller {
 pub struct Keys(HashMap<[u8; 32], Caller>);
 
 impl Keys {
-    /// `{"<key>": {"name": "...", "tenant_id": "...", "role": "admin|ingest|read_only"}}`
+    /// `{"<key>": {"name": "...", "tenant_id": "...", "role": "admin|ingest|read_only|designer|inbox|ai_agent"}}`
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let keys: HashMap<String, Caller> = serde_json::from_str(raw)?;
         anyhow::ensure!(!keys.is_empty(), "no API keys are configured");
@@ -67,6 +72,18 @@ impl Keys {
             "API keys must be at least 16 characters"
         );
         Ok(Keys(keys.into_iter().map(|(k, v)| (digest(&k), v)).collect()))
+    }
+
+    /// Names of those who can answer this tenant's conversations.
+    pub fn team(&self, tenant: Uuid) -> Vec<String> {
+        let people = self
+            .0
+            .values()
+            .filter(|c| c.tenant_id == tenant && matches!(c.role, Role::Admin | Role::Inbox));
+        let mut names: Vec<String> = people.map(|c| c.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
     }
 }
 
@@ -119,6 +136,16 @@ pub async fn require(State((keys, pool)): State<(Keys, PgPool)>, mut request: Re
             request.method() == Method::GET
                 || (path.starts_with("/v1/studio/") && !path.starts_with("/v1/studio/brands") && !approving)
         }
+        Role::Inbox => {
+            let answering = [
+                "/v1/conversations/",
+                "/v1/proposals/",
+                "/v1/channels/whatsapp/media",
+                "/v1/mcp",
+            ];
+            request.method() == Method::GET || answering.iter().any(|a| path.starts_with(a))
+        }
+        Role::AiAgent => path == "/v1/mcp" || (path == "/v1/me" && request.method() == Method::GET),
         Role::Ingest => {
             request.method() == Method::POST
                 && (["/v1/events", "/v1/analytics/events"].contains(&path) || path.starts_with("/v1/sources/"))

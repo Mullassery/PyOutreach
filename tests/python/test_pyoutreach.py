@@ -291,6 +291,32 @@ class PackageTest(unittest.TestCase):
         self.client.unpublish(live["journey_id"])
         self.client.delete_sandbox(box)
 
+    def test_whatsapp_and_campaigns(self):
+        """The client's calls fit the server. Without a number nothing can be sent."""
+        setup = self.client.whatsapp()
+        self.assertIsNone(setup["account"])
+        self.assertEqual(setup["webhook_path"], f"/v1/webhooks/whatsapp/{TENANT}")
+        with self.assertRaises(OutreachError) as e:
+            self.client.set_whatsapp("1", "2", token_env="PYOUTREACH_SECRET_NOT_MINE", app_secret_env="PYOUTREACH_SECRET_A", verify_token_env="PYOUTREACH_SECRET_B")
+        self.assertEqual(e.exception.status, 422)
+        for listing in (self.client.whatsapp_templates(), self.client.conversations(unread=True, q="tea"), self.client.campaigns(), self.client.proposals()):
+            self.assertEqual(listing, [])
+        nobody = str(uuid.uuid4())
+        for call in (
+            lambda: self.client.conversation_messages(nobody),
+            lambda: self.client.reply(nobody, "hello"),
+            lambda: self.client.campaign(nobody),
+            lambda: self.client.control_campaign(nobody, "pause"),
+            lambda: self.client.decide(nobody, True),
+        ):
+            with self.assertRaises(OutreachError) as e:
+                call()
+            self.assertEqual(e.exception.status, 404)
+        for call in (self.client.check_campaign, self.client.create_campaign):
+            with self.assertRaises(OutreachError) as e:
+                call({"name": "x", "everyone": True, "template": "nope"})
+            self.assertEqual(e.exception.status, 404)
+
     def test_survives_being_killed(self):
         """Kills the server over and over while customers move through."""
         journey = self.client.create_journey("durable", two_step("order.placed"))

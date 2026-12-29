@@ -46,8 +46,8 @@ function problem(e) {
   return (e && e.message) || String(e);
 }
 
-async function api(method, path, body, raw) {
-  const opt = { method, headers: { Authorization: "Bearer " + S.key } };
+async function api(method, path, body, raw, headers) {
+  const opt = { method, headers: Object.assign({ Authorization: "Bearer " + S.key }, headers) };
   if (body !== undefined) {
     if (raw) opt.body = body;
     else {
@@ -108,6 +108,7 @@ function when(t) {
 
 function signOut() {
   S.key = "";
+  S.me = null;
   sessionStorage.removeItem("po-key");
   route();
 }
@@ -119,7 +120,8 @@ function login() {
     ev.preventDefault();
     S.key = key.value.trim();
     try {
-      await api("GET", "/v1/studio/emails");
+      S.me = await api("GET", "/v1/me");
+      if (["ai_agent", "ingest"].includes(S.me.role)) throw new Error("This key is for software, not for people");
       sessionStorage.setItem("po-key", S.key);
       route();
     } catch (e) {
@@ -131,7 +133,7 @@ function login() {
   main().replaceChildren(...kids(
     h("form", { class: "card login", onsubmit: go },
       h("h1", {}, "Sign in"),
-      h("p", { class: "note" }, "Use a PyOutreach API key with the admin or designer role. It is kept in this tab only."),
+      h("p", { class: "note" }, "Use a PyOutreach API key with the admin, designer or inbox role. It is kept in this tab only."),
       field("API key", key),
       h("button", { class: "primary" }, "Sign in"))
   ));
@@ -152,10 +154,13 @@ const PAGES = {
 async function route() {
   if (!S.key) return login();
   $("#out").hidden = false;
-  const [page, ...rest] = (location.hash.replace(/^#\/?/, "") || "journeys").split("/");
+  if (!S.me) S.me = await api("GET", "/v1/me").catch(() => null);
+  if (!S.key) return;
+  const home = S.me && S.me.role === "inbox" ? "inbox" : "journeys";
+  const [page, ...rest] = (location.hash.replace(/^#\/?/, "") || home).split("/");
   for (const a of document.querySelectorAll("#nav a")) {
     const href = a.getAttribute("href");
-    a.classList.toggle("on", href === "#/" + page || (page === "email" && href === "#/emails") || (page === "journey" && href === "#/journeys"));
+    a.classList.toggle("on", href === "#/" + page || (page === "email" && href === "#/emails") || (page === "journey" && href === "#/journeys") || (page === "campaign" && href === "#/campaigns"));
   }
   if (leaving() && !(page === "journey" && rest[0] === J.id) && !confirm("Leave without saving the journey?")) {
     history.replaceState(null, "", "#/journey/" + J.id);
@@ -1490,5 +1495,5 @@ window.addEventListener("hashchange", route);
 window.addEventListener("beforeunload", (ev) => {
   if ((E && E.dirty) || leaving()) ev.preventDefault();
 });
-// journeys.js and reports.js add their pages first.
+// The other files add their pages first.
 document.addEventListener("DOMContentLoaded", route);

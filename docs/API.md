@@ -8,7 +8,10 @@ Send `Authorization: Bearer <key>`. Keys have at least 16 characters. Each key b
 | `ingest` | Send events, audience changes, products and customers' topic choices |
 | `designer` | Read everything, and build emails in the Email Studio. Brands, approving and publishing stay with admins |
 | `read_only` | Only `GET` |
- Errors are `{"error": "..."}`. Times are RFC 3339.
+| `inbox` | Read everything, answer and assign conversations, and decide on agents' drafted replies |
+| `ai_agent` | Only `POST /v1/mcp` and `GET /v1/me` |
+
+`GET /v1/me` says who a key is. Errors are `{"error": "..."}`. Times are RFC 3339.
 
 To work inside a sandbox, add `X-Sandbox: <id>` or `?sandbox=<id>` to any call.
 
@@ -210,6 +213,60 @@ Publishing a journey fixes the template versions it uses. Editing a template lat
 
 Templates are Liquid with `profile`, `event`, `vars` and `customer_id`. A value that is missing and has no `| default:` stops the message. Guard a list that may be absent with `{% if event.items %}`. In an email body, values are HTML-escaped.
 
+## WhatsApp
+
+[WHATSAPP.md](WHATSAPP.md) explains the setup, the rules and the events.
+
+| | |
+|---|---|
+| `GET`, `PUT`, `DELETE /v1/channels/whatsapp` | The number: `{"phone_number_id", "waba_id", "token_env", "app_secret_env", "verify_token_env", ...}`. `GET` also gives `problems`, `webhook_path` and `events` |
+| `POST /v1/channels/whatsapp/check` | Asks Meta whether it works |
+| `GET /v1/channels/whatsapp/templates`, `POST .../sync` | Meta's templates, with the `slots` that need a value |
+| `PUT /v1/channels/whatsapp/templates/:key` | `{"name", "language", "header", "body": {"1": "{{ ... }}"}, "buttons": {"0": "..."}}`. Saves a template version that journeys can use |
+| `POST /v1/channels/whatsapp/templates/preview` | `{"template", "profile", "event", "vars"}` |
+| `GET /v1/channels/whatsapp/events`, `POST .../retry` | What Meta reported (`status`, `limit`), without contents; retry the dead ones |
+| `POST /v1/channels/whatsapp/media?filename=` | The file as the body, with its content type. Returns `media_id` and `media` for a reply |
+| `GET`, `POST /v1/webhooks/whatsapp/:tenant_id` | For Meta. No key: the signature proves it |
+
+### Conversations
+
+| | |
+|---|---|
+| `GET /v1/conversations` | `status`, `assigned_to` (or `none`), `customer_id`, `q`, `unread`, `handover`, `before`, `limit` |
+| `GET`, `PATCH /v1/conversations/:id` | `{"status": "open", "pending" or "closed", "assigned_to", "customer_id"}`; `null` clears |
+| `GET /v1/conversations/:id/messages` | Newest first. `before` is a message id |
+| `POST /v1/conversations/:id/messages` | `{"content", "reply_to"}`, with an `Idempotency-Key`. 202: it is queued. 409 if the rules do not allow it |
+| `GET /v1/conversations/:id/messages/:message/file` | The file in a message |
+| `POST /v1/conversations/:id/notes`, `/read`, `/assist` | `{"body"}` for the team only; mark as read; ask the assistant for a draft |
+
+`content` is one of:
+
+```json
+{"type": "text", "body": "Hello"}
+{"type": "template", "name": "spring_sale", "language": "en_US", "body": [{"text": "Ann"}]}
+{"type": "media", "media": "image", "media_id": "...", "caption": "..."}
+{"type": "buttons", "body": "Black or red?", "buttons": [{"id": "b", "title": "Black"}]}
+{"type": "list", "body": "Which one?", "button": "Choose", "rows": [{"id": "1", "title": "Green tea"}]}
+{"type": "reaction", "message_id": "...", "emoji": "👍"}
+```
+
+### Campaigns
+
+| | |
+|---|---|
+| `GET`, `POST /v1/campaigns` | `{"name", "template", "audience_id" or "everyone": true, "segment", "start", "purpose", "topic", "holdout_percent"}`, with an `Idempotency-Key`. `segment` is a condition on the profile |
+| `POST /v1/campaigns/check` | The same body. Says what is wrong and how many people it is for, and sends nothing |
+| `GET /v1/campaigns/:id` | With `results`: sent, delivered, read, clicked, replied, failed, and why |
+| `POST /v1/campaigns/:id/pause`, `/resume`, `/cancel` | |
+
+### Agents
+
+| | |
+|---|---|
+| `POST /v1/mcp` | A Model Context Protocol server (JSON-RPC, no sessions). See [the tools](WHATSAPP.md#ai-agents) |
+| `GET /v1/proposals` | `status`, `conversation_id` |
+| `POST /v1/proposals/:id/approve`, `/reject` | To change a reply first, approve with `{"reply": {"content"}}`. Campaigns need an admin |
+
 ## The Studio
 
 The Studio is at `/studio` on the server. Sign in with an admin or designer key; it is kept in the browser tab only. Everything it does is also an API call.
@@ -331,6 +388,8 @@ Archived messages keep their status, template and variant, not their rendered co
 | `pyoutreach_retrying_messages` | Rising: a provider is down or refuses your key |
 | `pyoutreach_messages_last_hour{channel,status}` | `failed`, `unknown` or `expired` are more than usual |
 | `pyoutreach_email_reports_last_hour{report}` | `bounced` over about 5% or `complained` over 0.1% of `delivered`: providers suspend accounts for it |
+| `pyoutreach_channel_events{status}` | `dead` is not 0: WhatsApp reports that could not be processed |
+| `pyoutreach_whatsapp_accounts_in_error` | Not 0: a number cannot send |
 | `pyoutreach_failed_journeys_last_hour`, `pyoutreach_queued_messages{channel}` | |
 
 ## Contact limits

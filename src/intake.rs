@@ -575,6 +575,7 @@ impl Intake {
                 "UPDATE quarantine SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE suppressed_addresses SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE devices SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
+                "UPDATE conversations SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE analytics_events SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 "UPDATE analytics_identities SET customer_id=$3 WHERE tenant_id=$1 AND customer_id=$2",
                 // Both people's decisions now apply to the one profile.
@@ -715,6 +716,12 @@ impl Intake {
             "DELETE FROM archived_executions WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM archived_audience_members WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM devices WHERE tenant_id=$1 AND customer_id=$2",
+            // Webhook items not processed yet, or that never could be.
+            "DELETE FROM channel_events e USING conversations c WHERE c.tenant_id=$1 AND c.customer_id=$2 AND e.tenant_id=$1
+                AND e.payload IS NOT NULL AND (c.contact IN (e.payload #>> '{message,from}', e.payload->>'recipient_id')
+                    OR c.contact_user_id IN (e.payload #>> '{message,from_user_id}', e.payload->>'recipient_user_id'))",
+            // Messages, notes and proposals go with it.
+            "DELETE FROM conversations WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM analytics_events WHERE tenant_id=$1 AND (customer_id=$2 OR (customer_id IS NULL AND anonymous_id=$2))",
             "DELETE FROM analytics_identities WHERE tenant_id=$1 AND customer_id=$2",
             "DELETE FROM consent_state WHERE tenant_id=$1 AND (customer_id=$2 OR subject_id=$2)",

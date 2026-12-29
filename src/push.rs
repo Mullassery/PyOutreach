@@ -724,11 +724,13 @@ impl ChannelSender for Push {
 }
 
 /// Push goes to the platforms directly, email to the tenant's own provider,
+/// WhatsApp to Meta if the tenant has a number there,
 /// and anything without one to the operator's delivery address.
 pub struct Senders {
     pub pool: PgPool,
     pub push: Option<Push>,
     pub email: Email,
+    pub whatsapp: crate::channels::WhatsApp,
     pub delivery: Option<crate::hub::WebhookSender>,
     pub tracking: Option<crate::tracking::Tracking>,
 }
@@ -747,6 +749,11 @@ impl ChannelSender for Senders {
                 .map_err(|e| SendError::NotAccepted(e.to_string()))?;
             if let Some(p) = provider {
                 return self.email.send(&p.config, m, self.tracking.as_ref()).await;
+            }
+        }
+        if m.channel == "whatsapp" {
+            if let Some(reference) = self.whatsapp.deliver(m).await? {
+                return Ok(Some(reference));
             }
         }
         match &self.delivery {
@@ -777,6 +784,7 @@ impl ChannelSender for Senders {
         let own_route = match channel {
             "push" => self.push.is_some(),
             "email" => esp::get(&self.pool, tenant).await?.is_some(),
+            "whatsapp" => crate::channels::accounts::exists(&self.pool, tenant).await?,
             _ => false,
         };
         match &self.delivery {

@@ -738,6 +738,7 @@ pub async fn health(pool: &PgPool, tenant: Uuid, now: DateTime<Utc>) -> Result<V
 /// Quarantine can hold personal data, so it does not keep it for ever.
 pub async fn purge(pool: &PgPool, now: DateTime<Utc>) -> Result<u64> {
     crate::limits::purge(pool, now).await?;
+    crate::channels::conversations::purge(pool, now).await?;
     Ok(sqlx::query("DELETE FROM quarantine WHERE created_at < $1")
         .bind(now - Duration::days(QUARANTINE_DAYS))
         .execute(pool)

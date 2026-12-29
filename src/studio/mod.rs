@@ -707,7 +707,7 @@ impl Studio<'_> {
 
     pub async fn versions(&self, key: &str) -> Result<Vec<Template>> {
         let rows: Vec<Template> = sqlx::query_as(
-            "SELECT key, version, channel, subject, body, text, link, created_by, created_at, studio FROM templates
+            "SELECT key, version, channel, subject, body, text, link, created_by, created_at, studio, whatsapp FROM templates
              WHERE tenant_id=$1 AND key=$2 ORDER BY version DESC",
         )
         .bind(self.tenant)
@@ -868,7 +868,16 @@ impl Studio<'_> {
                 "the email changed while it was being published; try again".into(),
             ));
         }
-        let saved = templates::save_in(&mut tx, target, key, &t, Some(&studio), self.actor, self.now).await?;
+        let saved = templates::save_in(
+            &mut tx,
+            target,
+            key,
+            &t,
+            templates::Extra::Studio(&studio),
+            self.actor,
+            self.now,
+        )
+        .await?;
         if live {
             sqlx::query(
                 "UPDATE email_designs SET state='published', published_version=$3 WHERE tenant_id=$1 AND key=$2",

@@ -3,7 +3,7 @@
 One Rust binary and one Postgres database. There is no Kafka, Redis or separate workflow engine: Postgres already provides the transactions, locks and queues that a journey needs, and one system is easier to run and to recover.
 
 ```
-events, audiences,          ─► intake ─► executions ─► runner ─► outbox ─► gate ─► email, push, webhook
+events, audiences,          ─► intake ─► executions ─► runner ─► outbox ─► gate ─► email, push, WhatsApp, webhook
 journey addresses, schedules,    │                       │                   │
 finished journeys            quarantine             webhook steps   restrictions, consent, topics, limits, quiet hours
 ```
@@ -42,6 +42,10 @@ finished journeys            quarantine             webhook steps   restrictions
 | Journey addresses are random secrets, stored hashed | Another system needs no API key, and a leaked database does not leak the addresses |
 | Missing template values are errors | "Hi ," reaches customers; a failed message reaches you |
 | The Studio is plain JavaScript embedded in the binary | Nothing to build or host separately, and it can only do what the API allows its key |
+| A WhatsApp campaign is a journey | One engine decides who gets what and that each gets it once. A campaign only adds pausing and its own results |
+| Replies have their own queue | A person's answer has no journey run, and must not wait behind a campaign. The same lease and "never send twice by guessing" rules apply |
+| Agents propose, people approve | A language model can be talked into things. It has no tool that sends, so there is nothing to talk it into |
+| Webhook items are stored, then processed | Meta sends many at once and gives up on a slow answer. A stored item can be retried and looked at |
 | Canvas positions live in the draft as `layout` | One document to save and version; the runner ignores it |
 | Best send time blends a customer's hours with everyone's | Most customers have a handful of opens. Their own pattern takes over as it grows |
 | Adaptive experiments use Thompson sampling with a floor | It moves people to the likely winner smoothly, and the floor keeps every variant learning. Assignments are stored so nobody switches |
@@ -53,8 +57,8 @@ finished journeys            quarantine             webhook steps   restrictions
 | Old events lose their data but keep their id | The id is what recognises a repeat delivery months later. The data is only needed while a run that might look back at it is going |
 | Backfill never touches journeys | A history load that started journeys would message people about the past. Only `POST /v1/events` moves journeys, and triggers can refuse old events with `max_event_age_hours` |
 
-Dittofeed, Adobe Journey Optimizer, Braze Canvas, Iterable, Customer.io, Laudspeaker and Novu were studied for concepts. No code was taken from any of them.
+Dittofeed, Adobe Journey Optimizer, Braze Canvas, Iterable, Customer.io, Laudspeaker, Novu and OpenBSP were studied for concepts. No code was taken from any of them.
 
 ## Code
 
-`src/lib.rs` describes each module. `migrations/` holds the schema. `tests/runtime.rs` covers the engine, `tests/features.rs` data safety, audiences, sandboxes, templates and delivery, `tests/privacy.rs` consent and erasure, `tests/studio.rs` the Email Studio and adaptive experiments, `tests/analytics.rs` the reports, `tests/timing.rs` waits, best send times, digests, webhook steps and the scheduled, webhook and journey-finished triggers, `tests/python` the installed package, and `tests/integration` the other repositories' real packages.
+`src/lib.rs` describes each module. `migrations/` holds the schema. `tests/runtime.rs` covers the engine, `tests/features.rs` data safety, audiences, sandboxes, templates and delivery, `tests/privacy.rs` consent and erasure, `tests/studio.rs` the Email Studio and adaptive experiments, `tests/analytics.rs` the reports, `tests/timing.rs` waits, best send times, digests, webhook steps and the scheduled, webhook and journey-finished triggers, `tests/whatsapp.rs` WhatsApp, conversations, campaigns and agents, `tests/python` the installed package, and `tests/integration` the other repositories' real packages.

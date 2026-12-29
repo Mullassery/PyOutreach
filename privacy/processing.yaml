@@ -35,14 +35,22 @@ processing_activities:
       customers with an analytics or
       profiling restriction are left out of this. Adaptive email experiments
       record which variant each customer was given.
+      With a WhatsApp number connected, messages to and from it, the sender's
+      name, number and WhatsApp id, staff notes and summaries are stored until
+      keep_days, or until the person is erased; files stay at Meta. Webhook
+      items lose their contents once handled. If the optional assistant is set
+      up, the last messages of a conversation go to Anthropic, without name or
+      number, when staff ask for a draft, unless the customer has an all or
+      third_party_sharing restriction. AI agents with a key of their own can
+      read conversations under the same rule, and cannot send.
     data_categories: [direct_identifier, online_identifier, inferred]
     data_subject_categories: [customers, prospects]
     purposes: [marketing_email, personalization]
     legal_basis: {type: consent}
-    sources: [PyCustomerHub, PyReverseETL, systems posting to a journey's own address]
-    destinations: [email provider, Web Push services, Firebase Cloud Messaging, Apple Push Notification service, webhooks, addresses called by journey webhook steps]
+    sources: [PyCustomerHub, PyReverseETL, people writing on WhatsApp, systems posting to a journey's own address]
+    destinations: [email provider, Meta (WhatsApp), Anthropic (optional assistant), AI agents given a key, Web Push services, Firebase Cloud Messaging, Apple Push Notification service, webhooks, addresses called by journey webhook steps]
     processors:
-      - {name: "TODO(controller): email provider, Google, Apple, hosting provider", dpa_reference: "TODO(controller)"}
+      - {name: "TODO(controller): email provider, Meta, Anthropic, Google, Apple, hosting provider", dpa_reference: "TODO(controller)"}
     retention: {policy: prx_journey_history}
     international_transfers:
       possible: true
@@ -50,5 +58,5 @@ processing_activities:
       mechanism: "TODO(controller)"
     profiling: {enabled: true}
     security:
-      access_control: API keys with admin, ingest, designer and read_only roles per tenant
+      access_control: API keys with admin, ingest, designer, inbox, ai_agent and read_only roles per tenant
       encryption_at_rest: "TODO(controller): encrypt the Postgres volume"

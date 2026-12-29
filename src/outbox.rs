@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::channels::gate::Verdict;
 use crate::clock::Clock;
 use crate::consent::{self, Local};
 use crate::intake::lock_customer;
@@ -292,6 +293,14 @@ impl Outbox {
                 return self.finish(&m, "suppressed", why, None).await;
             }
         }
+        if m.channel == "whatsapp" {
+            match crate::channels::gate::check(&self.pool, &m, self.clock.now()).await? {
+                Verdict::Go => {}
+                Verdict::Suppress(why) => return self.finish(&m, "suppressed", why, None).await,
+                Verdict::Fail(why) => return self.finish(&m, "failed", why, None).await,
+                Verdict::Wait(why, wait) => return self.requeue(&m, why, wait).await,
+            }
+        }
         let Some(repeatable) = self.reserve(&m).await? else {
             return Ok(());
         };
@@ -357,8 +366,8 @@ impl Outbox {
             }
             Err(e) => return Err(e),
         };
-        // An email also needs the address, which only PyCustomerHub has.
-        let profile = if m.channel == "email" || template.needs_profile() {
+        // Email and WhatsApp also need the address or number in it.
+        let profile = if ["email", "whatsapp"].contains(&m.channel.as_str()) || template.needs_profile() {
             match self.profiles.profile(m.tenant_id, &m.customer_id).await {
                 Ok(p) => p,
                 Err(e) => return Ok(Err(RenderError::Retry(format!("{e:#}")))),

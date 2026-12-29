@@ -8,6 +8,8 @@ description = "Self-hosted customer journey orchestration: durable journeys on P
 
 [dependencies]
 aes-gcm = "0.10"
+# Only for the optional assistant. Without its default TLS library, which needs a C build.
+anthropic = { version = "0.5", default-features = false, features = ["reqwest", "rustls-no-provider", "schemars"] }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.7"
@@ -26,6 +28,8 @@ liquid = "0.26"
 liquid-core = { version = "0.26", features = ["derive"] }
 p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

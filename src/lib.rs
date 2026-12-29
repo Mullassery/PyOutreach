@@ -20,6 +20,8 @@
 //!   Studio's pages for journeys, reports and email are in `studio/`.
 //! * `variants`: adaptive experiments, which shift people to the best variant.
 //! * `analytics`, `tracking`: what happened, who converted, and why.
+//! * `channels`: two-way messaging, now WhatsApp: conversations, provider
+//!   reports, campaigns, and what AI agents may do.
 //! * `api`, `auth`: HTTP.
 
 pub mod analytics;
@@ -28,6 +30,7 @@ pub mod archive;
 pub mod audiences;
 pub mod auth;
 pub mod canonical;
+pub mod channels;
 pub mod clock;
 pub mod condition;
 pub mod consent;

@@ -186,7 +186,7 @@ OmniPilot drives real devices and simulators and checks what is on screen. It re
 
 ## Messages without their own provider
 
-Email goes to the configured provider and push to its platform. Everything else is posted to `PYOUTREACH_DELIVERY_URL` with an `Idempotency-Key` header that is stable across retries:
+Email goes to the configured provider, push to its platform, and WhatsApp to Meta if the tenant has [a number](WHATSAPP.md). Everything else is posted to `PYOUTREACH_DELIVERY_URL` with an `Idempotency-Key` header that is stable across retries:
 
 ```json
 {"id": "...", "tenant_id": "...", "customer_id": "...", "execution_id": "...", "node_id": "n1", "channel": "sms",
@@ -246,4 +246,4 @@ Opens and clicks in the first two minutes, and opens by Apple Mail's preloading,
 
 ## Delivery reports of other channels
 
-To use `wait_for: "delivered"`, send that channel's delivery reports in as events: `POST /v1/events` with `event_type` `sms.delivered`, `push.delivered` or `whatsapp.delivered` and the PyOutreach message id in `data.message_id`. `email.bounced` sent this way is recorded but suppresses nothing: use the address above for email.
+To use `wait_for: "delivered"`, send that channel's delivery reports in as events (not for WhatsApp through Meta, which reports by itself): `POST /v1/events` with `event_type` `sms.delivered`, `push.delivered` or `whatsapp.delivered` and the PyOutreach message id in `data.message_id`. `email.bounced` sent this way is recorded but suppresses nothing: use the address above for email.

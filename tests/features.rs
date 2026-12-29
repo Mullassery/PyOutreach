@@ -85,6 +85,8 @@ impl Http {
                 e.api_base = email_base;
                 e
             },
+            whatsapp: w.whatsapp(None).provider,
+            assistant_url: None,
             metrics_token: Some("metrics-token".into()),
         };
         let (base, server) = serve_until_dropped(router(app)).await;
@@ -1047,6 +1049,7 @@ fn outbox(w: &World, push: Option<Push>, email_base: Option<String>) -> Outbox {
         pool: w.pool.clone(),
         push,
         email,
+        whatsapp: w.whatsapp(None),
         delivery: None,
         tracking: Some(tracking()),
     });
@@ -1097,6 +1100,7 @@ async fn an_interrupted_email_is_resent_only_where_repeats_are_discarded(pool: P
             pool: w.pool.clone(),
             push: None,
             email,
+            whatsapp: w.whatsapp(None),
             delivery: Some(WebhookSender::new(format!("{base}/delivery"), None, dedup)),
             tracking: None,
         });

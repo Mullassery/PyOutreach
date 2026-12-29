@@ -41,7 +41,8 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 | **Email Studio** | A visual email editor: blocks, brands, shared sections with versioned roll-out, translations, variants with an experiment report, link checks, previews per customer, test sends, and approval before publishing |
 | **Smart delivery** | Send at the hour each customer usually reads, learned from their opens and clicks for weekdays and weekends apart, and blended with everyone's. Limit it to weekdays or weekends. Adaptive experiments send more people the variant doing best, by Thompson sampling, while still exploring |
 | **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server, Amazon SES included. Their bounces, complaints and delivery reports are read, and dead addresses get no more. Open and click tracking, one-click unsubscribe, and a preference page in every email |
-| **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked. SMS and WhatsApp through your delivery webhook |
+| **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked. SMS through your delivery webhook |
+| **WhatsApp** (alpha) | Meta's Cloud API: approved templates in journeys and campaigns, delivery and read reports, opt-outs, a team inbox with files and handover, and drafts by AI agents, over MCP, that a person approves. [Set it up](docs/WHATSAPP.md) |
 | **Governance** | Consent records, topics customers choose, restrictions, contact limits across journeys, quiet hours, holdouts, and transactional messages kept separate from marketing |
 | **Reports** | Screens and an API for funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals. Late data counts as it arrives, history loads by backfill (JSON, NDJSON or CSV), and a freshness report says which days are still filling in |
 | **Operations** | Drafts and immutable published versions, inspection of every step a customer took and why, pause, resume, retry and cancel, sandboxes, and roles for admins, designers, ingest and read-only keys |
@@ -58,12 +59,12 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 
 - **Not a hosted service.** You run the server and the database yourself.
 - **Not a CDP.** It keeps the customers and events its journeys need. For identity resolution, profile merging and audiences across sources, pair it with [PyCustomerHub](https://github.com/Mullassery/PyCustomerHub).
-- **Not an SMS or WhatsApp gateway.** Those channels go out through your own delivery webhook.
+- **Not an SMS gateway.** SMS goes out through your own delivery webhook. WhatsApp goes to Meta with your own business account, or through the webhook if you have none.
 - **Not hardened at scale.** It is alpha: tested against real Postgres, but not run in production at scale or independently security-reviewed.
 
 ## Project status
 
-**Beta.** Version `0.2.1`. The engine, API, journey canvas, Email Studio, report screens and integrations are built and tested against real Postgres (CI runs on Postgres 16). **Still alpha:** sending through the real email and push services, and the iOS, Android and web push SDKs, which have only been tested against local stand-ins. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
+**Beta.** Version `0.2.1`. The engine, API, journey canvas, Email Studio, report screens and integrations are built and tested against real Postgres (CI runs on Postgres 16). **Still alpha:** WhatsApp, sending through the real email and push services, and the iOS, Android and web push SDKs, which have only been tested against local stand-ins. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
 
 ## What is tested
 
@@ -78,10 +79,11 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 | Analytics, experiments, holdouts | **Well** | Real PostgreSQL | Reports of opens run high, because mail scanners open messages |
 | Journey canvas and Email Studio | **Partly** | The server side is tested; the pages are not in the automated tests | Phones, and languages other than English |
 | Email sending and provider reports (SendGrid, Postmark, Mailgun, Resend, SES) | **Partly** | Local stand-ins, signed the way each provider documents | The providers themselves |
+| WhatsApp: campaigns, inbox, webhooks, agents | **Partly** | Real PostgreSQL, with local stand-ins for Meta and Claude; repeats, races, opt-outs and other tenants' keys | Meta and Claude themselves; the pages; the Docker files. [In detail](docs/WHATSAPP.md#what-is-tested) |
 | Mobile push, and the iOS and Android SDKs | **Partly** | Unit tests, with local stand-ins for Apple and Google | Apple's and Google's services, and real phones |
 | Web push and the web SDK | **Partly** | The standard's own encryption example, and a simulated browser | Real browsers and push services |
 
-Last checked: 2026-12-28.
+Last checked: 2026-12-30.
 
 ## Installation
 
@@ -92,7 +94,7 @@ uv tool install pyoutreach        # only the server command, in its own environm
 
 The package holds the `pyoutreach` server and a typed Python client with no dependencies. Wheels need no Rust: Linux and macOS on x86 and ARM, and Windows on x86, for Python 3.9 or later.
 
-To run unreleased changes from `main`, install from the repository, which builds with Rust:
+To run unreleased changes from `main`, install from the repository, which builds with Rust 1.94.1 or later:
 
 ```bash
 pip install git+https://github.com/Mullassery/PyOutreach
@@ -194,6 +196,7 @@ PyCustomerHub knows who the customer is; PyOutreach decides what happens next. R
 
 - [docs/API.md](docs/API.md): every endpoint, the journey format, waits, best send times, triggers, the Studio, experiments and reports
 - [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md): PyCustomerHub, Squid-CRM, PyReverseETL, PyTagShield, PyConsent, PyDSR, PyPrivacyCore, webhooks in and out, and delivery contracts
+- [docs/WHATSAPP.md](docs/WHATSAPP.md): setting up WhatsApp at Meta and here, campaigns, the inbox, AI agents, Docker, running it
 - [docs/PUSH.md](docs/PUSH.md): web, Android and iOS push
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works, the guarantees it gives, and why
 - [docs/STATUS.md](docs/STATUS.md): checklist, test evidence and known limitations
@@ -219,7 +222,7 @@ cargo clippy --all-targets -- -D warnings
 
 The Python package's tests run the installed server: `pip install .` then `PYOUTREACH_TEST_DATABASE_URL=... python tests/python/test_pyoutreach.py`.
 
-Ideas were studied from Dittofeed, Adobe Journey Optimizer, Braze, Iterable, Customer.io, Laudspeaker and Novu. No code was taken from any of them.
+Ideas were studied from Dittofeed, Adobe Journey Optimizer, Braze, Iterable, Customer.io, Laudspeaker, Novu and OpenBSP. No code was taken from any of them.
 
 ## Related projects
 

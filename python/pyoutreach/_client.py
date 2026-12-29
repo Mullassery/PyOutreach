@@ -437,6 +437,89 @@ class Client:
         """A one-hour token for the push SDK of this signed-in customer."""
         return self.request("POST", "/v1/push/client-tokens", {"customer_id": customer_id})
 
+    # ---- WhatsApp, conversations and campaigns ----
+
+    def whatsapp(self) -> Json:
+        """The number, what is wrong with it, and the webhook's path."""
+        return self.request("GET", "/v1/channels/whatsapp")
+
+    def set_whatsapp(
+        self, phone_number_id: str, waba_id: str, *, token_env: str, app_secret_env: str, verify_token_env: str, **settings: Json
+    ) -> Json:
+        """Connect a number. The ``_env`` values name environment variables of the server, never secrets."""
+        body = {
+            "phone_number_id": phone_number_id,
+            "waba_id": waba_id,
+            "token_env": token_env,
+            "app_secret_env": app_secret_env,
+            "verify_token_env": verify_token_env,
+            **settings,
+        }
+        return self.request("PUT", "/v1/channels/whatsapp", body)
+
+    def sync_whatsapp_templates(self) -> int:
+        """Fetch the templates and their approval from Meta."""
+        return self.request("POST", "/v1/channels/whatsapp/templates/sync")["templates"]
+
+    def whatsapp_templates(self) -> Json:
+        return self.request("GET", "/v1/channels/whatsapp/templates")
+
+    def connect_whatsapp_template(
+        self,
+        key: str,
+        name: str,
+        language: str,
+        *,
+        body: Optional[Mapping[str, str]] = None,
+        header: Optional[str] = None,
+        buttons: Optional[Mapping[str, str]] = None,
+    ) -> Json:
+        """Make Meta's template ``name`` usable in journeys as ``key``. Values are Liquid."""
+        binding = {"name": name, "language": language, "body": body or {}, "header": header, "buttons": buttons or {}}
+        return self.request("PUT", f"/v1/channels/whatsapp/templates/{_q(key)}", binding)
+
+    def conversations(self, **filters: Json) -> Json:
+        """``filters``: status, assigned_to, customer_id, q, unread, handover, before, limit."""
+        return self.request("GET", "/v1/conversations", query=filters)
+
+    def conversation_messages(self, conversation_id: str, *, before: Optional[str] = None, limit: int = 50) -> Json:
+        """Newest first. ``before`` is the id of the oldest message already seen."""
+        path = f"/v1/conversations/{_q(conversation_id)}/messages"
+        return self.request("GET", path, query={"before": before, "limit": limit})
+
+    def reply(self, conversation_id: str, content: Union[str, Mapping[str, Json]], *, idempotency_key: Optional[str] = None) -> Json:
+        """Answer with text, or with any content the API takes. Repeats of one key send one message."""
+        body = {"content": {"type": "text", "body": content} if isinstance(content, str) else content}
+        headers = {"idempotency-key": idempotency_key or str(uuid.uuid4())}
+        return self.request("POST", f"/v1/conversations/{_q(conversation_id)}/messages", body, headers=headers, retry=True)
+
+    def campaigns(self) -> Json:
+        return self.request("GET", "/v1/campaigns")
+
+    def campaign(self, campaign_id: str) -> Json:
+        """One campaign with its results."""
+        return self.request("GET", f"/v1/campaigns/{_q(campaign_id)}")
+
+    def check_campaign(self, campaign: Mapping[str, Json]) -> Json:
+        """What is wrong with it, and how many people it is for. Sends nothing."""
+        return self.request("POST", "/v1/campaigns/check", campaign, retry=True)
+
+    def create_campaign(self, campaign: Mapping[str, Json], *, idempotency_key: Optional[str] = None) -> Json:
+        """Start or schedule a campaign. Repeats of one key make one campaign."""
+        headers = {"idempotency-key": idempotency_key or str(uuid.uuid4())}
+        return self.request("POST", "/v1/campaigns", campaign, headers=headers, retry=True)
+
+    def control_campaign(self, campaign_id: str, action: str) -> Json:
+        """``action``: pause, resume or cancel."""
+        return self.request("POST", f"/v1/campaigns/{_q(campaign_id)}/{_q(action)}")
+
+    def proposals(self, *, status: Optional[str] = "pending") -> Json:
+        """What agents want to do and a person has to decide."""
+        return self.request("GET", "/v1/proposals", query={"status": status})
+
+    def decide(self, proposal_id: str, approve: bool) -> Json:
+        return self.request("POST", f"/v1/proposals/{_q(proposal_id)}/{'approve' if approve else 'reject'}")
+
     # ---- Customers, when PyCustomerHub is not used ----
 
     def update_customer(

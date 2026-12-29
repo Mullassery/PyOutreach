@@ -62,6 +62,10 @@ pub struct App {
     pub profiles: Arc<dyn ProfileSource>,
     /// Sends test email.
     pub email: esp::Email,
+    /// Talks to Meta.
+    pub whatsapp: Arc<dyn crate::channels::Provider>,
+    /// Tests point the assistant at a local address.
+    pub assistant_url: Option<String>,
     /// What a monitoring system presents to read /metrics. Unset means off.
     pub metrics_token: Option<String>,
 }
@@ -77,12 +81,19 @@ impl App {
             tag_salt: self.tag_salt.clone(),
         }
     }
+    pub(crate) fn whatsapp(&self, clock: Clock) -> crate::channels::WhatsApp {
+        crate::channels::WhatsApp {
+            intake: self.intake_at(clock),
+            provider: self.whatsapp.clone(),
+            assistant_url: self.assistant_url.clone(),
+        }
+    }
     fn client_secret(&self) -> Result<&str, Error> {
         self.client_secret
             .as_deref()
             .ok_or_else(|| Error::Conflict("push is not set up: set PYOUTREACH_CLIENT_SECRET".into()))
     }
-    fn journeys<'a>(&'a self, c: &'a Caller) -> Journeys<'a> {
+    pub(crate) fn journeys<'a>(&'a self, c: &'a Caller) -> Journeys<'a> {
         Journeys {
             pool: &self.pool,
             tenant: c.tenant_id,
@@ -215,6 +226,7 @@ pub fn router(app: App) -> Router {
             "/v1/customers/:id/preferences",
             get(get_preferences).put(set_preferences),
         )
+        .merge(crate::channels::routes::routes())
         .merge(crate::studio::routes::routes())
         .layer(middleware::from_fn_with_state(
             (app.keys.clone(), app.pool.clone()),
@@ -246,6 +258,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/t/o/:token", get(opened))
         .route("/v1/t/u/:token", get(unsubscribe_page).post(unsubscribe))
         .route("/v1/t/p/:token", get(preferences_page).post(save_preferences_page))
+        .merge(crate::channels::routes::public())
         .merge(crate::studio::routes::public())
         .merge(keyed)
         .merge(client)
@@ -1233,11 +1246,9 @@ async fn save_template(
 async fn preview_template(Json(b): Json<Preview>) -> Reply<templates::Rendered> {
     Ok(Json(b.run()?))
 }
-fn only_live(c: &Caller) -> Result<(), Error> {
+pub(crate) fn only_live(c: &Caller) -> Result<(), Error> {
     match c.sandbox {
-        Some(_) => Err(Error::Conflict(
-            "a sandbox never sends email, so it has no provider".into(),
-        )),
+        Some(_) => Err(Error::Conflict("a sandbox never sends, so it has no provider".into())),
         None => Ok(()),
     }
 }

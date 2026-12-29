@@ -341,6 +341,7 @@ mod tests {
             text: Some("https://shop.example".into()),
             link: None,
             from: None,
+            whatsapp: None,
         };
         let out = t.apply(id, &given, true, true);
         assert!(out.body.contains("mailto:a@b.c") && out.body.contains("data-href=\"https://no.example\""));
