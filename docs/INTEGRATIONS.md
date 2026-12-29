@@ -167,6 +167,15 @@ In PyDSR's `connectors.json`:
 
 Include the PyCustomerHub `profile_id` in `identifiers`. A person linked to a PyConsent subject is also found by `subject_id`. PyOutreach holds no searchable email address, so a task with only an email address is answered `failed` (`needs_profile_id`) rather than `not_found`.
 
+**Visits under a scrambled id.** With PyTagShield's default settings, visits arrive under a salted hash, and an erasure does not find those that were never linked to the customer. Set `PYOUTREACH_PYTAGSHIELD_SALT` to PyTagShield's `minimization.pseudonymize_salt`. Then:
+
+- Erasing someone, by PyDSR or any other way, also deletes the visits under the scrambled form of their ids, including visits from before you set it. Later ones are ignored. `access` and `portability` include them.
+- The ids are those in the request and those known for the customer: merged ids, consent subjects, browser ids and the email address in a stored profile.
+- A browser known to be another customer's is left alone.
+- Visits are not linked to customers by this. Only an event with a `customer_id` property does that.
+- An id that only PyTagShield ever saw is not found, nor is one scrambled with an earlier salt.
+- Keep the salt secret. With it, anyone can test whether a scrambled id belongs to a known person.
+
 ## PyPrivacyCore
 
 [privacy/processing.yaml](../privacy/processing.yaml) is PyOutreach's record of processing: what it holds, why, on what legal basis and for how long. CI runs `pyprivacycore validate privacy/` on every change.

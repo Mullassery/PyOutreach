@@ -157,6 +157,9 @@ pub(crate) fn check_id(what: &str, id: &str) -> Result<()> {
 pub struct Intake {
     pub pool: PgPool,
     pub clock: Clock,
+    /// PyTagShield's salt, so that erasing someone finds the visits it sent
+    /// under their scrambled id.
+    pub tag_salt: Option<String>,
 }
 
 /// One candidate entry, before the journey's rules are applied.
@@ -678,29 +681,26 @@ impl Intake {
     async fn erase_in(&self, tenant: Uuid, customer_id: &str, actor: &str) -> Result<u64> {
         check_id("customer_id", customer_id)?;
         let (mut tx, customer) = lock_customer(&self.pool, tenant, customer_id).await?;
-        let mut ids: Vec<String> =
-            sqlx::query_scalar("SELECT alias_id FROM customer_aliases WHERE tenant_id=$1 AND customer_id=$2")
-                .bind(tenant)
-                .bind(&customer)
-                .fetch_all(&mut *tx)
-                .await?;
-        ids.push(customer.clone());
         // A consent subject is a person too: later consent events are ignored.
-        let subjects: Vec<String> =
-            sqlx::query_scalar("SELECT subject_id FROM consent_state WHERE tenant_id=$1 AND customer_id=$2")
-                .bind(tenant)
-                .bind(&customer)
-                .fetch_all(&mut *tx)
-                .await?;
-        ids.extend(subjects);
         // So are the visitor ids known to be them.
-        let visitors: Vec<String> =
-            sqlx::query_scalar("SELECT anonymous_id FROM analytics_identities WHERE tenant_id=$1 AND customer_id=$2")
-                .bind(tenant)
-                .bind(&customer)
-                .fetch_all(&mut *tx)
-                .await?;
-        ids.extend(visitors);
+        let mut ids = privacy::ids_of(&mut tx, tenant, &customer).await?;
+        if let Some(salt) = &self.tag_salt {
+            let scrambled = privacy::scrambled_ids_of(&mut tx, tenant, salt, &customer, &ids).await?;
+            // Wait for events of theirs that are being stored, and make the
+            // next ones wait for the fingerprints.
+            for id in &scrambled {
+                lock(&mut tx, tenant, id).await?;
+            }
+            let visits = privacy::not_of_others(&mut tx, tenant, &scrambled, &ids).await?;
+            sqlx::query(
+                "DELETE FROM analytics_events WHERE tenant_id=$1 AND customer_id IS NULL AND anonymous_id=ANY($2)",
+            )
+            .bind(tenant)
+            .bind(&visits)
+            .execute(&mut *tx)
+            .await?;
+            ids.extend(visits);
+        }
         privacy::remember_erased(&mut tx, tenant, &ids, self.clock.now()).await?;
         // Steps, subscriptions and messages go with their execution.
         let executions = sqlx::query("DELETE FROM executions WHERE tenant_id=$1 AND customer_id=$2")

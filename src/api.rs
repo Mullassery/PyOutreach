@@ -43,6 +43,9 @@ pub struct App {
     /// Sign PyConsent's events and PyDSR's tasks. Unset means off.
     pub consent_secret: Option<String>,
     pub dsr_secret: Option<String>,
+    /// PyTagShield's `pseudonymize_salt`. Unset means that visits under a
+    /// scrambled id are not found when someone is erased.
+    pub tag_salt: Option<String>,
     /// Signs the tokens the push SDKs use. Unset means those routes are off.
     pub client_secret: Option<String>,
     /// Browser push services a web subscription may point to.
@@ -71,6 +74,7 @@ impl App {
         Intake {
             pool: self.pool.clone(),
             clock,
+            tag_salt: self.tag_salt.clone(),
         }
     }
     fn client_secret(&self) -> Result<&str, Error> {
@@ -801,7 +805,7 @@ async fn lift_restriction(
     Ok(StatusCode::NO_CONTENT)
 }
 async fn forget_erasure(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Result<StatusCode, Error> {
-    privacy::forget_erasure(&app.pool, c.tenant_id, &id, &c.name, c.clock().now()).await?;
+    privacy::forget_erasure(&app.intake(&c), c.tenant_id, &id, &c.name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

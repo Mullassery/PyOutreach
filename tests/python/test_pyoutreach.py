@@ -103,6 +103,7 @@ class Server:
             "PYOUTREACH_CLIENT_SECRET": "x" * 32,
             "PYOUTREACH_CONSENT_SECRET": "consent-test-secret",
             "PYOUTREACH_DSR_SECRET": "dsr-test-secret",
+            "PYOUTREACH_PYTAGSHIELD_SALT": "tag-test-salt",
             "RUST_LOG": "error",
             **self.env,
         }

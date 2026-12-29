@@ -204,6 +204,7 @@ impl Runner {
         let intake = Intake {
             pool: self.pool.clone(),
             clock: self.clock.clone(),
+            tag_salt: None,
         };
         let mut handled = 0;
         for (execution, tenant, customer, journey, status, reason, at, depth) in &due {

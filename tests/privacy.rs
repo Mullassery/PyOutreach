@@ -7,8 +7,9 @@ mod support;
 use std::sync::atomic::Ordering;
 
 use chrono::Duration;
+use pyoutreach::analytics::events::{from_pytagshield, TagEvent};
 use pyoutreach::consent::{self, Applied};
-use pyoutreach::intake::{AudienceChange, Event};
+use pyoutreach::intake::{AudienceChange, Event, Intake};
 use pyoutreach::push::{self, Platform, Registration};
 use pyoutreach::quality::Received;
 use pyoutreach::{privacy, Error};
@@ -360,8 +361,145 @@ async fn an_erased_person_stays_erased(pool: PgPool) {
             );
         }
     }
-    privacy::forget_erasure(&w.pool, w.tenant, "ann", "ops", now)
+    privacy::forget_erasure(&w.intake(), w.tenant, "ann", "ops")
         .await
         .unwrap();
     entered(&w.event("ann", "go", json!({})).await);
+}
+
+/// What PyTagShield sends for this id under the salt "salt".
+fn scrambled(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{}", hex::encode(Sha256::digest(format!("salt\u{1f}{id}"))))
+}
+
+struct Tags {
+    w: World,
+    intake: Intake,
+}
+impl Tags {
+    fn new(pool: PgPool, salt: Option<&str>) -> Self {
+        let w = World::new(pool);
+        let intake = Intake {
+            tag_salt: salt.map(String::from),
+            ..w.intake()
+        };
+        Tags { w, intake }
+    }
+    /// A visit as PyTagShield reports it; what became of it.
+    async fn visit(&self, visitor: &str, customer: Option<&str>) -> String {
+        let properties = customer.map_or(json!({}), |c| json!({"customer_id": c}));
+        let e: TagEvent = serde_json::from_value(json!({"schema": "pytagshield.event.v1", "event_id": Uuid::new_v4(),
+            "event": "page_view", "distinct_id": visitor, "timestamp": self.w.clock.now(), "properties": properties}))
+        .unwrap();
+        let done = from_pytagshield(&self.intake, self.w.tenant, false, e).await.unwrap();
+        done["result"].as_str().unwrap().to_string()
+    }
+    async fn ask(&self, kind: &str, subject: &str, identifiers: Value) -> privacy::Answer {
+        let task = json!({"schema": "dsr-task.v1", "task_id": "t", "request_id": "r", "request_type": kind,
+            "subject_id": subject, "identifiers": identifiers});
+        let task = serde_json::from_value(task).unwrap();
+        privacy::handle(&self.intake, self.w.tenant, &task).await.unwrap()
+    }
+    async fn visitors(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT anonymous_id FROM analytics_events WHERE tenant_id=$1 AND anonymous_id IS NOT NULL ORDER BY 1",
+        )
+        .bind(self.w.tenant)
+        .fetch_all(&self.w.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn erasure_finds_visits_under_a_scrambled_id(pool: PgPool) {
+    for salt in [None, Some("salt")] {
+        let t = Tags::new(pool.clone(), salt);
+        t.w.event("ann", "go", json!({"anonymous_id": "browser-1"})).await;
+        // By the customer id, and by a browser id only PyOutreach knows about.
+        let hers = [scrambled("ann"), scrambled("browser-1")];
+        for v in &hers {
+            assert_eq!(t.visit(v, None).await, "accepted");
+        }
+        t.visit(&scrambled("bob"), None).await;
+
+        let found = t.ask("access", "ann", json!({"profile_id": "ann"})).await.data.unwrap();
+        let shown = found["analytics"].as_array().unwrap().len();
+        assert_eq!(shown, if salt.is_some() { 3 } else { 1 }, "{found}");
+
+        let answer = t.ask("erasure", "ann", json!({"profile_id": "ann"})).await;
+        assert_eq!(answer.outcome, "done");
+        let left = t.visitors().await;
+        if salt.is_none() {
+            assert_eq!(left.len(), 3, "the gap the setting closes");
+            continue;
+        }
+        assert_eq!(left, [scrambled("bob")]);
+        for v in &hers {
+            assert_eq!(t.visit(v, None).await, "erased");
+        }
+        assert_eq!(t.visit(&scrambled("bob"), None).await, "accepted");
+
+        // She comes back, and so do her visits.
+        privacy::forget_erasure(&t.intake, t.w.tenant, "ann", "ops")
+            .await
+            .unwrap();
+        assert_eq!(t.visit(&scrambled("ann"), Some("ann")).await, "accepted");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_id_in_the_request_finds_its_scrambled_visits(pool: PgPool) {
+    let t = Tags::new(pool, Some("salt"));
+    // Nothing else is known about this person.
+    t.visit(&scrambled("s-1"), None).await;
+    assert_eq!(t.ask("erasure", "s-1", json!({})).await.outcome, "done");
+    assert_eq!(t.ask("erasure", "s-1", json!({})).await.outcome, "not_found");
+    assert_eq!(t.visit(&scrambled("s-1"), None).await, "erased");
+
+    // The visits say which customer the person in the request is.
+    t.visit(&scrambled("Cy@Example.com"), Some("cy")).await;
+    t.w.event("cy", "go", json!({})).await;
+    let answer = t.ask("erasure", "s-2", json!({"email": "Cy@Example.com"})).await;
+    assert_eq!(answer.outcome, "done");
+    assert_eq!(t.visitors().await, Vec::<String>::new());
+    let again = t.intake.receive(
+        t.w.tenant,
+        "t",
+        Event {
+            event_id: Uuid::new_v4(),
+            event_type: "go".into(),
+            customer_id: "cy".into(),
+            occurred_at: t.w.clock.now(),
+            data: json!({}),
+            batch_id: None,
+        },
+    );
+    assert!(matches!(again.await.unwrap(), Received::Erased));
+
+    // An address that finds nobody is still not "not found".
+    let answer = t.ask("erasure", "s-3", json!({"email": "no@example.com"})).await;
+    assert_eq!(answer.outcome, "failed");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_shared_browser_known_as_someone_else_stays(pool: PgPool) {
+    let t = Tags::new(pool, Some("salt"));
+    t.w.event("ann", "go", json!({"anonymous_id": "browser-1"})).await;
+    let shared = scrambled("browser-1");
+    t.visit(&shared, Some("bob")).await;
+    t.w.intake()
+        .merge_customers(t.w.tenant, "ann-old", "ann")
+        .await
+        .unwrap();
+    t.visit(&scrambled("ann-old"), None).await;
+
+    let identifiers = json!({"profile_id": "ann", "anonymous_id": "browser-1"});
+    let found = t.ask("access", "ann", identifiers.clone()).await.data.unwrap();
+    assert!(!found.to_string().contains(&shared), "{found}");
+    assert_eq!(t.ask("erasure", "ann", identifiers).await.outcome, "done");
+    assert_eq!(t.visitors().await, std::slice::from_ref(&shared));
+    assert_eq!(t.visit(&shared, None).await, "accepted");
+    assert_eq!(t.visit(&scrambled("ann-old"), None).await, "erased");
 }

@@ -71,6 +71,7 @@ impl Http {
             keys: Keys::parse(&keys.to_string()).unwrap(),
             hub_secret: Some(HUB_SECRET.into()),
             consent_secret: None,
+            tag_salt: None,
             dsr_secret: None,
             client_secret: Some(CLIENT_SECRET.into()),
             push_hosts: WEB_PUSH_HOSTS.iter().map(|h| h.to_string()).collect(),

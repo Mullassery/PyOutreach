@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- An erasure left the visits that PyTagShield had sent under the person's
+  scrambled id. Set `PYOUTREACH_PYTAGSHIELD_SALT` to PyTagShield's salt, and
+  they are deleted, and later ones ignored.
+
 ## [0.2.0] - 2026-12-24
 
 The database is updated when the server starts (`0012_delivery.sql`).
