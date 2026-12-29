@@ -1613,7 +1613,7 @@ async fn best_time(
     let root = json!({"customer": crate::templates::customer(&id, &profile)});
     let zone = w.zone(&root);
     let now = c.clock().now();
-    let hours = crate::sendtime::hours(&app.pool, c.tenant_id, &id, zone, now).await?;
+    let hours = crate::sendtime::hours(&mut *app.pool.acquire().await?, c.tenant_id, &id, zone, now).await?;
     let (ends, why) = w.ends_best(&root, now, &hours);
     w.best_time = None;
     let next = match ends {

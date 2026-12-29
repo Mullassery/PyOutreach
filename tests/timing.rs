@@ -673,6 +673,39 @@ async fn sends_at_the_hour_each_customer_reads(pool: PgPool) {
     assert_eq!(path(&w.look(ann).await), ["mail", "end"]);
 }
 
+/// Fifty steps that ask for the best hour, on a pool smaller than the batch:
+/// none may need a second connection while holding its first.
+#[sqlx::test]
+async fn a_full_batch_of_best_times_fits_a_small_pool(pool: PgPool) {
+    pyoutreach::sendtime::forget();
+    let mut w = World::new(pool.clone());
+    w.pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_lazy_with((*pool.connect_options()).clone());
+    let graph = on(
+        "go",
+        "mail",
+        json!([
+            {"id": "mail", "kind": "message", "channel": "email", "template": "mail", "next": "end",
+             "wait": {"amount": 2, "unit": "hours", "best_time": {"within_hours": 12}}},
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    for i in 0..50 {
+        entered(&w.event(&format!("c{i}"), "go", json!({})).await);
+    }
+    assert_eq!(w.runner().run_due(50).await.unwrap(), 50);
+    let (waiting, failed): (i64, i64) =
+        sqlx::query_as("SELECT count(ready_at), count(last_error) FROM executions WHERE tenant_id=$1")
+            .bind(w.tenant)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((waiting, failed), (50, 0));
+}
+
 #[sqlx::test]
 async fn best_time_without_history_keeps_the_plan_and_respects_limits(pool: PgPool) {
     pyoutreach::sendtime::forget();

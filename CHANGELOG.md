@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Many steps waiting for a customer's best time at once ran out of database
+  connections: the batch stalled for 30 seconds and most of its steps failed and
+  were retried. A step now uses one connection.
+
 ## [0.2.1] - 2026-12-29
 
 ### Fixed
