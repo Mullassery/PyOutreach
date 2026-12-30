@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import vm from "node:vm";
-import { PyOutreachPush } from "./index.js";
+import { PyOutreachChat, PyOutreachPush } from "./index.js";
 
 const bytes = (...b) => new Uint8Array(b).buffer;
 
@@ -55,8 +55,18 @@ test("respects a refusal, and replaces a subscription made with an old key", asy
   assert.ok(calls.some((c) => c[0] === "DELETE") && calls.includes("unsubscribe"));
 });
 
-async function worker({ offline = false } = {}) {
-  const on = {}, shown = [], reports = [], opened = [];
+function cacheStorage() {
+  const entries = new Map();
+  const cache = {
+    put: async (url) => void entries.set(url, { url }),
+    keys: async () => [...entries.values()],
+    delete: async (request) => entries.delete(request.url),
+  };
+  return { open: async () => cache };
+}
+
+async function worker({ offline = false, caches } = {}) {
+  const on = {}, shown = [], reports = [], opened = [], net = { offline, status: 204 };
   const self = {
     location: { href: "https://shop.example/sw.js?url=https%3A%2F%2Fpo.example" },
     addEventListener: (n, f) => (on[n] = f),
@@ -64,16 +74,17 @@ async function worker({ offline = false } = {}) {
     clients: { openWindow: async (u) => opened.push(u) },
   };
   const fetch = async (u, o) => {
-    if (offline) throw new Error("offline");
+    if (net.offline) throw new Error("offline");
     reports.push([u, JSON.parse(o.body)]);
+    return { status: net.status };
   };
-  vm.runInNewContext(await readFile(new URL("service-worker.js", import.meta.url), "utf8"), { self, fetch, URL });
+  vm.runInNewContext(await readFile(new URL("service-worker.js", import.meta.url), "utf8"), { self, fetch, URL, caches, Response });
   const fire = async (name, event) => {
     let wait;
     on[name]({ ...event, waitUntil: (p) => (wait = p) });
     await wait;
   };
-  return { fire, shown, reports, opened };
+  return { fire, shown, reports, opened, net };
 }
 const message = { title: "Hi", body: "There", link: "https://shop.example/cart", message_id: "m1", receipt: "r1" };
 
@@ -96,4 +107,47 @@ test("ignores other senders, and still shows the push when offline", async () =>
   assert.equal(w.shown.length, 0);
   await w.fire("push", { data: { json: () => message } });
   assert.equal(w.shown.length, 1);
+});
+
+test("keeps reports made offline, and sends each once", async () => {
+  const w = await worker({ offline: true, caches: cacheStorage() });
+  await w.fire("push", { data: { json: () => message } });
+  await w.fire("notificationclick", { notification: { data: message, close() {} } });
+  assert.equal(w.reports.length, 0);
+  w.net.offline = false;
+  await w.fire("message", { data: "pyoutreach-flush" });
+  await w.fire("message", { data: "pyoutreach-flush" });
+  assert.deepEqual(w.reports.map((r) => r[1]), [{ receipt: "r1", kind: "displayed" }, { receipt: "r1", kind: "clicked" }]);
+  // Refused for good: not tried for ever.
+  w.net.status = 422;
+  await w.fire("push", { data: { json: () => ({ ...message, receipt: "r/2.x" }) } });
+  await w.fire("message", { data: "pyoutreach-flush" });
+  assert.deepEqual(w.reports.slice(2).map((r) => r[1].receipt), ["r/2.x"]);
+});
+
+test("chat sends once, shows each message once, and keeps a visitor", async () => {
+  const kept = new Map(), sent = [], shown = [];
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) } });
+  let drop = 1, visitors = 0;
+  globalThis.fetch = async (url, o) => {
+    const ok = (v) => ({ ok: true, status: 200, json: async () => v });
+    if (url.endsWith("/visitor")) return ok({ token: `v${++visitors}` });
+    assert.equal(o.headers.authorization, "Bearer v1");
+    if (o.method === "POST") {
+      sent.push(JSON.parse(o.body));
+      // It arrived, but the answer got lost.
+      if (drop-- > 0) throw new TypeError("network");
+      return ok({ message_id: "m1" });
+    }
+    return ok({ messages: [{ id: "m1", from: "you", text: "Hello" }], next: 5 });
+  };
+  const chat = () => new PyOutreachChat({ url: "https://po.example/", account: "a1", onMessage: (m) => shown.push(m.text) });
+  const c = chat();
+  await c.send("Hello");
+  await c.look();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].id, sent[1].id);
+  assert.deepEqual(shown, ["Hello"]);
+  await chat().look();
+  assert.equal(visitors, 1, "who comes back is the same visitor");
 });

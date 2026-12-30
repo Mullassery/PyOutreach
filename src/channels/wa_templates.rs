@@ -178,6 +178,9 @@ pub struct Binding {
     /// Liquid for each button that has a variable, by its place from 0.
     #[serde(default)]
     pub buttons: BTreeMap<usize, String>,
+    /// The phone number id it is sent from. The main one, if left out.
+    #[serde(default)]
+    pub number: Option<String>,
 }
 
 /// A binding as it is stored with a template version. It keeps Meta's text,
@@ -195,6 +198,8 @@ pub struct Bound {
     pub buttons: Vec<Button>,
     /// Meta's body text in each language.
     pub texts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -291,6 +296,7 @@ impl Bound {
             body,
             buttons,
             texts,
+            number: b.number.clone(),
         })
     }
 
@@ -366,6 +372,7 @@ impl Bound {
         Ok(Rendered {
             body: shown,
             whatsapp: Some(Filled {
+                number: self.number.clone(),
                 name: self.name.clone(),
                 language: language.into(),
                 header,
@@ -413,7 +420,7 @@ pub async fn sync(pool: &PgPool, provider: &dyn Provider, tenant: Uuid, now: Dat
     let found = match provider.templates(&account).await {
         Ok(t) => t,
         Err(f) => {
-            accounts::note(pool, tenant, &f, now).await?;
+            accounts::note(pool, &account, &f, now).await?;
             return Err(Error::Conflict(format!("Meta did not list the templates: {f}")));
         }
     };
@@ -428,7 +435,7 @@ pub async fn sync(pool: &PgPool, provider: &dyn Provider, tenant: Uuid, now: Dat
     let mut tx = pool.begin().await?;
     // Two syncs at once, or one while the account is taken away.
     let current: Option<String> =
-        sqlx::query_scalar("SELECT waba_id FROM whatsapp_accounts WHERE tenant_id=$1 FOR UPDATE")
+        sqlx::query_scalar("SELECT waba_id FROM whatsapp_accounts WHERE tenant_id=$1 AND main FOR UPDATE")
             .bind(tenant)
             .fetch_optional(&mut *tx)
             .await?;
@@ -469,7 +476,7 @@ pub async fn sync(pool: &PgPool, provider: &dyn Provider, tenant: Uuid, now: Dat
 }
 
 async fn bind(pool: &PgPool, tenant: Uuid, b: &Binding) -> Result<(Bound, NewTemplate)> {
-    accounts::need(pool, tenant).await?;
+    accounts::need_at(pool, tenant, b.number.as_deref()).await?;
     let bound = Bound::new(b, &versions(pool, tenant, &b.name).await?).map_err(Error::Invalid)?;
     for l in bound.liquid() {
         templates::check_liquid(l).map_err(Error::Invalid)?;
@@ -584,9 +591,438 @@ pub async fn check_filled(pool: &PgPool, tenant: Uuid, f: &Filled) -> Result<(Me
     Ok((t, out, text))
 }
 
+/// A template to hand in at Meta. It can be used once Meta has approved it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub name: String,
+    pub language: String,
+    /// `MARKETING`, `UTILITY` or `AUTHENTICATION`. Meta may decide otherwise.
+    pub category: String,
+    #[serde(default)]
+    pub header: Option<DraftHeader>,
+    /// With `{{1}}`, `{{2}}` or `{{name}}` for what differs. An authentication
+    /// template has none: Meta writes it.
+    #[serde(default)]
+    pub body: String,
+    /// What each variable could be, by its name or number. Meta wants to see
+    /// examples.
+    #[serde(default)]
+    pub examples: BTreeMap<String, String>,
+    #[serde(default)]
+    pub footer: Option<String>,
+    #[serde(default)]
+    pub buttons: Vec<DraftButton>,
+    /// How long an authentication code is good for.
+    #[serde(default)]
+    pub code_minutes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DraftHeader {
+    Text(String),
+    /// What `POST .../templates/sample` returned for a file of that kind.
+    Image(String),
+    Video(String),
+    Document(String),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DraftButton {
+    QuickReply {
+        text: String,
+    },
+    /// The address may end in `{{1}}`; then `example` is a whole address.
+    Url {
+        text: String,
+        url: String,
+        #[serde(default)]
+        example: Option<String>,
+    },
+    PhoneNumber {
+        text: String,
+        phone_number: String,
+    },
+    CopyCode {
+        example: String,
+    },
+}
+
+impl Draft {
+    fn check_name(&self) -> Result<(), String> {
+        let name = !self.name.is_empty()
+            && self.name.len() <= 512
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !name {
+            return Err("a template's name has only small letters, digits and _".into());
+        }
+        let language = (2..=10).contains(&self.language.len())
+            && self.language.chars().all(|c| c.is_ascii_alphabetic() || c == '_');
+        if !language {
+            return Err("the language is a code such as en_US or de".into());
+        }
+        Ok(())
+    }
+
+    /// As Meta wants it, or what it would refuse.
+    fn components(&self) -> Result<(Value, &'static str), String> {
+        let limit = |what: &str, s: &str, max: usize| match s.trim().is_empty() || s.chars().count() > max {
+            true => Err(format!("{what} has 1 to {max} characters")),
+            false => Ok(()),
+        };
+        if self.category == "AUTHENTICATION" {
+            if !self.body.is_empty() || self.header.is_some() || self.footer.is_some() || !self.buttons.is_empty() {
+                return Err(
+                    "Meta writes authentication templates itself: give only name, language, category and code_minutes"
+                        .into(),
+                );
+            }
+            let mut parts = vec![json!({"type": "BODY", "add_security_recommendation": true})];
+            if let Some(m) = self.code_minutes {
+                if !(1..=90).contains(&m) {
+                    return Err("a code is good for 1 to 90 minutes".into());
+                }
+                parts.push(json!({"type": "FOOTER", "code_expiration_minutes": m}));
+            }
+            parts.push(json!({"type": "BUTTONS", "buttons": [{"type": "OTP", "otp_type": "COPY_CODE"}]}));
+            return Ok((json!(parts), "POSITIONAL"));
+        }
+        if !["MARKETING", "UTILITY"].contains(&self.category.as_str()) {
+            return Err("the category is MARKETING, UTILITY or AUTHENTICATION".into());
+        }
+        if self.code_minutes.is_some() {
+            return Err("code_minutes is for authentication templates".into());
+        }
+        limit("the body", &self.body, 1024)?;
+        let vars = variables(&self.body);
+        let numbered = vars.iter().all(|v| v.parse::<usize>().is_ok());
+        if numbered && vars.iter().enumerate().any(|(i, v)| v.parse() != Ok(i + 1)) {
+            return Err("number the variables {{1}}, {{2}} and so on, without a gap".into());
+        }
+        let fine = |v: &String| {
+            !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        };
+        if !numbered && (!vars.iter().all(fine) || vars.iter().any(|v| v.starts_with(|c: char| c.is_ascii_digit()))) {
+            return Err("a variable is either a number or a name in small letters, digits and _, not both kinds in one template".into());
+        }
+        let body = self.body.trim();
+        if body.starts_with("{{") || body.ends_with("}}") {
+            return Err("Meta refuses a text that begins or ends with a variable: put a word around it".into());
+        }
+        let example = |v: &str| {
+            let given = self.examples.get(v).map(|e| e.trim()).filter(|e| !e.is_empty());
+            given.ok_or_else(|| format!("give an example of what {{{{{v}}}}} could be"))
+        };
+        let mut parts = vec![];
+        let sample = |format: &str, handle: &str| match handle.trim().is_empty() {
+            true => Err("the header needs a sample file: upload one first".to_string()),
+            false => Ok(json!({"type": "HEADER", "format": format, "example": {"header_handle": [handle]}})),
+        };
+        match &self.header {
+            None => {}
+            Some(DraftHeader::Text(t)) => {
+                limit("the header", t, 60)?;
+                let mut part = json!({"type": "HEADER", "format": "TEXT", "text": t});
+                match variables(t).as_slice() {
+                    [] => {}
+                    [v] if numbered && vars.is_empty() || v.parse::<usize>().is_ok() == numbered => {
+                        // `header` keeps it apart from the body's {{1}}.
+                        let e = match self.examples.get("header") {
+                            Some(e) => e.as_str(),
+                            None => example(v)?,
+                        };
+                        part["example"] = match v.parse::<usize>() {
+                            Ok(_) => json!({"header_text": [e]}),
+                            Err(_) => json!({"header_text_named_params": [{"param_name": v, "example": e}]}),
+                        };
+                    }
+                    [_] => return Err("name the header's variable the same way as the body's".into()),
+                    _ => return Err("a header has at most one variable".into()),
+                }
+                parts.push(part);
+            }
+            Some(DraftHeader::Image(h)) => parts.push(sample("IMAGE", h)?),
+            Some(DraftHeader::Video(h)) => parts.push(sample("VIDEO", h)?),
+            Some(DraftHeader::Document(h)) => parts.push(sample("DOCUMENT", h)?),
+        }
+        let mut part = json!({"type": "BODY", "text": self.body});
+        if !vars.is_empty() {
+            let examples = vars.iter().map(|v| example(v)).collect::<Result<Vec<_>, _>>()?;
+            part["example"] = match numbered {
+                true => json!({"body_text": [examples]}),
+                false => json!({"body_text_named_params": vars.iter().zip(&examples)
+                    .map(|(v, e)| json!({"param_name": v, "example": e})).collect::<Vec<_>>()}),
+            };
+        }
+        parts.push(part);
+        if let Some(f) = &self.footer {
+            limit("the footer", f, 60)?;
+            if !variables(f).is_empty() {
+                return Err("a footer has no variables".into());
+            }
+            parts.push(json!({"type": "FOOTER", "text": f}));
+        }
+        if self.buttons.len() > 10 {
+            return Err("a template has at most ten buttons".into());
+        }
+        if !self.buttons.is_empty() {
+            let buttons = self
+                .buttons
+                .iter()
+                .map(|b| self.button(b))
+                .collect::<Result<Vec<_>, _>>()?;
+            parts.push(json!({"type": "BUTTONS", "buttons": buttons}));
+        }
+        let header_named = matches!(&self.header, Some(DraftHeader::Text(t))
+            if variables(t).iter().any(|v| v.parse::<usize>().is_err()));
+        let format = if (!vars.is_empty() && !numbered) || header_named {
+            "NAMED"
+        } else {
+            "POSITIONAL"
+        };
+        Ok((json!(parts), format))
+    }
+
+    fn button(&self, b: &DraftButton) -> Result<Value, String> {
+        let label = |t: &str| match (1..=25).contains(&t.trim().chars().count()) {
+            true => Ok(()),
+            false => Err("a button has 1 to 25 characters".to_string()),
+        };
+        Ok(match b {
+            DraftButton::QuickReply { text } => {
+                label(text)?;
+                json!({"type": "QUICK_REPLY", "text": text})
+            }
+            DraftButton::Url { text, url, example } => {
+                label(text)?;
+                let vars = variables(url);
+                if vars.len() > 1 || (vars.len() == 1 && !(url.ends_with("}}") && vars[0] == "1")) {
+                    return Err("a button's address has at most one variable, {{1}}, at its end".into());
+                }
+                https("the button's address", url.split("{{").next().unwrap_or(url))?;
+                let mut v = json!({"type": "URL", "text": text, "url": url});
+                if !vars.is_empty() {
+                    let e = example
+                        .as_deref()
+                        .ok_or("give an example of the button's whole address")?;
+                    v["example"] = json!([https("the example", e)?]);
+                }
+                v
+            }
+            DraftButton::PhoneNumber { text, phone_number } => {
+                label(text)?;
+                let digits =
+                    super::phone(phone_number, None).ok_or("the button's phone number needs its country code")?;
+                json!({"type": "PHONE_NUMBER", "text": text, "phone_number": format!("+{digits}")})
+            }
+            DraftButton::CopyCode { example } => {
+                if !(1..=15).contains(&example.trim().chars().count()) {
+                    return Err("a code to copy has 1 to 15 characters".into());
+                }
+                json!({"type": "COPY_CODE", "example": example})
+            }
+        })
+    }
+}
+
+/// Hands a template in at Meta: a new one, or a change to one there is.
+pub async fn hand_in(
+    pool: &PgPool,
+    provider: &dyn Provider,
+    tenant: Uuid,
+    d: &Draft,
+    change: bool,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> Result<MetaTemplate> {
+    d.check_name().map_err(Error::Invalid)?;
+    let (components, format) = d.components().map_err(Error::Invalid)?;
+    let account = accounts::need(pool, tenant).await?;
+    let known = one(pool, tenant, &d.name, &d.language).await?;
+    let id = match (change, &known) {
+        (false, Some(_)) => {
+            return Err(Error::Conflict(format!(
+                "there is a template '{}' in '{}' already: change it, or choose another name",
+                d.name, d.language
+            )))
+        }
+        (true, None) => return Err(Error::NotFound("template")),
+        (true, Some(t)) if t.status == "PENDING" => {
+            return Err(Error::Conflict(
+                "Meta is still looking at it: it can be changed after that".into(),
+            ))
+        }
+        (true, Some(t)) => {
+            // Journeys hold what fills the variables, so these must stay.
+            let mut new = t.clone();
+            new.components = components.clone();
+            new.parameter_format = format.into();
+            let used = tied(pool, tenant, &d.name).await?;
+            if !used.is_empty() && new.slots() != t.slots() {
+                return Err(Error::Conflict(format!(
+                    "{} fills this template's variables: keep them as they are, or hand in a new template",
+                    used.join(", ")
+                )));
+            }
+            Some(t.meta_id.clone())
+        }
+        (false, None) => None,
+    };
+    let mut body = json!({"category": d.category, "components": components});
+    if id.is_none() {
+        body["name"] = json!(d.name);
+        body["language"] = json!(d.language);
+        body["parameter_format"] = json!(format);
+    }
+    let answer = match provider.save_template(&account, id.as_deref(), &body).await {
+        Ok(a) => a,
+        Err(f) => {
+            accounts::note(pool, &account, &f, now).await?;
+            return Err(Error::Conflict(format!("Meta did not take the template: {f}")));
+        }
+    };
+    let text = |k: &str| answer[k].as_str().map(str::to_uppercase);
+    let mut tx = pool.begin().await?;
+    let saved = sqlx::query_as(&format!(
+        "INSERT INTO whatsapp_templates (tenant_id, name, language, meta_id, status, category, parameter_format, components, synced_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (tenant_id, name, language) DO UPDATE SET status=$5, category=$6,
+            parameter_format=$7, components=$8, synced_at=$9 RETURNING {COLS}"
+    ))
+    .bind(tenant)
+    .bind(&d.name)
+    .bind(&d.language)
+    .bind(id.or_else(|| answer["id"].as_str().map(String::from)).unwrap_or_default())
+    .bind(text("status").unwrap_or_else(|| "PENDING".into()))
+    .bind(text("category").unwrap_or_else(|| d.category.clone()))
+    .bind(format)
+    .bind(&components)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    let what = if change {
+        "whatsapp.template_change"
+    } else {
+        "whatsapp.template_create"
+    };
+    let detail = json!({"language": d.language, "category": d.category});
+    audit(&mut tx, now, tenant, actor, what, &d.name, detail).await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+/// Our templates that stand for this one.
+async fn tied(pool: &PgPool, tenant: Uuid, name: &str) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT key FROM (SELECT DISTINCT ON (key) key, whatsapp FROM templates WHERE tenant_id=$1 ORDER BY key, version DESC) t
+         WHERE whatsapp->>'name'=$2 ORDER BY key",
+    )
+    .bind(tenant)
+    .bind(name)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Deletes a template at Meta, in one language or in all. Meta does not let
+/// the name be used again for 30 days.
+#[allow(clippy::too_many_arguments)]
+pub async fn delete(
+    pool: &PgPool,
+    provider: &dyn Provider,
+    tenant: Uuid,
+    name: &str,
+    language: Option<&str>,
+    although_used: bool,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let account = accounts::need(pool, tenant).await?;
+    let all = versions(pool, tenant, name).await?;
+    let which: Vec<&MetaTemplate> = all
+        .iter()
+        .filter(|t| language.is_none_or(|l| l == t.language))
+        .collect();
+    let Some(first) = which.first() else {
+        return Err(Error::NotFound("template"));
+    };
+    let used = tied(pool, tenant, name).await?;
+    if !used.is_empty() && !although_used {
+        return Err(Error::Conflict(format!(
+            "{} uses it, so journeys with that step would stop sending. To delete it all the same, add although_used=true",
+            used.join(", ")
+        )));
+    }
+    let id = language.map(|_| first.meta_id.as_str());
+    if let Err(f) = provider.delete_template(&account, name, id).await {
+        accounts::note(pool, &account, &f, now).await?;
+        return Err(Error::Conflict(format!("Meta did not delete the template: {f}")));
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM whatsapp_templates WHERE tenant_id=$1 AND name=$2 AND ($3::text IS NULL OR language=$3)")
+        .bind(tenant)
+        .bind(name)
+        .bind(language)
+        .execute(&mut *tx)
+        .await?;
+    let detail = json!({"language": language, "used_by": used});
+    audit(&mut tx, now, tenant, actor, "whatsapp.template_delete", name, detail).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drafts_are_checked_before_meta_sees_them() {
+        let d = |v: Value| {
+            let mut all = json!({"name": "sale", "language": "en_US", "category": "MARKETING"});
+            for (k, x) in v.as_object().unwrap() {
+                all[k] = x.clone();
+            }
+            serde_json::from_value::<Draft>(all).unwrap().components()
+        };
+        let (c, f) = d(json!({"body": "Hi {{1}}, {{2}} is here", "examples": {"1": "Ann", "2": "Tea"}})).unwrap();
+        assert_eq!(
+            (c[0]["example"]["body_text"][0][1].as_str(), f),
+            (Some("Tea"), "POSITIONAL")
+        );
+        let (c, f) = d(json!({"body": "Hi {{name}}!", "examples": {"name": "Ann"}})).unwrap();
+        assert_eq!(
+            (c[0]["example"]["body_text_named_params"][0]["param_name"].as_str(), f),
+            (Some("name"), "NAMED")
+        );
+        for bad in [
+            json!({"body": ""}),
+            json!({"body": "Hi {{1}}!"}),
+            json!({"body": "Hi {{2}}!", "examples": {"2": "x"}}),
+            json!({"body": "Hi {{1}} and {{name}}!", "examples": {"1": "x", "name": "y"}}),
+            json!({"body": "{{1}} is here", "examples": {"1": "x"}}),
+            json!({"body": "Hi", "footer": "{{1}}"}),
+            json!({"body": "Hi", "buttons": [{"type": "url", "text": "Go", "url": "http://x.example"}]}),
+            json!({"body": "Hi", "buttons": [{"type": "url", "text": "Go", "url": "https://x.example/{{1}}"}]}),
+            json!({"body": "Hi", "category": "OTHER"}),
+            json!({"body": "Hi", "category": "AUTHENTICATION"}),
+            json!({"body": "Hi", "header": {"image": ""}}),
+        ] {
+            assert!(d(bad.clone()).is_err(), "{bad}");
+        }
+        let (c, _) = d(json!({"category": "AUTHENTICATION", "code_minutes": 10})).unwrap();
+        assert_eq!(c[2]["buttons"][0]["otp_type"], "COPY_CODE");
+        let (c, _) = d(json!({"body": "Hi", "header": {"text": "For {{1}}"}, "examples": {"1": "Ann"},
+            "buttons": [{"type": "url", "text": "Go", "url": "https://x.example/{{1}}", "example": "https://x.example/a"},
+                {"type": "phone_number", "text": "Call", "phone_number": "+49 30 1234567"}]}))
+        .unwrap();
+        assert_eq!(c[0]["example"]["header_text"][0], "Ann");
+        assert_eq!(c[2]["buttons"][1]["phone_number"], "+49301234567");
+    }
 
     fn meta(language: &str, body: &str) -> MetaTemplate {
         MetaTemplate::read(

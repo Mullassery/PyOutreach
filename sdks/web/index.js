@@ -1,4 +1,4 @@
-// Web push for PyOutreach. Copy service-worker.js to your own site, because
+// Web push and chat for PyOutreach. Copy service-worker.js to your own site, because
 // browsers only run a service worker from the same origin.
 
 function keyBytes(base64url) {
@@ -70,6 +70,7 @@ export class PyOutreachPush {
       applicationServerKey: keyBytes(config.vapid_public_key),
     });
     await this.#call("PUT", "/v1/client/device", PyOutreachPush.#device(subscription));
+    registration.active?.postMessage("pyoutreach-flush");
     return true;
   }
 
@@ -80,5 +81,105 @@ export class PyOutreachPush {
     if (!subscription) return;
     await this.#call("DELETE", "/v1/client/device", PyOutreachPush.#device(subscription));
     await subscription.unsubscribe();
+  }
+}
+
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** Chat on your page with whoever answers in PyOutreach. It draws nothing. */
+export class PyOutreachChat {
+  #seen = new Set();
+  #next = 0;
+  #visitor = null;
+  #stopped = true;
+
+  /**
+   * @param {object} options
+   * @param {string} options.url PyOutreach address
+   * @param {string} options.account id of the web chat account
+   * @param {() => Promise<string | null>} [options.getToken] the signed-in
+   *   user's token, as for push; without it, or for null, they are a visitor
+   * @param {(message: object) => void} options.onMessage each message once
+   * @param {number} [options.seconds] how often to look for new ones
+   */
+  constructor({ url, account, getToken = async () => null, onMessage, seconds = 3 }) {
+    this.url = `${url.replace(/\/+$/, "")}/v1/client/chat/${encodeURIComponent(account)}`;
+    this.store = `pyoutreach-chat-${account}`;
+    this.getToken = getToken;
+    this.onMessage = onMessage;
+    this.seconds = seconds;
+  }
+
+  async #token() {
+    const known = await this.getToken();
+    if (known) return known;
+    // Kept, so that a visitor who comes back finds the conversation.
+    try { this.#visitor ??= localStorage.getItem(this.store); } catch { /* not allowed to keep anything */ }
+    if (this.#visitor) return this.#visitor;
+    const response = await fetch(`${this.url}/visitor`, { method: "POST" });
+    if (!response.ok) throw new Error(`PyOutreach: HTTP ${response.status}`);
+    this.#visitor = (await response.json()).token;
+    try { localStorage.setItem(this.store, this.#visitor); } catch { /* then only for this page */ }
+    return this.#visitor;
+  }
+
+  async #call(method, query = "", body) {
+    const response = await fetch(this.url + query, {
+      method,
+      headers: { authorization: `Bearer ${await this.#token()}`, "content-type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+    const reply = await response.json().catch(() => ({}));
+    if (!response.ok) throw Object.assign(new Error(`PyOutreach: ${reply.error ?? `HTTP ${response.status}`}`), { status: response.status });
+    return reply;
+  }
+
+  /** Sends it, and tries again for a while when the connection is gone. It arrives once. */
+  async send(text) {
+    const id = crypto.randomUUID();
+    for (let n = 0; ; n++) {
+      try {
+        await this.#call("POST", "", { text, id });
+        break;
+      } catch (e) {
+        if ((e.status && e.status < 500 && e.status !== 429) || n >= 5) throw e;
+        await wait(1000 * 2 ** n);
+      }
+    }
+    // It is sent, so trouble here is only for the next look.
+    await this.look().catch(() => {});
+  }
+
+  /** Looks for new messages once. */
+  async look() {
+    const { messages, next } = await this.#call("GET", `?after=${this.#next}`);
+    this.#next = next;
+    for (const m of messages) {
+      if (this.#seen.has(m.id)) continue;
+      this.#seen.add(m.id);
+      this.onMessage(m);
+    }
+  }
+
+  /** Shows what was said, and then what comes. */
+  async start() {
+    if (!this.#stopped) return;
+    this.#stopped = false;
+    while (!this.#stopped) {
+      if (!globalThis.document?.hidden) await this.look().catch(() => {});
+      await wait(this.seconds * 1000);
+    }
+  }
+
+  stop() {
+    this.#stopped = true;
+  }
+
+  /** Call when somebody signs in or out: the next conversation is another's. */
+  forget() {
+    this.#visitor = null;
+    this.#next = 0;
+    this.#seen.clear();
+    try { localStorage.removeItem(this.store); } catch { /* nothing was kept */ }
   }
 }

@@ -18,7 +18,7 @@ Self-hosted customer journey orchestration that runs on nothing but Postgres.
 
 ## What it is
 
-PyOutreach moves each customer through journeys you design: it waits, branches, reacts to what they do, calls your other systems, and sends email, push, SMS and WhatsApp. Every step is a database transaction, so a crash, a restart or a deploy never loses a customer or sends a message twice. Consent is checked just before every send, never earlier.
+PyOutreach moves each customer through journeys you design: it waits, branches, reacts to what they do, calls your other systems, and sends email, push, SMS and [WhatsApp](#whatsapp). Every step is a database transaction, so a crash, a restart or a deploy never loses a customer or sends a message twice. Consent is checked just before every send, never earlier.
 
 It is one Rust binary, one Postgres database, and a typed Python client. No Kafka, no Redis, no workflow engine to run beside it. It ships as `pyoutreach` on PyPI: the package holds both the server command and the client.
 
@@ -39,13 +39,14 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 | **Archive** | Finished runs, stopped journeys and retired audiences move to an archive, and can be deleted by age, by a policy you set, or when you archive a journey. Re-entry rules, late opens, unsubscribe links and privacy requests still see them. Restore any time |
 | **Journey canvas** | Draw journeys at `/studio`: drag steps, connect outputs, set waits and triggers in a side panel, check and publish. See each step's results and any customer's path on the canvas |
 | **Email Studio** | A visual email editor: blocks, brands, shared sections with versioned roll-out, translations, variants with an experiment report, link checks, previews per customer, test sends, and approval before publishing |
-| **Smart delivery** | Send at the hour each customer usually reads, learned from their opens and clicks for weekdays and weekends apart, and blended with everyone's. Limit it to weekdays or weekends. Adaptive experiments send more people the variant doing best, by Thompson sampling, while still exploring |
+| **Smart delivery** | Send at the hour each customer usually reads, learned from their opens, clicks and answers for weekdays and weekends apart, and blended with everyone's. Limit it to weekdays or weekends. Adaptive experiments send more people the variant doing best, by Thompson sampling, while still exploring |
 | **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server, Amazon SES included. Their bounces, complaints and delivery reports are read, and dead addresses get no more. Open and click tracking, one-click unsubscribe, and a preference page in every email |
 | **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked. SMS through your delivery webhook |
-| **WhatsApp** (alpha) | Meta's Cloud API: approved templates in journeys and campaigns, delivery and read reports, opt-outs, a team inbox with files and handover, and drafts by AI agents, over MCP, that a person approves. [Set it up](docs/WHATSAPP.md) |
+| **WhatsApp** (alpha) | Meta's Cloud API: approved templates in journeys and campaigns, delivery and read reports, opt-outs, and a team inbox. [More below](#whatsapp) |
+| **Connect** (alpha) | Customers on web chat, Instagram and TikTok, colleagues on Slack and Teams, and your own AI agents over A2A, MCP, LangGraph, CrewAI or HTTP, in one inbox under one set of rules. [How](docs/CONNECT.md) |
 | **Governance** | Consent records, topics customers choose, restrictions, contact limits across journeys, quiet hours, holdouts, and transactional messages kept separate from marketing |
 | **Reports** | Screens and an API for funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals. Late data counts as it arrives, history loads by backfill (JSON, NDJSON or CSV), and a freshness report says which days are still filling in |
-| **Operations** | Drafts and immutable published versions, inspection of every step a customer took and why, pause, resume, retry and cancel, sandboxes, and roles for admins, designers, ingest and read-only keys |
+| **Operations** | Drafts and immutable published versions, inspection of every step a customer took and why, pause, resume, retry and cancel, sandboxes, roles for admins, designers, the inbox, colleagues' questions, agents, ingest and read-only keys, a versioned API, and errors, logs and traces for Datadog or any [OpenTelemetry](docs/OBSERVABILITY.md) tool. After an outage, messages go out by themselves, and a page shows what gave up and starts it again |
 | **Privacy** | Access, portability, erasure, restriction and objection requests, with erased people kept only as a fingerprint so a later sync cannot bring them back |
 
 ## Who it's for / Use cases
@@ -60,11 +61,11 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 - **Not a hosted service.** You run the server and the database yourself.
 - **Not a CDP.** It keeps the customers and events its journeys need. For identity resolution, profile merging and audiences across sources, pair it with [PyCustomerHub](https://github.com/Mullassery/PyCustomerHub).
 - **Not an SMS gateway.** SMS goes out through your own delivery webhook. WhatsApp goes to Meta with your own business account, or through the webhook if you have none.
-- **Not hardened at scale.** It is alpha: tested against real Postgres, but not run in production at scale or independently security-reviewed.
+- **Not hardened at scale.** It is tested against real Postgres, but has not been run in production at scale or independently security-reviewed.
 
 ## Project status
 
-**Beta.** Version `0.2.1`. The engine, API, journey canvas, Email Studio, report screens and integrations are built and tested against real Postgres (CI runs on Postgres 16). **Still alpha:** WhatsApp, sending through the real email and push services, and the iOS, Android and web push SDKs, which have only been tested against local stand-ins. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
+**Beta.** Version `0.2.1`. The engine, API, journey canvas, Email Studio, report screens and integrations are built and tested against real Postgres (CI runs on Postgres 16). **Still alpha:** WhatsApp, the other channels and agent connections, sending through the real email and push services, and the iOS, Android and web push SDKs, which have only been tested against local stand-ins. [docs/STATUS.md](docs/STATUS.md) says what is done, how each part was tested, and what is missing.
 
 ## What is tested
 
@@ -79,7 +80,12 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 | Analytics, experiments, holdouts | **Well** | Real PostgreSQL | Reports of opens run high, because mail scanners open messages |
 | Journey canvas and Email Studio | **Partly** | The server side is tested; the pages are not in the automated tests | Phones, and languages other than English |
 | Email sending and provider reports (SendGrid, Postmark, Mailgun, Resend, SES) | **Partly** | Local stand-ins, signed the way each provider documents | The providers themselves |
+| Seeing what happened to each message elsewhere, and the versioned API | **Well** | Real PostgreSQL; repeats, permissions, and the contracts shared by all four products | No known gap |
+| A person from Squid-CRM to a WhatsApp campaign and back, through all four products | **Partly** | All four real programs, with a stand-in for Meta; run by hand, not in CI | WhatsApp itself |
 | WhatsApp: campaigns, inbox, webhooks, agents | **Partly** | Real PostgreSQL, with local stand-ins for Meta and Claude; repeats, races, opt-outs and other tenants' keys | Meta and Claude themselves; the pages; the Docker files. [In detail](docs/WHATSAPP.md#what-is-tested) |
+| Slack, Teams, Instagram, TikTok, web chat, and AI agents | **Partly** | Real PostgreSQL, with local stand-ins that answer as documented; outages, roles and other tenants' keys | The services and agent platforms themselves. [In detail](docs/CONNECT.md#what-is-tested) |
+| Errors, logs and traces over OpenTelemetry | **Partly** | A local collector, once with all four products; nothing personal in what is sent | Datadog itself |
+| n8n nodes | **Partly** | Automated tests with a stand-in for n8n | n8n itself |
 | Mobile push, and the iOS and Android SDKs | **Partly** | Unit tests, with local stand-ins for Apple and Google | Apple's and Google's services, and real phones |
 | Web push and the web SDK | **Partly** | The standard's own encryption example, and a simulated browser | Real browsers and push services |
 
@@ -167,6 +173,30 @@ That journey sends a welcome email and goes on as soon as it is opened, or nudge
 
 Build the same journey on the canvas at `/studio`, or through the Python client or the HTTP API. [docs/API.md](docs/API.md) documents every step kind, trigger and setting.
 
+### WhatsApp
+
+Journeys, campaigns and an inbox over WhatsApp's official API, with your own business account:
+
+1. Make an app with WhatsApp in Meta's developer dashboard, and put its token, app secret and a verify token in the server's environment.
+2. Connect the number in the Studio under **WhatsApp**, and enter the address it shows as the webhook at Meta.
+3. Write a template there, wait for Meta's approval, and use it:
+
+```python
+outreach.connect_whatsapp_template("spring", "spring_sale", "en_US",
+    body={"1": "{{ customer.first_name | default: 'there' }}"})
+
+outreach.create_campaign({
+    "name": "Spring sale", "template": "spring", "audience_id": "<id>",
+    "best_time": {"goal": "reply"},                     # each person at their hour
+    "daily": {"first": 500, "grow_percent": 50},        # grows only while it goes well
+    "watch": {"opt_out_percent": 3},                    # stops by itself
+})
+```
+
+Answers land in the inbox, where your team, a draft by Claude, or an agent of yours takes over. A person who writes STOP gets no more marketing from that moment. What became of each message shows on the person's timeline in Squid-CRM, and becomes audiences in PyCustomerHub, such as everyone a campaign did not reach.
+
+It has not been tried against Meta itself yet, so begin with a test number. [docs/WHATSAPP.md](docs/WHATSAPP.md) has every step.
+
 ### How it fits
 
 PyOutreach works on its own, keeping its own customers. It is also the journey engine of the [Mullassery MarTech stack](https://github.com/Mullassery/Mullassery), where audiences reach it from the CDP through PyReverseETL:
@@ -177,7 +207,7 @@ PyCustomerHub ──audience changes──▶ PyReverseETL ──signed webhook,
       └──────────────── profile and consent lookups (read on demand, never copied) ──────────┘
 ```
 
-PyCustomerHub knows who the customer is; PyOutreach decides what happens next. Real-time events, merges and erasures come from PyCustomerHub directly, in its signed webhook.
+PyCustomerHub knows who the customer is; PyOutreach decides what happens next. What became of each message goes back through PyReverseETL to PyCustomerHub and to Squid-CRM's timeline. No product reads another's database: they share [versioned contracts](schemas/shared/README.md). Real-time events, merges and erasures come from PyCustomerHub directly, in its signed webhook.
 
 
 | | |
@@ -186,17 +216,20 @@ PyCustomerHub knows who the customer is; PyOutreach decides what happens next. R
 | [PyReverseETL](https://github.com/Mullassery/PyReverseETL) | Carries PyCustomerHub's audience changes here incrementally, with retries and replay. Also syncs warehouse audiences, or posts to a journey's address |
 | [PyConsent](https://github.com/Mullassery/PyConsent) | Consent records, applied by the same rules here as everywhere in the stack |
 | [PyDSR](https://github.com/Mullassery/PyDSR) | Data subject requests |
-| [Squid-CRM](https://github.com/Mullassery/Squid-CRM) | People and opportunities, through PyCustomerHub or with its own signed webhook |
+| [Squid-CRM](https://github.com/Mullassery/Squid-CRM) | People and opportunities, through PyCustomerHub or with its own signed webhook. Shows messages and answers on the person's timeline |
 | [PyTagShield](https://github.com/Mullassery/PyTagShield) | Website and app events, after consent and minimization, for analytics and journeys |
 | [PyTagManager](https://github.com/Mullassery/PyTagManager) | Tag checks; its events reach PyOutreach through PyTagShield |
 | [PyPrivacyCore](https://github.com/Mullassery/PyPrivacyCore) | Validates PyOutreach's record of processing |
-| [OmniPilot](https://github.com/Mullassery/OmniPilot) | Checks on real devices that pushes arrive and taps are reported |
+| [OmniPilot](https://github.com/Mullassery/OmniPilot) | Checks on real devices that a journey's pushes arrive and taps are reported. Not in our automated tests |
 
 ## Documentation
 
 - [docs/API.md](docs/API.md): every endpoint, the journey format, waits, best send times, triggers, the Studio, experiments and reports
 - [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md): PyCustomerHub, Squid-CRM, PyReverseETL, PyTagShield, PyConsent, PyDSR, PyPrivacyCore, webhooks in and out, and delivery contracts
 - [docs/WHATSAPP.md](docs/WHATSAPP.md): setting up WhatsApp at Meta and here, campaigns, the inbox, AI agents, Docker, running it
+- [docs/CONNECT.md](docs/CONNECT.md): web chat, Instagram, TikTok, Slack, Teams, and connecting AI agents
+- [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md): errors, logs and traces in Datadog or another tool
+- [integrations/n8n-nodes-pyoutreach](integrations/n8n-nodes-pyoutreach): nodes for n8n
 - [docs/PUSH.md](docs/PUSH.md): web, Android and iOS push
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works, the guarantees it gives, and why
 - [docs/STATUS.md](docs/STATUS.md): checklist, test evidence and known limitations

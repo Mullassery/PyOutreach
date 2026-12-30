@@ -253,7 +253,7 @@ impl Journeys<'_> {
             // Sandboxes have no number, so there is nothing to compare with.
             let at_meta: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
                 "SELECT t.whatsapp->>'name', m.status, m.category FROM (SELECT whatsapp FROM templates WHERE tenant_id=$1 AND key=$2
-                    ORDER BY version DESC LIMIT 1) t JOIN whatsapp_accounts a ON a.tenant_id=$1
+                    ORDER BY version DESC LIMIT 1) t JOIN whatsapp_accounts a ON a.tenant_id=$1 AND a.main
                  LEFT JOIN whatsapp_templates m ON m.tenant_id=$1 AND m.name=t.whatsapp->>'name' AND m.language=t.whatsapp->>'language'
                  WHERE t.whatsapp IS NOT NULL AND t.whatsapp <> 'null'",
             )
@@ -314,6 +314,21 @@ impl Journeys<'_> {
         .bind(graph.audiences().into_iter().collect::<Vec<_>>())
         .fetch_all(self.pool)
         .await?;
+        let everyone = matches!(
+            &graph.trigger,
+            crate::graph::Trigger::Schedule { audience_id: None, .. }
+        );
+        let nobody = everyone
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM customers WHERE tenant_id=$1 AND NOT archived)",
+            )
+            .bind(self.tenant)
+            .fetch_one(self.pool)
+            .await?;
+        let nobody = nobody.then(|| {
+            "no customers are stored here, so a schedule for everyone reaches nobody: with PyCustomerHub, choose an audience"
+                .to_string()
+        });
         Ok(unseen_events
             .into_iter()
             .map(|t| format!("no '{t}' event has ever arrived and it has no contract"))
@@ -322,6 +337,7 @@ impl Journeys<'_> {
                     .into_iter()
                     .map(|t| format!("audience '{t}' has never been synced or imported")),
             )
+            .chain(nobody)
             .collect())
     }
 

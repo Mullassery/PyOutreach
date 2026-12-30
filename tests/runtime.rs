@@ -726,7 +726,12 @@ async fn profile_outage_retries_then_fails_and_can_be_retried(pool: PgPool) {
     let e = w.look(id).await.execution;
     assert_eq!((e.status.as_str(), e.attempts), ("pending", 1));
     assert!(e.last_error.unwrap().contains("hub is down"));
+    // Half a day without it loses nobody.
     for _ in 0..12 {
+        w.later(Duration::hours(1)).await;
+    }
+    assert_eq!(w.look(id).await.execution.status, "pending");
+    for _ in 0..80 {
         w.later(Duration::hours(1)).await;
     }
     let e = w.look(id).await.execution;
@@ -889,4 +894,91 @@ async fn drafts_detect_conflicting_edits(pool: PgPool) {
     ));
     let copy = w.journeys().duplicate(j.id, "copy").await.unwrap();
     assert_eq!((copy.draft, copy.published_version), (one_email(), None));
+}
+
+#[sqlx::test]
+async fn after_an_outage_everything_goes_on_from_where_it_was(pool: PgPool) {
+    use pyoutreach::recovery::{backlog, resend, retry_runs, Resend, RetryRuns};
+    let w = World::new(pool);
+    let j = w
+        .publish(
+            "j",
+            on(
+                "go",
+                "m",
+                json!([{"id": "m", "kind": "message", "channel": "email", "template": "hello", "next": "end"}, end()]),
+            ),
+        )
+        .await;
+    *w.fake.fail_with.lock().unwrap() = Some(|| SendError::NotAccepted("no connection".into()));
+    for who in ["ann", "bob"] {
+        w.event(who, "go", json!({})).await;
+    }
+    w.settle().await;
+    let look = || async { backlog(&w.pool, w.tenant, w.clock.now()).await.unwrap() };
+    let b = look().await;
+    assert_eq!(
+        (&b["waiting"][0]["messages"], &b["waiting"][0]["reason"]),
+        (&json!(2), &json!("retrying")),
+        "{b}"
+    );
+    // Offline for longer than a message may wait.
+    for _ in 0..30 {
+        w.later(Duration::hours(1)).await;
+    }
+    let b = look().await;
+    assert_eq!(
+        (&b["waiting"], &b["gave_up"][0]["status"]),
+        (&json!([]), &json!("expired")),
+        "{b}"
+    );
+
+    *w.fake.fail_with.lock().unwrap() = None;
+    let ask = |v: Value| {
+        let w = w.clone();
+        async move {
+            let r: Resend = serde_json::from_value(v).unwrap();
+            resend(&w.pool, w.tenant, &r, "op", w.clock.now()).await
+        }
+    };
+    assert!(ask(json!({})).await.is_err());
+    assert!(ask(json!({"journey_id": j, "statuses": ["unknown"]})).await.is_err());
+    assert_eq!(ask(json!({"journey_id": j})).await.unwrap(), 2);
+    w.settle().await;
+    // Asked twice, sent once.
+    assert_eq!(ask(json!({"journey_id": j})).await.unwrap(), 0);
+    w.settle().await;
+    assert_eq!(w.sent().len(), 2);
+    let none = retry_runs(&w.pool, w.tenant, &RetryRuns { journey_id: None }, "op", w.clock.now()).await;
+    assert_eq!(none.unwrap(), 0);
+}
+
+#[sqlx::test]
+async fn messages_wait_as_long_as_the_tenant_says(pool: PgPool) {
+    use pyoutreach::quality::{save_settings, Settings};
+    let w = World::new(pool);
+    let long = Settings {
+        message_lifetime_hours: 72,
+        ..Settings::default()
+    };
+    save_settings(&w.pool, w.tenant, &long, "op", w.clock.now())
+        .await
+        .unwrap();
+    w.publish(
+        "j",
+        on(
+            "go",
+            "m",
+            json!([{"id": "m", "kind": "message", "channel": "email", "template": "hello", "next": "end"}, end()]),
+        ),
+    )
+    .await;
+    *w.fake.fail_with.lock().unwrap() = Some(|| SendError::NotAccepted("no connection".into()));
+    w.event("ann", "go", json!({})).await;
+    for _ in 0..60 {
+        w.later(Duration::hours(1)).await;
+    }
+    *w.fake.fail_with.lock().unwrap() = None;
+    w.later(Duration::hours(1)).await;
+    assert_eq!(w.sent().len(), 1);
 }

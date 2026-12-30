@@ -7,24 +7,32 @@
 //! * `wa_templates`: copies of the templates Meta approved, and what fills them.
 //! * `inbound`: webhook items, stored first and processed with retries.
 //! * `conversations`: the inbox: history, assignment, search.
-//! * `replies`: messages people write, with their own queue.
+//! * `replies`, `quick`: messages people write, with their own queue.
+//! * `live`: tells open pages what changed.
 //! * `gate`: what must hold just before a journey's WhatsApp message goes.
 //! * `campaigns`: a journey made from a form, with its results.
+//! * `watch`: lets a campaign grow day by day, and stops it when it does harm.
 //! * `assist`, `proposals`, `mcp`: AI, which drafts and proposes but never sends.
 //! * `routes`: HTTP.
 
 pub mod accounts;
 pub mod assist;
+pub mod auto;
 pub mod campaigns;
 pub mod conversations;
+pub mod files;
 pub mod gate;
 pub mod inbound;
+pub mod live;
 pub mod mcp;
 pub mod meta;
 pub mod proposals;
+pub mod quick;
 pub mod replies;
 pub mod routes;
+pub mod signup;
 pub mod wa_templates;
+pub mod watch;
 
 use std::sync::Arc;
 
@@ -71,6 +79,8 @@ pub enum Outgoing {
         body: String,
         buttons: Vec<Choice>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        header: Option<Top>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         footer: Option<String>,
     },
     /// A menu of up to ten rows.
@@ -79,8 +89,36 @@ pub enum Outgoing {
         /// Opens the menu.
         button: String,
         rows: Vec<Choice>,
+        /// Only text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header: Option<Top>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         footer: Option<String>,
+    },
+    /// A button that opens a page.
+    Link {
+        body: String,
+        button: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header: Option<Top>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        footer: Option<String>,
+    },
+    Location {
+        latitude: f64,
+        longitude: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+    },
+    /// Asks where they are; they answer with a location.
+    AskLocation {
+        body: String,
+    },
+    Contacts {
+        contacts: Vec<Card>,
     },
     /// To a message of theirs, by our id. An empty emoji takes it back.
     Reaction {
@@ -96,6 +134,33 @@ pub struct Choice {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// What stands above a message with buttons: text, or a file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Top {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// A contact to pass on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Card {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +214,10 @@ pub struct Filled {
     pub body: Vec<Param>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<Button>,
+    /// Which of our numbers sends it: the main one, if it does not say. A
+    /// person's answer goes from the conversation's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,10 +343,41 @@ pub trait Provider: Send + Sync {
     async fn upload(&self, account: &Account, media: Media, filename: &str) -> Result<String, Failure>;
     async fn download(&self, account: &Account, media_id: &str) -> Result<Media, Failure>;
     async fn templates(&self, account: &Account) -> Result<Vec<MetaTemplate>, Failure>;
+    /// Hands a template in for approval: a new one, or a change to the one
+    /// with that id. Returns what the provider says about it.
+    async fn save_template(&self, account: &Account, id: Option<&str>, template: &Value) -> Result<Value, Failure>;
+    /// With an id only that language, else every one of that name.
+    async fn delete_template(&self, account: &Account, name: &str, id: Option<&str>) -> Result<(), Failure>;
+    /// A sample file for a template's header. Returns what stands for it.
+    async fn sample(&self, account: &Account, media: Media, filename: &str) -> Result<String, Failure>;
+    /// What people see about the business.
+    async fn profile(&self, account: &Account) -> Result<Value, Failure>;
+    async fn set_profile(&self, account: &Account, profile: &Value) -> Result<(), Failure>;
+    /// Of its API, for pages that talk to it themselves.
+    fn version(&self) -> String;
+    /// Meta's code for a token, after somebody signed in on a page.
+    async fn trade(&self, app: &signup::Platform, code: &str) -> Result<String, Failure>;
+    /// The ids of all numbers in the business account.
+    async fn numbers(&self, account: &Account) -> Result<Vec<String>, Failure>;
+    /// Has reports sent to `callback`, and with a PIN registers the number.
+    async fn join(&self, account: &Account, callback: &str, verify: &str, pin: Option<&str>) -> Result<(), Failure>;
+    /// With `number`, signs the number off from the provider's API. With
+    /// `reports`, nothing about its business account is reported here any more.
+    async fn leave(&self, account: &Account, number: bool, reports: bool) -> Result<(), Failure>;
     async fn check(&self, account: &Account) -> Result<Standing, Failure>;
     /// Whether the provider itself sent this. Nothing is read before it.
     fn genuine(&self, account: &Account, headers: &HeaderMap, body: &[u8]) -> Result<bool, String>;
-    fn read(&self, account: &Account, body: &[u8]) -> Result<Vec<Item>, String>;
+    /// What it says about any of these numbers, all of one tenant.
+    fn read(&self, accounts: &[Account], body: &[u8]) -> Result<Vec<Item>, String>;
+    /// Asks for the conversations and contacts of a number that is also in
+    /// the phone app. They come as reports. It can be asked once.
+    async fn import(&self, account: &Account, what: Import) -> Result<(), Failure>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Import {
+    Contacts,
+    Messages,
 }
 
 /// Everything WhatsApp needs to do its work.
@@ -285,15 +385,19 @@ pub trait Provider: Send + Sync {
 pub struct WhatsApp {
     pub intake: Intake,
     pub provider: Arc<dyn Provider>,
+    /// Set when PyCustomerHub owns profiles and consent.
+    pub hub: Option<Arc<crate::hub::Hub>>,
     /// Tests point this at a local address.
     pub assistant_url: Option<String>,
+    /// Other channels, and agents of other makers.
+    pub connect: crate::connect::Connect,
 }
 
 impl WhatsApp {
-    fn pool(&self) -> &PgPool {
+    pub(crate) fn pool(&self) -> &PgPool {
         &self.intake.pool
     }
-    fn now(&self) -> DateTime<Utc> {
+    pub(crate) fn now(&self) -> DateTime<Utc> {
         self.intake.clock.now()
     }
 
@@ -301,7 +405,7 @@ impl WhatsApp {
     /// tenant has no number of its own.
     pub async fn deliver(&self, m: &Message) -> Result<Option<String>, SendError> {
         let trouble = |e: crate::Error| SendError::NotAccepted(e.to_string());
-        let Some(account) = accounts::get(self.pool(), m.tenant_id).await.map_err(trouble)? else {
+        let Some(account) = gate::sender(self.pool(), m).await.map_err(trouble)? else {
             return Ok(None);
         };
         let who = gate::contact(self.pool(), &account, &m.customer_id, &m.profile)
@@ -342,12 +446,12 @@ impl WhatsApp {
 
     /// What a refusal says about the number, and about the person.
     async fn learn(&self, account: &Account, who: &Contact, f: &Failure) -> crate::Result<()> {
-        accounts::note(self.pool(), account.tenant_id, f, self.now()).await?;
+        accounts::note(self.pool(), account, f, self.now()).await?;
         if f.stopped {
             let mut tx = self.pool().begin().await?;
             let (id, _) = conversations::open(&mut tx, account, who, None, None, self.now()).await?;
             tx.commit().await?;
-            self.stop_marketing(account.tenant_id, id, "stopped marketing in WhatsApp", self.now())
+            self.stop_marketing(account.tenant_id, id, "stopped marketing in WhatsApp", self.now(), None)
                 .await?;
         }
         Ok(())

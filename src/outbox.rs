@@ -15,6 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::channels::gate::Verdict;
@@ -30,7 +31,7 @@ use crate::{Result, Tx};
 const LEASE_SECONDS: i64 = 60;
 /// Sends that got no answer before it is given up as `unknown`. Those that
 /// were certainly not accepted go on until the message is too old to send.
-const MAX_UNANSWERED: i32 = 6;
+pub(crate) const MAX_UNANSWERED: i32 = 6;
 const LONGEST_RETRY_SECONDS: i64 = 600;
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -63,13 +64,13 @@ pub struct Message {
     #[sqlx(skip)]
     pub profile: Value,
     #[serde(skip)]
-    attempts: i32,
+    pub(crate) attempts: i32,
     #[serde(skip)]
     may_have_arrived: bool,
     #[serde(skip)]
     lease_token: Uuid,
     #[serde(skip)]
-    expires_at: DateTime<Utc>,
+    pub(crate) expires_at: DateTime<Utc>,
 }
 
 impl Message {
@@ -181,12 +182,14 @@ impl Outbox {
             .into_iter()
             .map(|m| {
                 let outbox = self.clone();
-                tokio::spawn(async move {
+                let span = crate::telemetry::work("send a message", m.id);
+                let send = async move {
                     let id = m.id;
                     if let Err(e) = outbox.deliver(m).await {
                         tracing::error!(message = %id, error = %e, "delivery bookkeeping failed");
                     }
-                })
+                };
+                tokio::spawn(send.instrument(span))
             })
             .collect();
         for t in tasks {
@@ -299,6 +302,14 @@ impl Outbox {
                 Verdict::Suppress(why) => return self.finish(&m, "suppressed", why, None).await,
                 Verdict::Fail(why) => return self.finish(&m, "failed", why, None).await,
                 Verdict::Wait(why, wait) => return self.requeue(&m, why, wait).await,
+            }
+        }
+        if self.scope.sandbox().is_none() {
+            if let Some(why) =
+                crate::connect::usage::full(&self.pool, m.tenant_id, "messages", self.clock.now()).await?
+            {
+                let detail = json!({"reason": "monthly_limit", "error": why});
+                return self.requeue(&m, detail, Duration::hours(1)).await;
             }
         }
         let Some(repeatable) = self.reserve(&m).await? else {
@@ -502,6 +513,16 @@ impl Outbox {
     }
 
     async fn finish(&self, m: &Message, status: &str, detail: Value, reference: Option<String>) -> Result<()> {
+        // A push that one device took while another was still being tried has
+        // reached the person, whatever stopped the rest.
+        let reached = m.channel == "push" && status != "sent" && m.attempts > 0 && {
+            let one = "SELECT EXISTS (SELECT 1 FROM push_deliveries WHERE message_id=$1 AND status='accepted')";
+            sqlx::query_scalar::<_, bool>(one)
+                .bind(m.id)
+                .fetch_one(&self.pool)
+                .await?
+        };
+        let status = if reached { "sent" } else { status };
         sqlx::query(
             "WITH m AS (UPDATE outbox_messages SET status=$3, detail=$4, provider_ref=$5, finished_at=$6, lease_token=NULL,
                 lease_until=NULL WHERE id=$1 AND lease_token=$2 RETURNING execution_id)

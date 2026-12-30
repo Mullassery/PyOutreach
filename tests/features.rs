@@ -86,8 +86,11 @@ impl Http {
                 e
             },
             whatsapp: w.whatsapp(None).provider,
+            hub: None,
             assistant_url: None,
             metrics_token: Some("metrics-token".into()),
+            live: Default::default(),
+            connect: Default::default(),
         };
         let (base, server) = serve_until_dropped(router(app)).await;
         Http {
@@ -2524,4 +2527,109 @@ async fn a_merge_does_not_enter_someone_twice(pool: PgPool) {
             assert_eq!(h.call(INGEST, "POST", path, r).await.1["result"], "changed");
         }
     }
+}
+
+#[sqlx::test]
+async fn a_squid_crm_rule_starts_a_journey_once(pool: PgPool) {
+    let h = Http::start(pool).await;
+    let (ann, run) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    let data = |object: &str, record: Value| json!({"ruleId": "r1", "runId": run, "object": object, "id": ann, "record": record});
+    let seen = |r: (u16, Value)| {
+        assert_eq!(r.0, 200, "{}", r.1);
+        r.1
+    };
+    let now = h.w.clock.now();
+    seen(
+        h.squid("automation.triggered", now, data("person", json!({"id": ann})))
+            .await,
+    );
+    // The same run again, in a new envelope.
+    seen(
+        h.squid("automation.triggered", now, data("person", json!({"id": ann})))
+            .await,
+    );
+    let events: Vec<(String, Value)> =
+        sqlx::query_as("SELECT customer_id, data FROM event_inbox WHERE event_type='automation.triggered'")
+            .fetch_all(&h.w.pool)
+            .await
+            .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!((&events[0].0, &events[0].1["rule_id"]), (&ann, &json!("r1")));
+    // A company has nobody to write to.
+    let r = seen(h.squid("automation.triggered", now, data("company", json!({}))).await);
+    assert_eq!(r["result"], "ignored");
+}
+
+#[sqlx::test]
+async fn a_push_goes_on_to_the_devices_it_missed(pool: PgPool) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let h = Http::start(pool).await;
+    let w = &h.w;
+    static TABLET_DOWN: AtomicBool = AtomicBool::new(true);
+    static LOST: AtomicBool = AtomicBool::new(false);
+    let (base, seen) = provider(|path, body| match path {
+        "/token" => axum::Json(json!({"access_token": "at", "expires_in": 3600})).into_response(),
+        _ if LOST.load(SeqCst) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        _ if TABLET_DOWN.load(SeqCst) && String::from_utf8_lossy(body).contains("tablet") => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        _ => axum::Json(json!({"name": "ok"})).into_response(),
+    })
+    .await;
+    let g = on(
+        "go",
+        "n",
+        json!([{"id": "n", "kind": "message", "channel": "push", "template": "nudge", "next": "end"}, end()]),
+    );
+    let j = w.publish("push", g).await;
+    let token = h
+        .ok("POST", "/v1/push/client-tokens", json!({"customer_id": "ann"}))
+        .await;
+    let token = token["token"].as_str().unwrap().to_string();
+    for t in ["phone", "tablet"] {
+        let b = json!({"platform": "android", "token": t});
+        let r = h.request("PUT", "/v1/client/device").bearer_auth(&token).json(&b);
+        assert_eq!(h.send(r).await.0, 200);
+    }
+    let account = json!({"project_id": "p", "client_email": "a@p.example", "private_key": rsa_key(), "token_uri": format!("{base}/token")});
+    let deliver = || async {
+        for _ in 0..12 {
+            let mut p = Push::new(w.pool.clone(), CLIENT_SECRET.into());
+            p.fcm = Some(Fcm::new(&account.to_string(), Some(base.clone())).unwrap());
+            outbox(w, Some(p), None).deliver_due(5).await.unwrap();
+            w.clock.advance(Duration::minutes(11));
+        }
+    };
+    let sent_to = |who: &str| {
+        let all = seen.lock().unwrap();
+        all.iter()
+            .filter(|r| String::from_utf8_lossy(&r.2).contains(who))
+            .count()
+    };
+    let go = || async {
+        let id = entered(&w.event("ann", "go", json!({})).await);
+        w.runner().run_due(5).await.unwrap();
+        id
+    };
+    // The tablet stays away: the phone is not bothered again, and she was reached.
+    let id = go().await;
+    deliver().await;
+    assert_eq!(w.look(id).await.messages[0].status, "sent");
+    assert_eq!((sent_to("phone"), sent_to("tablet")), (1, 6));
+
+    // No answer at all, six times: nobody knows. Sent again once that is over.
+    LOST.store(true, SeqCst);
+    let id = go().await;
+    deliver().await;
+    assert_eq!(w.look(id).await.messages[0].status, "unknown");
+    LOST.store(false, SeqCst);
+    TABLET_DOWN.store(false, SeqCst);
+    let again = json!({"journey_id": j, "statuses": ["unknown"], "may_arrive_twice": true});
+    assert_eq!(h.ok("POST", "/v1/messages/resend", again).await["messages"], 1);
+    deliver().await;
+    let m = w.look(id).await;
+    assert_eq!(
+        (m.messages[0].status.as_str(), m.messages[0].provider_ref.as_deref()),
+        ("sent", Some("2 device(s)"))
+    );
 }

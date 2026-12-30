@@ -7,7 +7,7 @@ let I = null;
 
 const may = (...roles) => !!S.me && (S.me.role === "admin" || roles.includes(S.me.role));
 const talkPath = (id, rest = "") => "/v1/conversations/" + encodeURIComponent(id) + rest;
-const whoIs = (c) => c.contact_name || (c.contact ? "+" + c.contact : c.contact_user_id) || "Unknown";
+const whoIs = (c) => c.contact_name || c.employee_id || (c.contact ? "+" + c.contact : (c.contact_user_id || "").replace(/^customer:/, "").replace(/^visitor:(.{6}).*/, "Visitor $1")) || "Unknown";
 const canWrite = (c) => !!c.window_until && new Date(c.window_until) > new Date();
 
 async function inboxPage(id) {
@@ -19,8 +19,11 @@ async function inboxPage(id) {
   const whose = sel([["", "Everyone's"], ["mine", "Mine"], ["none", "Nobody's"], ["handover", "Waiting for a person"], ["unread", "Unread"]], "", () => load());
   state.setAttribute("aria-label", "Status");
   whose.setAttribute("aria-label", "Whose");
+  const CHANNELS = { whatsapp: "WhatsApp", web_chat: "Web chat", instagram: "Instagram", tiktok: "TikTok", slack: "Slack", teams: "Teams" };
+  const where = sel([["", "Every channel"], ...Object.entries(CHANNELS)], "", () => load());
+  where.setAttribute("aria-label", "Channel");
   const rows = h("div");
-  const people = h("div", { class: "people" }, h("div", { class: "search" }, q, h("div", { class: "row" }, state, whose)), rows);
+  const people = h("div", { class: "people" }, h("div", { class: "search" }, q, h("div", { class: "row" }, state, whose), where), rows);
   const talk = h("div", { class: "talk" });
   const side = h("div", { class: "side" });
   main().className = "wide";
@@ -33,6 +36,7 @@ async function inboxPage(id) {
     if (whose.value === "none") p.set("assigned_to", "none");
     if (whose.value === "handover") p.set("handover", "true");
     if (whose.value === "unread") p.set("unread", "true");
+    if (where.value) p.set("channel", where.value);
     if (q.value.trim()) p.set("q", q.value.trim());
     const asked = p.toString();
     me.asked = asked;
@@ -40,9 +44,9 @@ async function inboxPage(id) {
     if (!shown() || me.asked !== asked) return;
     rows.replaceChildren(...kids(list.length ? list.map((c) =>
       h("button", { class: "person" + (c.id === id ? " on" : ""), onclick: () => (location.hash = "#/inbox/" + c.id) },
-        h("div", { class: "who" }, h("strong", { class: "grow" }, whoIs(c)), c.unread ? h("span", { class: "pill", title: "Unread" }, c.unread) : null),
+        h("div", { class: "who" }, h("strong", { class: "grow" }, (c.pinned ? "\u{1F4CC} " : "") + whoIs(c)), c.muted ? h("span", { class: "note" }, "Muted") : null, c.unread ? h("span", { class: "pill", title: "Unread" }, c.unread) : null),
         h("div", { class: "note" }, c.summary || c.intent || (c.assigned_to ? "With " + c.assigned_to : "")),
-        h("div", { class: "row" }, c.handover_reason ? h("span", { class: "tag in_review" }, "Needs a person") : null, h("small", { class: "note" }, when(c.last_message_at))))
+        h("div", { class: "row" }, c.handover_reason ? h("span", { class: "tag in_review" }, "Needs a person") : null, h("small", { class: "note" }, [CHANNELS[c.channel], c.party === "employee" ? "colleague" : "", when(c.last_message_at)].filter(Boolean).join(" · "))))
     ) : h("p", { class: "note", style: "padding:12px" }, "No conversations here.")));
   };
   let timer;
@@ -52,19 +56,54 @@ async function inboxPage(id) {
   const open = id ? await conversationView(id, talk, side, shown, load) : null;
   if (!id) talk.replaceChildren(h("p", { class: "note", style: "padding:16px" }, "Choose a conversation."));
 
-  // New messages come in while people look at it.
-  const again = async () => {
-    if (!shown()) return;
-    if (!document.hidden) {
-      try { await load(); if (open) await open(); } catch { /* the next round tries again */ }
-    }
-    setTimeout(again, 5000);
+  // New messages come in while people look at it. The server says when to
+  // look; without it, every now and then.
+  let busy = false, once = false;
+  const look = async () => {
+    if (busy) { once = true; return; }
+    busy = true;
+    do {
+      once = false;
+      try { await load(); if (open) await open(); } catch { /* the next one tries again */ }
+    } while (once && shown());
+    busy = false;
   };
-  setTimeout(again, 5000);
+  follow(shown, look);
+  document.addEventListener("visibilitychange", function back() {
+    if (!shown()) return document.removeEventListener("visibilitychange", back);
+    if (!document.hidden) look();
+  });
+}
+
+// Reads the stream with fetch, because EventSource cannot send the key.
+async function follow(shown, look) {
+  while (shown()) {
+    const stop = new AbortController();
+    const gone = setInterval(() => shown() || stop.abort(), 1000);
+    try {
+      const r = await fetch("/v1/conversations/live", { headers: { Authorization: "Bearer " + S.key }, signal: stop.signal });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (let rest = ""; ;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const events = (rest + value).split("\n\n");
+        rest = events.pop();
+        if (events.some((e) => /^event:/m.test(e)) && !document.hidden) look();
+      }
+    } catch { /* connects again below */ }
+    clearInterval(gone);
+    await new Promise((done) => setTimeout(done, 3000));
+    if (shown() && !document.hidden) look();
+  }
 }
 
 async function conversationView(id, talk, side, shown, reload) {
-  let [c, account] = await Promise.all([api("GET", talkPath(id)), api("GET", "/v1/channels/whatsapp")]);
+  let c = await api("GET", talkPath(id));
+  const whatsapp = c.channel === "whatsapp";
+  // Not everyone may see how a channel is set up.
+  const account = whatsapp ? await api("GET", "/v1/channels/whatsapp").catch(() => ({}))
+    : { account: may() ? (await api("GET", "/v1/channels/accounts")).find((a) => a.id === c.phone_number_id) : null };
   const thread = h("div", { class: "thread", role: "log", "aria-label": "Messages" });
   const drafts = h("div");
   const composer = h("div", { class: "composer" });
@@ -94,13 +133,16 @@ async function conversationView(id, talk, side, shown, reload) {
     const hasFile = ["image", "video", "audio", "document", "sticker", "media"].includes(m.kind) && (data.id || data.media_id);
     const kind = m.kind === "media" ? data.media : m.kind;
     const failed = ["failed", "unknown"].includes(m.status);
-    const state = { queued: "Waiting", sending: "Sending", sent: "Sent", delivered: "Delivered", read: "Read", failed: "Not sent", unknown: "May not have arrived" }[m.status];
+    const state = { queued: "Waiting", sending: "Sending", sent: "Sent", delivered: "Delivered", read: "Read", failed: "Not sent", unknown: "May not have arrived", cancelled: "Cancelled" }[m.status];
+    const planned = m.status === "queued" && m.scheduled_for && new Date(m.scheduled_for) > new Date();
+    if (m.deleted_at) return h("div", { class: "bubble " + m.direction }, h("em", { class: "note" }, "Deleted"), h("small", {}, when(m.created_at)));
     return h("div", { class: "bubble " + m.direction },
       pictures[m.id] ? h("img", { src: pictures[m.id], alt: "Picture in the conversation" }) : null,
       hasFile && !pictures[m.id] ? h("button", { class: "small", onclick: () => attempt(() => file(m, ["image", "sticker"].includes(kind) ? "" : data.filename || kind)) }, ["image", "sticker"].includes(kind) ? "Show picture" : "Download " + (data.filename || kind)) : null,
       m.body || (hasFile ? "" : "(" + m.kind + ")"),
       (m.content.buttons || m.content.rows || []).map((b) => h("div", { class: "tag" }, b.title || b.value || "")),
-      h("small", {}, [m.direction === "note" ? "Note by " + m.author : m.author || (m.outbox_message_id ? "Journey" : ""), when(m.created_at), state].filter(Boolean).join(" · ")),
+      h("small", {}, [m.direction === "note" ? "Note by " + m.author : m.author || (m.outbox_message_id ? "Journey" : ""), when(m.created_at), m.edited_at ? "edited" : "", planned ? "Goes " + when(m.scheduled_for) : state].filter(Boolean).join(" · ")),
+      planned && may("inbox", "helpdesk") ? h("button", { class: "small", onclick: async () => { if (await attempt(async () => { await api("DELETE", talkPath(id, "/messages/" + m.id)); return true; }, "Cancelled")) { last = ""; await draw(); } } }, "Do not send") : null,
       failed && m.error ? h("small", { class: "bad" }, m.error) : null);
   };
 
@@ -110,7 +152,7 @@ async function conversationView(id, talk, side, shown, reload) {
     if (latest.length < 50 && !older.length) more = false;
     const seen = new Set(latest.map((m) => m.id));
     const all = [...latest, ...older.filter((m) => !seen.has(m.id))];
-    const now = JSON.stringify([all.map((m) => [m.id, m.status]), Object.keys(pictures)]);
+    const now = JSON.stringify([all.map((m) => [m.id, m.status, m.edited_at, m.deleted_at]), Object.keys(pictures)]);
     if (now === last) return;
     const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60 || !last;
     last = now;
@@ -131,12 +173,15 @@ async function conversationView(id, talk, side, shown, reload) {
   };
 
   const drawAround = () => {
-    const answers = may("inbox");
+    const answers = may("inbox", "helpdesk");
+    const muted = c.muted;
     head.replaceChildren(...kids(
       h("strong", { class: "grow" }, whoIs(c)),
       c.handover_reason ? h("span", { class: "tag in_review" }, "Needs a person: " + c.handover_reason) : null,
       answers ? [
         c.assigned_to !== S.me.name ? h("button", { class: "small", onclick: () => change({ assigned_to: S.me.name }, "It is yours") }, "Take it") : null,
+        h("button", { class: "small", onclick: () => change({ pinned: !c.pinned }, c.pinned ? "Unpinned" : "Pinned") }, c.pinned ? "Unpin" : "Pin"),
+        h("button", { class: "small", onclick: () => change({ muted: !muted }, muted ? "You hear of it again" : "Muted") }, muted ? "Unmute" : "Mute"),
         c.status === "closed" ? h("button", { class: "small", onclick: () => change({ status: "open" }, "Opened") }, "Open again")
           : [c.status !== "pending" ? h("button", { class: "small", onclick: () => change({ status: "pending" }, "Pending") }, "Pending") : null,
              h("button", { class: "small", onclick: () => change({ status: "closed" }, "Closed") }, "Close")],
@@ -145,13 +190,13 @@ async function conversationView(id, talk, side, shown, reload) {
     const customer = h("input", { value: c.customer_id || "", placeholder: "Customer id", class: "code" });
     side.replaceChildren(...kids(
       h("h3", {}, "Contact"),
-      h("p", {}, whoIs(c), h("br"), h("span", { class: "note" }, c.contact ? "+" + c.contact : "Number hidden by WhatsApp")),
-      h("p", { class: "note" }, canWrite(c) ? "You can write freely until " + when(c.window_until) + "." : "More than a day since they last wrote: only approved templates can be sent."),
+      h("p", {}, whoIs(c), h("br"), h("span", { class: "note" }, whatsapp ? (c.contact ? "+" + c.contact : "Number hidden by WhatsApp") : c.contact_user_id)),
+      h("p", { class: "note" }, canWrite(c) ? new Date(c.window_until).getFullYear() > 9000 ? "You can write at any time." : "You can write freely until " + when(c.window_until) + "." : whatsapp ? "More than a day since they last wrote: only approved templates can be sent." : "Too long since they last wrote: this channel takes no more answers."),
       c.marketing_stopped_at ? h("p", {}, h("span", { class: "tag bad" }, "No marketing"), " since " + when(c.marketing_stopped_at)) : null,
       c.summary ? [h("h3", {}, "Summary"), h("p", {}, c.summary)] : null,
       c.intent ? h("p", {}, h("span", { class: "tag draft" }, c.intent)) : null,
-      h("h3", {}, "Customer"),
-      answers ? h("div", { class: "row" }, customer, h("button", { class: "small", onclick: () => change({ customer_id: customer.value.trim() || null }, "Saved") }, "Link")) : c.customer_id || h("span", { class: "note" }, "Not linked"),
+      h("h3", {}, c.party === "employee" ? "Colleague" : "Customer"),
+      c.party === "employee" ? h("p", {}, c.employee_id || h("span", { class: "note" }, "Not known yet. An administrator can say who it is, under Connect.")) : answers ? h("div", { class: "row" }, customer, h("button", { class: "small", onclick: () => change({ customer_id: customer.value.trim() || null }, "Saved") }, "Link")) : c.customer_id || h("span", { class: "note" }, "Not linked"),
       h("h3", {}, "Assigned to"),
       answers ? sel([["", "Nobody"], ...[...new Set([...team, ...(c.assigned_to ? [c.assigned_to] : [])])].map((n) => [n, n])], c.assigned_to || "", (v) => change({ assigned_to: v || null }, "Assigned")) : c.assigned_to || h("span", { class: "note" }, "Nobody")));
     if (answers && writable !== canWrite(c)) {
@@ -161,7 +206,7 @@ async function conversationView(id, talk, side, shown, reload) {
   };
 
   const drawDrafts = async () => {
-    if (!may("inbox")) return;
+    if (!may("inbox", "helpdesk")) return;
     const waiting = await api("GET", "/v1/proposals?status=pending&conversation_id=" + id);
     if (!shown() || drafts.dataset.for === JSON.stringify(waiting.map((p) => p.id))) return;
     drafts.dataset.for = JSON.stringify(waiting.map((p) => p.id));
@@ -179,7 +224,7 @@ async function conversationView(id, talk, side, shown, reload) {
 
   drawAround();
   await Promise.all([draw(), drawDrafts()]);
-  const read = async () => { if (c.unread && may("inbox")) { await api("POST", talkPath(id, "/read")).catch(() => {}); c.unread = 0; } };
+  const read = async () => { if (c.unread && may("inbox", "helpdesk")) { await api("POST", talkPath(id, "/read")).catch(() => {}); c.unread = 0; } };
   await read();
   return async () => {
     const now = await api("GET", talkPath(id));
@@ -197,10 +242,12 @@ async function conversationView(id, talk, side, shown, reload) {
 function writer(id, c, account, sent) {
   const box = h("div");
   const free = canWrite(c);
-  let mode = free ? "text" : "template";
-  const send = async (content, clear) => {
+  const whatsapp = c.channel === "whatsapp";
+  let mode = free ? "text" : whatsapp ? "template" : "note";
+  const send = async (content, clear, at) => {
     // The same key for a repeated click or a lost answer: one message.
     const body = { content };
+    if (at) body.send_at = new Date(at).toISOString();
     const same = JSON.stringify(body);
     if (!send.key || send.same !== same) { send.key = crypto.randomUUID(); send.same = same; }
     if (await attempt(() => api("POST", talkPath(id, "/messages"), body, false, { "Idempotency-Key": send.key }), "Sending")) {
@@ -213,12 +260,30 @@ function writer(id, c, account, sent) {
 
   const forms = {
     text() {
-      const words = h("textarea", { maxlength: "4096", placeholder: "Write an answer", "aria-label": "Answer" });
-      const go = () => words.value.trim() && send({ type: "text", body: words.value }, () => (words.value = ""));
+      const words = h("textarea", { maxlength: "20000", placeholder: "Write an answer", "aria-label": "Answer" });
+      const at = h("input", { type: "datetime-local", style: "max-width:210px", "aria-label": "Send at", title: "Send at. Now, if empty" });
+      const go = () => words.value.trim() && send({ type: "text", body: words.value }, () => { words.value = ""; at.value = ""; }, at.value);
+      const quick = h("select", { style: "max-width:220px", "aria-label": "Quick replies" }, h("option", { value: "" }, "Quick replies"));
+      const fill = async () => {
+        const all = (await api("GET", "/v1/quick-replies")).filter((q) => q.content.type === "text");
+        quick.replaceChildren(...kids(h("option", { value: "" }, "Quick replies"), all.map((q) => h("option", { value: q.content.body }, q.name)), h("option", { value: "+" }, "Save this text…")));
+      };
+      fill().catch(() => {});
+      quick.addEventListener("change", async () => {
+        const chosen = quick.value;
+        quick.value = "";
+        if (chosen === "+") {
+          const name = words.value.trim() && prompt("Name of this quick reply");
+          if (name && (await attempt(() => api("PUT", "/v1/quick-replies/" + encodeURIComponent(name), { content: { type: "text", body: words.value } }), "Saved"))) await fill();
+        } else if (chosen) {
+          words.value = (words.value ? words.value + "\n" : "") + chosen.replace(/\{\{\s*name\s*\}\}/g, (c.contact_name || "").split(" ")[0]);
+          words.focus();
+        }
+      });
       words.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) go(); });
       const advise = account.account && account.account.config.assistant
         ? h("button", { onclick: once(async () => { const a = await attempt(() => api("POST", talkPath(id, "/assist"), {})); if (a) { toast(a.proposal ? "A draft is ready" : "Summary saved"); await sent(); } }) }, "Suggest an answer") : null;
-      return [words, h("div", { class: "row", style: "margin-top:8px" }, h("button", { class: "primary", onclick: once(go) }, "Send"), advise)];
+      return [words, h("div", { class: "row", style: "margin-top:8px" }, h("button", { class: "primary", onclick: once(go) }, "Send"), at, quick, advise)];
     },
     file() {
       const pick = h("input", { type: "file", "aria-label": "File" });
@@ -239,6 +304,22 @@ function writer(id, c, account, sent) {
       const titles = [1, 2, 3].map((n) => h("input", { maxlength: "20", placeholder: "Button " + n, "aria-label": "Button " + n }));
       return [words, h("div", { class: "row", style: "margin-top:8px" }, titles), h("div", { class: "row", style: "margin-top:8px" }, h("button", { class: "primary", onclick: once(() =>
         send({ type: "buttons", body: words.value, buttons: titles.map((t) => t.value.trim()).filter(Boolean).map((title, i) => ({ id: "b" + (i + 1), title })) }, () => { words.value = ""; titles.forEach((t) => (t.value = "")); })) }, "Send"))];
+    },
+    link() {
+      const words = h("textarea", { maxlength: "1024", placeholder: "Text", "aria-label": "Text" });
+      const label = h("input", { maxlength: "20", placeholder: "On the button", "aria-label": "On the button" });
+      const url = h("input", { type: "url", placeholder: "https://", "aria-label": "Address" });
+      return [words, h("div", { class: "row", style: "margin-top:8px" }, label, url, h("button", { class: "primary", onclick: once(() =>
+        send({ type: "link", body: words.value, button: label.value.trim(), url: url.value.trim() }, () => { words.value = label.value = url.value = ""; })) }, "Send"))];
+    },
+    place() {
+      const [name, address, lat, lon] = ["Name", "Address", "Latitude", "Longitude"].map((l) => h("input", { placeholder: l, "aria-label": l }));
+      return [h("div", { class: "row" }, name, address, lat, lon), h("div", { class: "row", style: "margin-top:8px" },
+        h("button", { class: "primary", onclick: once(() => {
+          if (!lat.value.trim() || !lon.value.trim() || Number.isNaN(Number(lat.value)) || Number.isNaN(Number(lon.value))) return toast("Latitude and longitude are numbers", true);
+          return send({ type: "location", latitude: Number(lat.value), longitude: Number(lon.value), ...(name.value.trim() && { name: name.value.trim() }), ...(address.value.trim() && { address: address.value.trim() }) }, () => [name, address, lat, lon].forEach((i) => (i.value = "")));
+        }) }, "Send place"),
+        h("button", { onclick: once(() => send({ type: "ask_location", body: "Where are you?" }, () => {})) }, "Ask where they are"))];
     },
     template() {
       const out = h("div", {}, h("p", { class: "note" }, "Loading templates."));
@@ -272,7 +353,9 @@ function writer(id, c, account, sent) {
       }) }, "Save note"))];
     },
   };
-  const names = [["text", "Text"], ["file", "File"], ["buttons", "Buttons"], ["template", "Template"], ["note", "Note"]].filter(([m]) => free || ["template", "note"].includes(m));
+  // What each channel takes; the server checks it again.
+  const takes = whatsapp ? ["text", "file", "buttons", "link", "place", "template", "note"] : c.channel === "web_chat" ? ["text", "buttons", "link", "note"] : ["text", "note"];
+  const names = [["text", "Text"], ["file", "File"], ["buttons", "Buttons"], ["link", "Link"], ["place", "Place"], ["template", "Template"], ["note", "Note"]].filter(([m]) => takes.includes(m) && (free || ["template", "note"].includes(m)));
   const area = h("div", { style: "margin-top:8px" });
   const tabs = h("div", { class: "tabs" });
   const draw = () => {

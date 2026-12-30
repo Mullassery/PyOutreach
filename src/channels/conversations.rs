@@ -20,15 +20,26 @@ pub const MAX_TEXT: usize = 4096;
 pub struct Conversation {
     pub id: Uuid,
     pub channel: String,
+    /// Which of our numbers it is with.
+    pub phone_number_id: String,
     pub contact: Option<String>,
     pub contact_user_id: Option<String>,
     pub contact_name: Option<String>,
     pub customer_id: Option<String>,
+    /// `customer` or `employee`. Nobody is both in one conversation.
+    pub party: String,
+    pub employee_id: Option<String>,
+    /// Where an answer goes on a channel other than WhatsApp.
+    #[serde(skip)]
+    pub thread: Option<Value>,
     pub status: String,
     pub assigned_to: Option<String>,
     /// Set while an agent asks for a person.
     pub handover_reason: Option<String>,
     pub unread: i32,
+    pub pinned: bool,
+    /// Its messages do not count as unread.
+    pub muted: bool,
     /// Free text may be sent until then.
     pub window_until: Option<DateTime<Utc>>,
     pub marketing_stopped_at: Option<DateTime<Utc>>,
@@ -39,8 +50,8 @@ pub struct Conversation {
 }
 
 const COLS: &str =
-    "id, channel, contact, contact_user_id, contact_name, customer_id, status, assigned_to, handover_reason,
-    unread, window_until, marketing_stopped_at, summary, intent, created_at, last_message_at";
+    "id, channel, phone_number_id, contact, contact_user_id, contact_name, customer_id, party, employee_id, thread, status, assigned_to, handover_reason,
+    unread, pinned, muted, window_until, marketing_stopped_at, summary, intent, created_at, last_message_at";
 
 impl Conversation {
     pub fn who(&self) -> Contact {
@@ -71,11 +82,18 @@ pub struct Entry {
     pub sent_at: Option<DateTime<Utc>>,
     pub delivered_at: Option<DateTime<Utc>>,
     pub read_at: Option<DateTime<Utc>>,
+    /// It goes then, not before.
+    pub scheduled_for: Option<DateTime<Utc>>,
+    /// `app`: written in the phone app. `history`: from before the number was
+    /// connected here.
+    pub origin: Option<String>,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 pub const ENTRY: &str =
     "id, direction, kind, body, content, outbox_message_id, author, status, error, created_at, sent_at,
-    delivered_at, read_at";
+    delivered_at, read_at, scheduled_for, origin, edited_at, deleted_at";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,7 +109,12 @@ pub struct Search {
     /// Only those an agent handed over.
     #[serde(default)]
     pub handover: bool,
-    /// Where the last page ended.
+    /// Only those with this number, or account, of ours.
+    pub number: Option<String>,
+    pub channel: Option<String>,
+    /// `customer` or `employee`; both, if left out and one may see both.
+    pub party: Option<String>,
+    /// Where the last page ended. Pinned ones are all on the first page.
     pub before: Option<DateTime<Utc>>,
     pub limit: Option<i64>,
     /// So that a sandbox can be named here, as everywhere.
@@ -105,13 +128,14 @@ pub async fn list(pool: &PgPool, tenant: Uuid, s: &Search) -> Result<Vec<Convers
     Ok(sqlx::query_as(&format!(
         "SELECT {COLS} FROM conversations WHERE tenant_id=$1 AND ($2::text IS NULL OR status=$2)
             AND ($3::text IS NULL OR (CASE WHEN $3='none' THEN assigned_to IS NULL ELSE assigned_to=$3 END))
-            AND ($4::text IS NULL OR customer_id=$4) AND (NOT $5 OR unread > 0) AND (NOT $6 OR handover_reason IS NOT NULL)
-            AND ($7::timestamptz IS NULL OR last_message_at < $7)
+            AND ($4::text IS NULL OR customer_id=$4) AND (NOT $5 OR (unread > 0 AND NOT muted)) AND (NOT $6 OR handover_reason IS NOT NULL)
+            AND ($7::timestamptz IS NULL OR (last_message_at < $7 AND NOT pinned)) AND ($11::text IS NULL OR phone_number_id=$11)
+            AND ($12::text IS NULL OR channel=$12) AND ($13::text IS NULL OR party=$13)
             AND ($8::text IS NULL OR position(lower($8) in lower(contact_name)) > 0
                 OR (length($9) >= 4 AND position($9 in contact) > 0)
                 OR id IN (SELECT conversation_id FROM conversation_messages
                     WHERE tenant_id=$1 AND to_tsvector('simple', body) @@ websearch_to_tsquery('simple', $8)))
-         ORDER BY last_message_at DESC, id LIMIT $10"
+         ORDER BY pinned DESC, last_message_at DESC, id LIMIT $10"
     ))
     .bind(tenant)
     .bind(&s.status)
@@ -123,6 +147,9 @@ pub async fn list(pool: &PgPool, tenant: Uuid, s: &Search) -> Result<Vec<Convers
     .bind(q)
     .bind(digits)
     .bind(s.limit.unwrap_or(50).clamp(1, 200))
+    .bind(&s.number)
+    .bind(&s.channel)
+    .bind(&s.party)
     .fetch_all(pool)
     .await?)
 }
@@ -166,6 +193,8 @@ pub struct Change {
     pub assigned_to: Option<Option<String>>,
     #[serde(default, deserialize_with = "given")]
     pub customer_id: Option<Option<String>>,
+    pub pinned: Option<bool>,
+    pub muted: Option<bool>,
 }
 
 pub async fn change(
@@ -176,7 +205,12 @@ pub async fn change(
     actor: &str,
     now: DateTime<Utc>,
 ) -> Result<Conversation> {
-    get(pool, tenant, id).await?;
+    let before = get(pool, tenant, id).await?;
+    if before.party == "employee" && c.customer_id.as_ref().is_some_and(Option::is_some) {
+        return Err(Error::Invalid(
+            "this is a conversation with an employee, who is never linked to a customer".into(),
+        ));
+    }
     if c.status
         .as_deref()
         .is_some_and(|s| !["open", "pending", "closed"].contains(&s))
@@ -197,7 +231,7 @@ pub async fn change(
     let taken = c.assigned_to.as_ref().is_some_and(Option::is_some) || c.status.as_deref() == Some("closed");
     let changed = sqlx::query_as(&format!(
         "UPDATE conversations SET status=COALESCE($3, status), assigned_to=CASE WHEN $4 THEN $5 ELSE assigned_to END,
-            customer_id=CASE WHEN $6 THEN $7 ELSE customer_id END,
+            customer_id=CASE WHEN $6 THEN $7 ELSE customer_id END, pinned=COALESCE($9, pinned), muted=COALESCE($10, muted),
             handover_reason=CASE WHEN $8 THEN NULL ELSE handover_reason END WHERE tenant_id=$1 AND id=$2 RETURNING {COLS}"
     ))
     .bind(tenant)
@@ -208,6 +242,8 @@ pub async fn change(
     .bind(c.customer_id.is_some())
     .bind(&linked)
     .bind(taken)
+    .bind(c.pinned)
+    .bind(c.muted)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound("conversation"))?;
@@ -220,6 +256,11 @@ pub async fn change(
     }
     if c.customer_id.is_some() {
         detail["linked"] = json!(linked.is_some());
+    }
+    for (what, set) in [("pinned", c.pinned), ("muted", c.muted)] {
+        if let Some(set) = set {
+            detail[what] = json!(set);
+        }
     }
     audit(
         &mut tx,
@@ -256,11 +297,25 @@ pub async fn note(pool: &PgPool, tenant: Uuid, id: Uuid, body: &str, actor: &str
     .await?)
 }
 
-/// An agent asks for a person.
+/// Who should take over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum To {
+    /// Whoever answers conversations.
+    #[default]
+    Inbox,
+    /// They too, and the CRM is told: it makes a task of it.
+    Sales,
+}
+
+/// Asks for a person. `reason` is in the words of who asks, never the
+/// customer's: other products are told it.
+#[allow(clippy::too_many_arguments)]
 pub async fn hand_over(
     pool: &PgPool,
     tenant: Uuid,
     id: Uuid,
+    to: To,
     reason: &str,
     actor: &str,
     now: DateTime<Utc>,
@@ -282,6 +337,22 @@ pub async fn hand_over(
     if found.rows_affected() == 0 {
         return Err(Error::NotFound("conversation"));
     }
+    if to == To::Sales {
+        // The same again within a day is the same request.
+        sqlx::query(
+            "INSERT INTO conversation_handovers (id, tenant_id, conversation_id, note, created_by, created_at)
+             SELECT $1,$2,$3,$4,$5,$6 WHERE NOT EXISTS (SELECT 1 FROM conversation_handovers
+                WHERE conversation_id=$3 AND note=$4 AND created_at > $6 - interval '1 day')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant)
+        .bind(id)
+        .bind(&reason)
+        .bind(actor)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
     audit(
         &mut tx,
         now,
@@ -289,7 +360,7 @@ pub async fn hand_over(
         actor,
         "conversation.hand_over",
         &id.to_string(),
-        json!({}),
+        json!({"sales": to == To::Sales}),
     )
     .await?;
     tx.commit().await?;
@@ -391,6 +462,11 @@ pub(crate) async fn open(
             .bind(other)
             .execute(&mut **tx)
             .await?;
+        sqlx::query("UPDATE agent_tasks SET conversation_id=$1 WHERE conversation_id=$2")
+            .bind(id)
+            .bind(other)
+            .execute(&mut **tx)
+            .await?;
         sqlx::query("UPDATE agent_proposals SET conversation_id=$1 WHERE conversation_id=$2")
             .bind(id)
             .bind(other)
@@ -444,7 +520,11 @@ pub fn kind_of(o: &Outgoing) -> &'static str {
         Outgoing::Text { .. } => "text",
         Outgoing::Template { .. } => "template",
         Outgoing::Media { media, .. } => media.as_str(),
-        Outgoing::Buttons { .. } | Outgoing::List { .. } => "interactive",
+        Outgoing::Buttons { .. } | Outgoing::List { .. } | Outgoing::Link { .. } | Outgoing::AskLocation { .. } => {
+            "interactive"
+        }
+        Outgoing::Location { .. } => "location",
+        Outgoing::Contacts { .. } => "contacts",
         Outgoing::Reaction { .. } => "reaction",
     }
 }
@@ -505,7 +585,13 @@ impl WhatsApp {
         conversation: Uuid,
         source: &str,
         at: DateTime<Utc>,
+        // The journey's message it was about, if that is known.
+        about: Option<Uuid>,
     ) -> Result<()> {
+        let about = match about {
+            Some(a) => Some(a),
+            None => self.last_sent(conversation, at).await?,
+        };
         let at = at.duration_trunc(Duration::seconds(1)).unwrap_or(at) + Duration::microseconds(999_999);
         let customer: Option<Option<String>> = sqlx::query_scalar(
             "UPDATE conversations SET marketing_stopped_at=GREATEST(marketing_stopped_at, $3) WHERE tenant_id=$1 AND id=$2
@@ -533,15 +619,34 @@ impl WhatsApp {
         .await?;
         tx.commit().await?;
         let key = format!("{conversation}:{}", at.timestamp());
-        self.raise(
-            tenant,
-            &customer,
-            "whatsapp.unsubscribed",
-            &key,
-            at,
-            json!({"source": source}),
+        let mut data = json!({"source": source});
+        if let Some((_, _, message)) = match about {
+            Some(m) => self.journey_of(tenant, m).await?,
+            None => None,
+        } {
+            for (k, v) in message.as_object().into_iter().flatten() {
+                data[k] = v.clone();
+            }
+        }
+        self.raise(tenant, &customer, "whatsapp.unsubscribed", &key, at, data)
+            .await
+    }
+
+    /// The journey's message that what they say now is most likely about: the
+    /// last thing they were sent, if that was within a day. People seldom use
+    /// WhatsApp's own way of answering one message.
+    pub(crate) async fn last_sent(&self, conversation: Uuid, at: DateTime<Utc>) -> Result<Option<Uuid>> {
+        let last: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT outbox_message_id FROM conversation_messages WHERE conversation_id=$1 AND direction='out'
+                AND sent_at BETWEEN $2 AND $3 AND status <> 'failed' ORDER BY sent_at DESC, seq DESC LIMIT 1",
         )
-        .await
+        .bind(conversation)
+        .bind(at - Duration::hours(24))
+        // Meta's times are whole seconds.
+        .bind(at + Duration::seconds(1))
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(last.flatten())
     }
 
     /// Tells journeys and analytics. `key` is the same for every repeat.
@@ -579,7 +684,8 @@ impl WhatsApp {
         if seen.rows_affected() == 0 {
             return get(self.pool(), tenant, id).await.map(|_| ());
         }
-        let Some(account) = super::accounts::get(self.pool(), tenant).await? else {
+        let number = get(self.pool(), tenant, id).await?.phone_number_id;
+        let Some(account) = super::accounts::at(self.pool(), tenant, Some(&number)).await? else {
             return Ok(());
         };
         if !account.config.read_receipts {
@@ -609,16 +715,28 @@ impl WhatsApp {
 /// them, and webhook items nobody needs any more.
 pub async fn purge(pool: &PgPool, now: DateTime<Utc>) -> Result<u64> {
     let mut n = sqlx::query(
-        "DELETE FROM conversation_messages m USING whatsapp_accounts a WHERE a.tenant_id=m.tenant_id
+        "DELETE FROM conversation_messages m USING whatsapp_accounts a, conversations c WHERE a.tenant_id=m.tenant_id
+            AND c.id=m.conversation_id AND c.phone_number_id=a.phone_number_id
             AND m.created_at < $1 - make_interval(days => (a.config->>'keep_days')::int)",
     )
     .bind(now)
     .execute(pool)
     .await?
     .rows_affected();
+    // What agents were asked about them goes with it.
+    n += sqlx::query(
+        "DELETE FROM agent_tasks t USING conversations c WHERE t.conversation_id=c.id AND t.finished_at IS NOT NULL AND t.finished_at < $1 - make_interval(days =>
+            COALESCE((SELECT (config->>'keep_days')::int FROM whatsapp_accounts a WHERE a.tenant_id=c.tenant_id AND a.phone_number_id=c.phone_number_id),
+                (SELECT (config->>'keep_days')::int FROM channel_accounts a WHERE a.tenant_id=c.tenant_id AND a.id::text=c.phone_number_id), 90))",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    n += crate::connect::channels::purge(pool, now).await?;
     // A refusal is kept, whatever else goes.
     n += sqlx::query(
-        "DELETE FROM conversations c USING whatsapp_accounts a WHERE a.tenant_id=c.tenant_id AND c.marketing_stopped_at IS NULL
+        "DELETE FROM conversations c USING whatsapp_accounts a WHERE a.tenant_id=c.tenant_id AND a.phone_number_id=c.phone_number_id AND c.marketing_stopped_at IS NULL
             AND c.last_message_at < $1 - make_interval(days => (a.config->>'keep_days')::int)
             AND NOT EXISTS (SELECT 1 FROM conversation_messages m WHERE m.conversation_id=c.id)",
     )

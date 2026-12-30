@@ -26,6 +26,11 @@ jsonwebtoken = "9"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder", "hostname"] }
 liquid = "0.26"
 liquid-core = { version = "0.26", features = ["derive"] }
+# Sending errors, logs and traces out (OTLP). Nothing runs unless an address is set.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "logs"] }
+opentelemetry-http = { version = "0.33", default-features = false }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "trace", "logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs"] }
 p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -36,10 +41,16 @@ sha2 = "0.10"
 sqlx = { version = "0.8.1", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 thiserror = "1"
 tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde", "v8"] }
 
 [profile.release]
 strip = true
+
+[dev-dependencies]
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
+prost = "0.14"

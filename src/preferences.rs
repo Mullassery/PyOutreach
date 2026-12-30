@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::intake::lock_customer;
 use crate::{audit, Error, Result};
 
-pub const CHANNELS: [&str; 3] = ["email", "sms", "push"];
+pub const CHANNELS: [&str; 4] = ["email", "sms", "push", "whatsapp"];
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Topic {
@@ -193,7 +193,7 @@ pub async fn choose(
 ) -> Result<Choices> {
     if let Some(bad) = c.channels.keys().find(|k| !CHANNELS.contains(&k.as_str())) {
         return Err(Error::Invalid(format!(
-            "'{bad}' is not a channel: use email, sms or push"
+            "'{bad}' is not a channel: use email, sms, push or whatsapp"
         )));
     }
     let known: Vec<String> = sqlx::query_scalar("SELECT key FROM topics WHERE tenant_id=$1")

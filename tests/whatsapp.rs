@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use chrono::Duration;
+use chrono::{Duration, Utc};
 use hmac::Mac;
 use pyoutreach::api::{router, App};
 use pyoutreach::auth::Keys;
@@ -22,6 +22,7 @@ use pyoutreach::privacy;
 use pyoutreach::push::Senders;
 use pyoutreach::runner::{Runner, Scope};
 use pyoutreach::squid::Workspaces;
+use pyoutreach::tracking::Tracking;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use support::*;
@@ -70,6 +71,18 @@ async fn answer(State(m): State<Meta>, method: Method, uri: Uri, headers: Header
                         .into_response()
                 }
             }
+        } else if path.ends_with("/message_templates") && method == Method::POST {
+            Json(json!({"id": "new-1", "status": "PENDING", "category": "MARKETING"})).into_response()
+        } else if path.ends_with("/oauth/access_token") {
+            Json(json!({"access_token": TOKEN})).into_response()
+        } else if path.ends_with("/phone_numbers") {
+            Json(json!({"data": [{"id": "100"}, {"id": "200"}]})).into_response()
+        } else if path.ends_with("/uploads") {
+            Json(json!({"id": "upload:abc"})).into_response()
+        } else if path.ends_with("/upload:abc") {
+            Json(json!({"h": "4::sample"})).into_response()
+        } else if path.ends_with("/whatsapp_business_profile") && method == Method::GET {
+            Json(json!({"data": [{"about": "Tea", "messaging_product": "whatsapp"}]})).into_response()
         } else if path.ends_with("/message_templates") {
             // Two pages, to show that both are read.
             let second = uri.query().unwrap_or_default().contains("after=");
@@ -86,6 +99,10 @@ async fn answer(State(m): State<Meta>, method: Method, uri: Uri, headers: Header
             Json(json!({"id": "media-1"})).into_response()
         } else if path.ends_with("/pic") {
             Json(json!({"url": format!("http://{host}/bytes"), "mime_type": "text/html"})).into_response()
+        } else if path.ends_with("/photo") {
+            Json(json!({"url": format!("http://{host}/png"), "mime_type": "image/png"})).into_response()
+        } else if path == "/png" {
+            "PNG".into_response()
         } else if path.ends_with("/elsewhere") {
             Json(json!({"url": "https://evil.example/x", "mime_type": "image/png"})).into_response()
         } else if path == "/bytes" {
@@ -94,7 +111,7 @@ async fn answer(State(m): State<Meta>, method: Method, uri: Uri, headers: Header
             let (code, v) = s.account.clone().unwrap_or((
                 200,
                 json!({"display_phone_number": "+49 30 1", "verified_name": "Shop",
-                "quality_rating": "GREEN", "messaging_limit_tier": "TIER_1K"}),
+                "quality_rating": "GREEN", "whatsapp_business_manager_messaging_limit": "TIER_1K"}),
             ));
             (StatusCode::from_u16(code).unwrap(), Json(v)).into_response()
         };
@@ -121,6 +138,7 @@ struct Shop {
     http: reqwest::Client,
     servers: Vec<tokio::task::AbortHandle>,
     other: Uuid,
+    live: pyoutreach::channels::live::Live,
 }
 impl Drop for Shop {
     fn drop(&mut self) {
@@ -149,6 +167,7 @@ impl Shop {
         let key = |name: &str, tenant, role: &str| json!({"name": name, "tenant_id": tenant, "role": role});
         let keys = json!({ADMIN: key("ops", w.tenant, "admin"), INBOX: key("ina", w.tenant, "inbox"), AGENT: key("bot", w.tenant, "ai_agent"),
             READER: key("viewer", w.tenant, "read_only"), OTHER: key("rival", other, "admin")});
+        let live = pyoutreach::channels::live::Live::default();
         let app = App {
             pool: w.pool.clone(),
             keys: Keys::parse(&keys.to_string()).unwrap(),
@@ -161,12 +180,15 @@ impl Shop {
             vapid_public_key: None,
             standalone: true,
             squid: Arc::new(Workspaces::default()),
-            tracking: None,
+            tracking: Some(Tracking::new("https://out.example", "a secret of at least 32 characters").unwrap()),
             profiles: Arc::new(Standalone(w.pool.clone())),
             email: Email::default(),
             whatsapp: wa.provider.clone(),
+            hub: None,
             assistant_url: wa.assistant_url.clone(),
             metrics_token: None,
+            live: live.clone(),
+            connect: Default::default(),
         };
         let (base, two) = serve(router(app)).await;
         Shop {
@@ -177,6 +199,7 @@ impl Shop {
             http: reqwest::Client::new(),
             servers: vec![one, two],
             other,
+            live,
         }
     }
 
@@ -354,6 +377,8 @@ impl Shop {
             let n = self.wa.process_due(50).await.unwrap()
                 + self.runner().run_due(50).await.unwrap()
                 + self.outbox().deliver_due(50).await.unwrap()
+                + self.wa.keep_files(50).await.unwrap()
+                + self.wa.answer_due(50).await.unwrap()
                 + self.wa.send_due(50).await.unwrap();
             if n == 0 {
                 return;
@@ -386,11 +411,18 @@ impl Shop {
     }
     /// What was sent to Meta as messages.
     fn sends(&self) -> Vec<Value> {
+        self.sends_from("100")
+    }
+    fn sends_from(&self, number: &str) -> Vec<Value> {
+        self.asked(Method::POST, &format!("/{number}/messages"))
+    }
+    /// The bodies of requests to Meta.
+    fn asked(&self, method: Method, end: &str) -> Vec<Value> {
         let s = self.meta.lock().unwrap();
         s.seen
             .iter()
-            .filter(|r| r.0 == Method::POST && r.1.ends_with("/100/messages"))
-            .map(|r| serde_json::from_slice(&r.3).unwrap())
+            .filter(|r| r.0 == method && r.1.split('?').next().unwrap().ends_with(end))
+            .map(|r| serde_json::from_slice(&r.3).unwrap_or(Value::Null))
             .collect()
     }
     async fn outcomes(&self) -> Vec<(String, Value)> {
@@ -409,6 +441,33 @@ impl Shop {
             .fetch_all(&self.w.pool)
             .await
             .unwrap()
+    }
+    /// All other products are told, each as the contract says. Transactions of
+    /// other tests hold the newest rows back for a moment.
+    async fn feed(&self, key: &str) -> Vec<Value> {
+        let newest = "SELECT count(*) FROM engagement_feed WHERE xid >= pg_snapshot_xmin(pg_current_snapshot())";
+        for _ in 0..200 {
+            if self.count(newest).await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (mut all, mut after) = (vec![], String::new());
+        loop {
+            let (status, page) = self
+                .call(key, "GET", &format!("/v1/message-outcomes?limit=2{after}"), Value::Null)
+                .await;
+            assert_eq!(status, 200, "{page}");
+            keeps_to("feed.v1", &page);
+            for e in page["items"].as_array().unwrap() {
+                keeps_to("engagement.event.v1", e);
+                all.push(e.clone());
+            }
+            if page["more"] != true {
+                return all;
+            }
+            after = format!("&after={}", page["cursor"].as_str().unwrap());
+        }
     }
     async fn conversation(&self) -> Value {
         let all = self.ok("GET", "/v1/conversations", Value::Null).await;
@@ -970,7 +1029,7 @@ async fn trouble_at_meta_holds_messages_or_ends_them(pool: PgPool) {
     s.report(
         "wamid.2",
         "failed",
-        json!({"errors": [{"code": 131049, "title": "not delivered"}]}),
+        json!({"errors": [{"code": 131026, "title": "not delivered"}]}),
     )
     .await;
     assert_eq!(
@@ -978,7 +1037,7 @@ async fn trouble_at_meta_holds_messages_or_ends_them(pool: PgPool) {
             s.outcomes().await[0].0.as_str(),
             s.events("whatsapp.failed").await[0]["code"].as_i64()
         ),
-        ("failed", Some(131049))
+        ("failed", Some(131026))
     );
     // They told Meta to stop.
     script(vec![meta_error(131050, "stopped")]);
@@ -1453,10 +1512,41 @@ async fn a_campaign_reaches_everyone_once(pool: PgPool) {
             n("clicked"),
             n("replied")
         ),
-        (Some("done"), 4, 2, 2, 1, 1, 1, 1, 1),
+        // A pressed button is a click, not also a reply.
+        (Some("done"), 4, 2, 2, 1, 1, 1, 1, 0),
         "{c}"
     );
     assert_eq!(r["reasons"].as_array().unwrap().len(), 2);
+}
+
+#[sqlx::test]
+async fn cancelling_a_campaign_stops_what_was_not_sent(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    s.customer("ann", &format!("+{ANN}"), true).await;
+    let c = s
+        .ok(
+            "POST",
+            "/v1/campaigns",
+            json!({"name": "Sale", "everyone": true, "template": "sale"}),
+        )
+        .await;
+    let path = format!("/v1/campaigns/{}", c["id"].as_str().unwrap());
+    s.ok("POST", &format!("{path}/pause"), json!({})).await;
+    s.settle().await;
+    // Its run is over as soon as the message is queued.
+    assert_eq!(
+        s.count("SELECT count(*) FROM outbox_messages WHERE status='queued'")
+            .await,
+        1
+    );
+    s.ok("POST", &format!("{path}/cancel"), json!({})).await;
+    assert_eq!(
+        s.count("SELECT count(*) FROM outbox_messages WHERE status='queued'")
+            .await,
+        0
+    );
+    s.later(Duration::minutes(5)).await;
+    assert_eq!(s.sends().len(), 0);
 }
 
 #[sqlx::test]
@@ -1833,6 +1923,8 @@ async fn the_migration_can_be_undone(pool: PgPool) {
     s.text_template("free").await;
     s.customer("ann", ANN, true).await;
     let run = |sql: &'static str| sqlx::raw_sql(sql).execute(&s.w.pool);
+    // The newest first, as anyone has to.
+    run(include_str!("../migrations/down/0014_connect.sql")).await.unwrap();
     run(include_str!("../migrations/down/0013_whatsapp.sql")).await.unwrap();
     assert_eq!(s.count("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('conversations','campaigns','whatsapp_accounts')").await, 0);
     assert_eq!(
@@ -1858,4 +1950,1573 @@ fn the_providers_number_is_the_one_kept() {
         phone: Some("551".into()),
     };
     assert_eq!(a.contact(&asked).phone.as_deref(), Some("551"));
+}
+
+// ---- Together with the rest of PyOutreach, and with PyCustomerHub ----
+
+/// PyCustomerHub, as far as WhatsApp needs it.
+#[derive(Default)]
+struct FakeHub {
+    down: bool,
+    refuses: Option<Value>,
+    phones: Vec<(String, Uuid)>,
+    refusals: Vec<Value>,
+}
+
+async fn hub_answers(State(h): State<Arc<Mutex<FakeHub>>>, uri: Uri, body: Bytes) -> Response {
+    let mut h = h.lock().unwrap();
+    if h.down {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let b: Value = serde_json::from_slice(&body).unwrap_or_default();
+    match uri.path() {
+        "/consent/decisions" => match &h.refuses {
+            Some(why) => Json(json!({"allowed": false, "reasons": why})),
+            None => Json(json!({"allowed": true, "reasons": []})),
+        }
+        .into_response(),
+        "/profiles/lookup" => {
+            let ids: Vec<Uuid> = h.phones.iter().filter(|p| b["phone"] == p.0).map(|p| p.1).collect();
+            Json(json!({ "profile_ids": ids })).into_response()
+        }
+        "/consent" => {
+            h.refusals.push(b);
+            (StatusCode::CREATED, Json(json!({}))).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The same shop, where profiles and consent are PyCustomerHub's.
+async fn with_hub(pool: PgPool) -> (Shop, Arc<Mutex<FakeHub>>, String) {
+    let mut s = Shop::new(pool).await;
+    let ann = Uuid::new_v4();
+    let hub = Arc::new(Mutex::new(FakeHub {
+        phones: vec![(format!("+{ANN}"), ann)],
+        ..Default::default()
+    }));
+    let (base, handle) = serve(Router::new().fallback(hub_answers).with_state(hub.clone())).await;
+    s.servers.push(handle);
+    s.wa.hub = Some(Arc::new(pyoutreach::hub::Hub::new(&base, "key".into())));
+    sqlx::query("DELETE FROM customers").execute(&s.w.pool).await.unwrap();
+    (s, hub, ann.to_string())
+}
+
+#[sqlx::test]
+async fn with_pycustomerhub_people_are_found_and_refusals_reach_it(pool: PgPool) {
+    let (s, hub, ann) = with_hub(pool).await;
+    // It is down when she writes: her message is kept, and linked later.
+    hub.lock().unwrap().down = true;
+    s.says("in1", ANN, "Hello").await;
+    assert_eq!(s.conversation().await["customer_id"], Value::Null);
+    hub.lock().unwrap().down = false;
+    s.later(Duration::minutes(1)).await;
+    assert_eq!(s.conversation().await["customer_id"], ann.as_str());
+    assert_eq!(s.events("whatsapp.received").await.len(), 1);
+
+    // Down again when she stops: it is told as soon as it is back, once.
+    hub.lock().unwrap().down = true;
+    s.says("in2", ANN, "STOP").await;
+    s.wa.upkeep().await.unwrap();
+    assert_eq!(hub.lock().unwrap().refusals.len(), 0);
+    hub.lock().unwrap().down = false;
+    s.wa.upkeep().await.unwrap();
+    s.wa.upkeep().await.unwrap();
+    let told = hub.lock().unwrap().refusals.clone();
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0]["profile_id"] == ann.as_str() && told[0]["purpose"] == "whatsapp" && told[0]["granted"] == false,
+        "{told:?}"
+    );
+}
+
+#[sqlx::test]
+async fn with_pycustomerhub_every_reply_asks_it_first(pool: PgPool) {
+    let (s, hub, _) = with_hub(pool).await;
+    s.says("in1", ANN, "Hello").await;
+    let id: Uuid = s.conversation().await["id"].as_str().unwrap().parse().unwrap();
+    let reply = |b: Value| {
+        let (wa, t) = (s.wa.clone(), s.w.tenant);
+        async move { wa.reply(t, id, &serde_json::from_value(b).unwrap(), None, "ina").await }
+    };
+    // Permission that only PyCustomerHub holds is enough for marketing.
+    let sale = json!({"content": {"type": "template", "name": "sale", "language": "en_US", "body": [{"text": "Ann"}, {"text": "Tea"}]}});
+    reply(sale).await.unwrap();
+    s.settle().await;
+    assert_eq!(s.sends().len(), 1);
+    // Restricted there after it was written, before it goes.
+    reply(text("one")).await.unwrap();
+    hub.lock().unwrap().refuses = Some(json!([{"kind": "processing_restricted"}]));
+    s.settle().await;
+    assert_eq!(s.sends().len(), 1);
+    assert!(reply(text("two")).await.is_err());
+    // Nobody to ask: it waits, and goes when the answer is yes.
+    hub.lock().unwrap().refuses = None;
+    reply(text("three")).await.unwrap();
+    hub.lock().unwrap().down = true;
+    s.settle().await;
+    assert_eq!(s.sends().len(), 1);
+    hub.lock().unwrap().down = false;
+    s.later(Duration::minutes(1)).await;
+    assert_eq!(s.sends().len(), 2);
+}
+
+#[sqlx::test]
+async fn answers_and_opt_outs_count_for_the_message_before_them(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let c = s
+        .ok(
+            "POST",
+            "/v1/campaigns",
+            json!({"name": "Sale", "everyone": true, "template": "sale"}),
+        )
+        .await;
+    s.settle().await;
+    assert_eq!(s.sends().len(), 1);
+    s.w.clock.advance(Duration::minutes(5));
+    // She just writes, as people do, without quoting the message.
+    s.says("in1", ANN, "Is it green tea?").await;
+    let replied = s.events("whatsapp.replied").await;
+    assert_eq!(replied.len(), 1);
+    assert_eq!(replied[0]["quoted"], false);
+    assert_eq!(
+        s.count("SELECT count(*) FROM analytics_events WHERE event_name='message.replied' AND channel='whatsapp'")
+            .await,
+        1
+    );
+    s.says("in2", ANN, "stop").await;
+    assert_eq!(
+        s.count("SELECT count(*) FROM analytics_events WHERE event_name='message.unsubscribed' AND channel='whatsapp'")
+            .await,
+        1
+    );
+    let r = s
+        .ok(
+            "GET",
+            &format!("/v1/campaigns/{}", c["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+    let r = r.get("results").cloned().unwrap_or(r);
+    assert_eq!((&r["replied"], &r["unsubscribed"]), (&json!(1), &json!(1)), "{r}");
+    // The CRM sees the campaign's message and both of hers, and no text.
+    let told = s.feed(ADMIN).await;
+    let n = |name: &str| {
+        told.iter()
+            .filter(|e| e["event_type"] == format!("engagement.{name}"))
+            .count()
+    };
+    assert_eq!(
+        (
+            n("message.sent"),
+            n("message.replied"),
+            n("conversation.received"),
+            n("message.unsubscribed")
+        ),
+        (1, 1, 2, 1),
+        "{told:?}"
+    );
+    assert!(!json!(told).to_string().contains("green tea"));
+    assert!(s.feed(OTHER).await.is_empty());
+    s.ok("PUT", "/v1/customers/ann/restrictions/third_party_sharing", json!({}))
+        .await;
+    assert!(s.feed(ADMIN).await.is_empty());
+
+    // Much later it is a conversation of its own.
+    s.w.clock.advance(Duration::hours(30));
+    s.says("in3", ANN, "Hello again").await;
+    assert_eq!(s.events("whatsapp.replied").await.len(), 1);
+}
+
+#[sqlx::test]
+async fn numbers_are_recognised_however_they_are_written(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    s.set(json!({"country_code": "49"})).await;
+    for (id, phone) in [("bob", "0171 / 765 43 21"), ("cem", "0049 172 1112223")] {
+        s.ok(
+            "PATCH",
+            &format!("/v1/customers/{id}"),
+            json!({"profile": {"core/contact@1.0": {"phone": phone}}}),
+        )
+        .await;
+    }
+    for (id, from, customer) in [("b", "491717654321", "bob"), ("c", "491721112223", "cem")] {
+        s.says(id, from, "hi").await;
+        let found: Option<String> = sqlx::query_scalar("SELECT customer_id FROM conversations WHERE contact=$1")
+            .bind(from)
+            .fetch_one(&s.w.pool)
+            .await
+            .unwrap();
+        assert_eq!(found.as_deref(), Some(customer));
+    }
+    // A number kept somewhere else in the profile.
+    s.set(json!({"phone_path": ["mobile"]})).await;
+    s.ok(
+        "PATCH",
+        "/v1/customers/dee",
+        json!({"profile": {"mobile": "+49 173 5556667"}}),
+    )
+    .await;
+    s.says("d", "491735556667", "hi").await;
+    let found: Option<String> =
+        sqlx::query_scalar("SELECT customer_id FROM conversations WHERE contact='491735556667'")
+            .fetch_one(&s.w.pool)
+            .await
+            .unwrap();
+    assert_eq!(found.as_deref(), Some("dee"));
+}
+
+#[sqlx::test]
+async fn a_long_pause_loses_nobody(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let c = s
+        .ok(
+            "POST",
+            "/v1/campaigns",
+            json!({"name": "Sale", "everyone": true, "template": "sale"}),
+        )
+        .await;
+    let path = format!("/v1/campaigns/{}", c["id"].as_str().unwrap());
+    s.ok("POST", &format!("{path}/pause"), json!({})).await;
+    for _ in 0..4 {
+        s.later(Duration::hours(20)).await;
+    }
+    assert_eq!(s.outcomes().await[0].0, "queued");
+    s.ok("POST", &format!("{path}/resume"), json!({})).await;
+    s.later(Duration::minutes(2)).await;
+    assert_eq!(s.sends().len(), 1);
+}
+
+#[sqlx::test]
+async fn one_phone_number_gets_a_campaign_once(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    s.customer("ann-again", ANN, true).await;
+    s.ok(
+        "POST",
+        "/v1/campaigns",
+        json!({"name": "Sale", "everyone": true, "template": "sale"}),
+    )
+    .await;
+    s.settle().await;
+    assert_eq!(s.sends().len(), 1);
+    assert_eq!(
+        s.count("SELECT count(*) FROM outbox_messages WHERE status='suppressed' AND detail->>'reason'='same_number'")
+            .await,
+        1
+    );
+    // The next campaign is another matter.
+    s.ok(
+        "POST",
+        "/v1/campaigns",
+        json!({"name": "Sale 2", "everyone": true, "template": "sale"}),
+    )
+    .await;
+    s.settle().await;
+    assert_eq!(s.sends().len(), 2);
+}
+
+#[sqlx::test]
+async fn everyone_must_be_somebody(pool: PgPool) {
+    let (s, _, _) = with_hub(pool).await;
+    let b = json!({"name": "Sale", "everyone": true, "template": "sale"});
+    let checked = s.ok("POST", "/v1/campaigns/check", b.clone()).await;
+    assert!(checked["warnings"].to_string().contains("PyCustomerHub"), "{checked}");
+    assert_eq!(s.call(ADMIN, "POST", "/v1/campaigns", b).await.0, 422);
+}
+
+#[sqlx::test]
+async fn an_id_from_another_setup_is_the_same_person(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    s.says("in1", ANN, "stop").await;
+    let profile = Uuid::new_v4().to_string();
+    let path = format!("/v1/customers/{profile}/aliases/ann");
+    // Only an administrator, and twice is as good as once.
+    assert_eq!(s.call(AGENT, "PUT", &path, json!({})).await.0, 403);
+    assert_eq!(s.call(INBOX, "PUT", &path, json!({})).await.0, 403);
+    s.ok("PUT", &path, json!({})).await;
+    s.ok("PUT", &path, json!({})).await;
+    assert_eq!(s.conversation().await["customer_id"], profile.as_str());
+    // Her refusal came along, and the old id still finds her.
+    assert_eq!(
+        s.count("SELECT count(*) FROM channel_permissions WHERE channel='whatsapp' AND NOT allowed")
+            .await,
+        1
+    );
+    assert_eq!(
+        s.count("SELECT count(*) FROM customers WHERE customer_id='ann'").await,
+        0
+    );
+    s.says("in2", ANN, "hello").await;
+    let ids: Vec<String> = sqlx::query_scalar("SELECT DISTINCT customer_id FROM event_inbox")
+        .fetch_all(&s.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, [profile]);
+}
+
+/// Whether a value is what schemas/shared promises the other products.
+fn keeps_to(contract: &str, value: &Value) {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/schemas/shared");
+    let script = "import sys, json; sys.path.insert(0, sys.argv[1]); import check; \
+                  e = check.validate(sys.argv[2], json.loads(sys.argv[3])); sys.exit('; '.join(map(str, e or [])) or 0)";
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let out = std::process::Command::new(python)
+        .args(["-B", "-c", script, folder, contract, &value.to_string()])
+        .output()
+        .expect("python3 checks the contracts");
+    assert!(
+        out.status.success(),
+        "{contract}: {}\n{value:#}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[sqlx::test]
+async fn other_products_are_told_once_it_is_known_whose_it_is(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    // A stranger writes, is answered, and wants to talk to sales.
+    const EVE: &str = "4917600000099";
+    s.says("in1", EVE, "I would like to speak to someone about enterprise pricing")
+        .await;
+    let c = s.conversation().await["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/conversations/{c}");
+    s.ok(
+        "POST",
+        &format!("{path}/messages"),
+        json!({"content": {"type": "text", "body": "A colleague will write to you"}}),
+    )
+    .await;
+    s.settle().await;
+    let ask = json!({"reason": "Asks about enterprise pricing", "to": "sales"});
+    for _ in 0..2 {
+        s.ok("POST", &format!("{path}/handover"), ask.clone()).await;
+    }
+    assert_eq!(
+        s.conversation().await["handover_reason"],
+        "Asks about enterprise pricing"
+    );
+    assert_eq!(s.call(READER, "POST", &format!("{path}/handover"), ask).await.0, 403);
+    assert!(s.feed(ADMIN).await.is_empty(), "nobody knows yet who this is");
+
+    s.customer("eve", EVE, true).await;
+    s.says("in2", EVE, "Hello?").await;
+    let told = s.feed(ADMIN).await;
+    let asked = told.iter().find(|e| e["data"]["note"].is_string()).unwrap();
+    assert_eq!(
+        (&asked["customer_id"], &asked["conversation_id"]),
+        (&json!("eve"), &json!(c))
+    );
+    assert_eq!(asked["data"]["note"], "Asks about enterprise pricing");
+    // Told again when they were recognised, with the same id: receivers keep one.
+    let ids: std::collections::BTreeSet<&str> = told.iter().map(|e| e["event_id"].as_str().unwrap()).collect();
+    let received = told
+        .iter()
+        .filter(|e| e["event_type"] == "engagement.conversation.received")
+        .count();
+    assert!(
+        received >= 2 && ids.iter().filter(|i| i.ends_with(":received")).count() == 2,
+        "{ids:?}"
+    );
+    assert!(ids.iter().any(|i| i.ends_with(":sent")));
+    // Asked twice, but one request.
+    assert_eq!(ids.iter().filter(|i| i.starts_with("handover:")).count(), 1, "{ids:?}");
+
+    // Whoever is erased is not told about any more.
+    s.ok("DELETE", "/v1/customers/eve", Value::Null).await;
+    assert!(s.feed(ADMIN).await.is_empty());
+    for bad in ["after=x", "limit=0"] {
+        assert_eq!(
+            s.call(ADMIN, "GET", &format!("/v1/message-outcomes?{bad}"), Value::Null)
+                .await
+                .0,
+            422
+        );
+    }
+}
+
+#[sqlx::test]
+async fn permissions_do_not_include_each_other(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    s.says("in1", ANN, "Hi").await;
+    let c = s.conversation().await["id"].as_str().unwrap().to_string();
+    let key = |p: &str| json!({"name": p, "tenant_id": s.w.tenant, "permissions": [p]});
+    let raw = json!({"look-0123456789abcdef": key("engagement.read"), "send-0123456789abcdef": key("engagement.execute"),
+        "rule-0123456789abcdef": key("engagement.admin")});
+    let app = App {
+        pool: s.w.pool.clone(),
+        keys: Keys::parse(&raw.to_string()).unwrap(),
+        hub_secret: None,
+        consent_secret: None,
+        tag_salt: None,
+        dsr_secret: None,
+        client_secret: None,
+        push_hosts: vec![],
+        vapid_public_key: None,
+        standalone: true,
+        squid: Arc::new(Workspaces::default()),
+        tracking: None,
+        profiles: Arc::new(Standalone(s.w.pool.clone())),
+        email: Email::default(),
+        whatsapp: s.wa.provider.clone(),
+        hub: None,
+        assistant_url: None,
+        metrics_token: None,
+        live: Default::default(),
+        connect: Default::default(),
+    };
+    let (base, stop) = serve(pyoutreach::versioned::beside(
+        pyoutreach::api::routes(app),
+        s.w.pool.clone(),
+        60,
+    ))
+    .await;
+    let ask = |key: &str, method: &str, path: &str, body: Value| {
+        let r = s
+            .http
+            .request(method.parse().unwrap(), format!("{base}{path}"))
+            .bearer_auth(format!("{key}-0123456789abcdef"));
+        s.send(r.json(&body))
+    };
+    let campaign = json!({"name": "Sale", "everyone": true, "template": "sale"});
+    let reply = json!({"content": {"type": "text", "body": "Hello"}});
+    let messages = format!("/v1/conversations/{c}/messages");
+    for (method, path, body, look, send) in [
+        ("GET", "/v1/campaigns", Value::Null, true, false),
+        ("GET", "/v1/message-outcomes", Value::Null, true, false),
+        ("POST", "/v1/campaigns", campaign, false, true),
+        ("POST", messages.as_str(), reply, false, true),
+        ("PUT", "/v1/customers/ann/consent", json!({}), false, false),
+        ("PUT", "/v1/customers/ann/preferences", json!({}), false, false),
+        ("POST", "/v1/suppressions/remove", json!({}), false, false),
+        (
+            "POST",
+            "/v1/proposals/00000000-0000-0000-0000-000000000000/approve",
+            json!({}),
+            false,
+            false,
+        ),
+        ("PUT", "/v1/settings", json!({}), false, false),
+        ("DELETE", "/v1/channels/whatsapp", Value::Null, false, false),
+    ] {
+        for (key, may) in [("look", look), ("send", send)] {
+            let (status, answer) = ask(key, method, path, body.clone()).await;
+            assert_eq!(status != 403, may, "{key} {method} {path}: {status} {answer}");
+        }
+    }
+    let agent = |method: &str, params: Value| json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let tools = |key| {
+        let asked = ask(key, "POST", "/v1/mcp", agent("tools/list", json!({})));
+        async move {
+            let names = asked.await.1["result"]["tools"].clone();
+            names
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let (look, send) = (tools("look").await, tools("send").await);
+    assert!(look.contains(&"get_conversation".to_string()) && !look.iter().any(|t| t.starts_with("propose")));
+    assert!(send.contains(&"propose_reply".to_string()) && !send.contains(&"get_conversation".to_string()));
+    let (_, r) = ask(
+        "look",
+        "POST",
+        "/v1/mcp",
+        agent("tools/call", json!({"name": "propose_campaign", "arguments": {}})),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_ne!(ask("rule", "PUT", "/v1/settings", json!({})).await.0, 403);
+
+    // The same routes in the shared format.
+    let (status, r) = ask("look", "GET", "/api/v1/engagement/campaigns", Value::Null).await;
+    keeps_to("response.v1", &r);
+    assert_eq!(
+        (status, &r["success"], &r["meta"]["tenant_id"]),
+        (200, &json!(true), &json!(s.w.tenant)),
+        "{r}"
+    );
+    let (_, r) = ask("look", "GET", "/api/v1/engagement/messages?limit=5", Value::Null).await;
+    assert!(r["data"]["items"].is_array(), "{r}");
+    for (key, path, status, code) in [
+        ("none", "/campaigns", 401, "AUTHENTICATION_REQUIRED"),
+        ("send", "/campaigns", 403, "PERMISSION_DENIED"),
+        (
+            "look",
+            "/campaigns/00000000-0000-0000-0000-000000000000",
+            404,
+            "RESOURCE_NOT_FOUND",
+        ),
+        ("look", "/messages?limit=0", 422, "VALIDATION_FAILED"),
+        ("look", "/webhooks/pyconsent", 404, "RESOURCE_NOT_FOUND"),
+    ] {
+        let (got, r) = ask(key, "GET", &format!("/api/v1/engagement{path}"), Value::Null).await;
+        keeps_to("response.v1", &r);
+        assert_eq!(
+            (got, r["error"]["code"].as_str().unwrap()),
+            (status, code),
+            "{path}: {r}"
+        );
+    }
+    // The same key again gives the first answer.
+    let once = |body: Value| {
+        let r = s
+            .http
+            .post(format!("{base}/api/v1/engagement/campaigns"))
+            .bearer_auth("send-0123456789abcdef")
+            .header("idempotency-key", "k1");
+        s.send(r.json(&body))
+    };
+    let body = json!({"name": "Once", "everyone": true, "template": "sale"});
+    let (first, again) = (once(body.clone()).await, once(body).await);
+    assert_eq!(first, again);
+    assert_eq!(s.count("SELECT count(*) FROM campaigns WHERE name='Once'").await, 1);
+    let (status, r) = once(json!({"name": "Other", "everyone": true, "template": "sale"})).await;
+    assert_eq!(
+        (status, &r["error"]["code"]),
+        (409, &json!("IDEMPOTENCY_CONFLICT")),
+        "{r}"
+    );
+    let mut last = 200;
+    for _ in 0..61 {
+        last = ask("look", "GET", "/api/v1/engagement/campaigns", Value::Null).await.0;
+    }
+    assert_eq!(last, 429);
+    stop.abort();
+
+    for bad in [
+        json!({"k-0123456789abcdef": {"name": "x", "tenant_id": s.w.tenant}}),
+        json!({"k-0123456789abcdef": {"name": "x", "tenant_id": s.w.tenant, "role": "admin", "permissions": ["engagement.read"]}}),
+        json!({"k-0123456789abcdef": {"name": "x", "tenant_id": s.w.tenant, "role": "scoped"}}),
+        json!({"k-0123456789abcdef": {"name": "x", "tenant_id": s.w.tenant, "permissions": ["engagement.write"]}}),
+    ] {
+        assert!(Keys::parse(&bad.to_string()).is_err(), "{bad}");
+    }
+}
+
+#[sqlx::test]
+async fn audience_changes_also_come_as_shared_events(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let event = |kind: &str, more: Value| {
+        let mut e = json!({"event_id": Uuid::new_v4(), "event_type": kind, "event_version": "1.0", "tenant_id": s.w.tenant,
+            "source": "pycustomerhub", "customer_id": "ann", "occurred_at": s.w.clock.now().to_rfc3339(), "correlation_id": null,
+            "data": {"audience_id": "vip"}});
+        e.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        e
+    };
+    let path = "/v1/sources/pyreverseetl/audience-changes";
+    let entered = event("customer.audience.entered", json!({}));
+    keeps_to("event.v1", &entered);
+    s.ok("POST", path, entered).await;
+    let inside = "SELECT count(*) FROM audience_members WHERE audience_id='vip' AND customer_id='ann' AND is_member";
+    assert_eq!(s.count(inside).await, 1);
+    s.w.clock.advance(Duration::seconds(5));
+    s.ok("POST", path, event("customer.audience.exited", json!({}))).await;
+    assert_eq!(s.count(inside).await, 0);
+    for bad in [
+        event("customer.profile.updated", json!({})),
+        event("customer.audience.entered", json!({"data": {}})),
+        event("customer.audience.entered", json!({"tenant_id": Uuid::new_v4()})),
+    ] {
+        assert_eq!(s.call(ADMIN, "POST", path, bad).await.0, 422);
+    }
+}
+
+#[sqlx::test]
+async fn a_message_waits_for_the_hour_that_suits_its_purpose(pool: PgPool) {
+    use chrono::{TimeZone, Timelike};
+    pyoutreach::sendtime::forget();
+    let s = Shop::new(pool).await;
+    // The next Wednesday, 06:30.
+    let day = (1..=7)
+        .map(|d| s.w.clock.now().date_naive() + Duration::days(d))
+        .find(|d| chrono::Datelike::weekday(d) == chrono::Weekday::Wed)
+        .unwrap();
+    let at = |h: u32| Utc.from_utc_datetime(&day.and_hms_opt(h, 0, 0).unwrap());
+    s.w.clock.advance(at(6) + Duration::minutes(30) - s.w.clock.now());
+    let history = |name: &'static str, channel: &'static str, hour: u32, n: usize| {
+        let (pool, tenant, t) = (s.w.pool.clone(), s.w.tenant, at(hour) - Duration::days(7));
+        async move {
+            for _ in 0..n {
+                let message = Uuid::new_v4();
+                // Read within a minute, as chats are.
+                for (event, t) in [(name, t), ("message.sent", t - Duration::seconds(30))] {
+                    sqlx::query("INSERT INTO analytics_events (tenant_id, event_id, origin, event_name, occurred_at, received_at, customer_id, channel, message_id)
+                         VALUES ($1, $2, 'pyoutreach', $3, $4, $4, 'ann', $5, $6)")
+                    .bind(tenant).bind(Uuid::new_v4().to_string()).bind(event).bind(t).bind(channel).bind(message)
+                    .execute(&pool).await.unwrap();
+                }
+            }
+        }
+    };
+    // She reads chats at 9 and answers at 18. Email she reads at 14, more often.
+    history("message.opened", "whatsapp", 9, 6).await;
+    history("message.replied", "whatsapp", 18, 3).await;
+    history("message.replied", "email", 14, 4).await;
+    let hour = |q: &'static str| {
+        let s = &s;
+        async move {
+            let r = s
+                .ok("GET", &format!("/v1/customers/ann/best-time?{q}"), Value::Null)
+                .await;
+            let shares: Vec<f64> = serde_json::from_value(r["weekday"]["shares"].clone()).unwrap();
+            (0..24).max_by(|a, b| shares[*a].total_cmp(&shares[*b])).unwrap()
+        }
+    };
+    assert_eq!(hour("channel=whatsapp&goal=read").await, 9);
+    assert_eq!(hour("channel=whatsapp&goal=reply").await, 18);
+    assert_eq!(hour("channel=email&goal=reply").await, 14);
+
+    // A campaign that hopes for answers goes at 18, unless it is quiet then.
+    let campaign = |name: &str| {
+        json!({"name": name, "everyone": true, "template": "sale", "timezone": "UTC",
+        "best_time": {"within_hours": 24, "goal": "reply"}})
+    };
+    let planned = || async {
+        s.settle().await;
+        let t: chrono::DateTime<Utc> =
+            sqlx::query_scalar("SELECT ready_at FROM executions ORDER BY created_at DESC LIMIT 1")
+                .fetch_one(&s.w.pool)
+                .await
+                .unwrap();
+        t.hour()
+    };
+    s.ok("POST", "/v1/campaigns", campaign("one")).await;
+    assert_eq!(planned().await, 18);
+    assert_eq!(s.sends().len(), 0);
+    let mut settings = s.ok("GET", "/v1/settings", Value::Null).await;
+    settings["quiet_hours"] = json!({"start": "17:00", "end": "08:00", "timezone": "UTC"});
+    s.ok("PUT", "/v1/settings", settings).await;
+    s.w.clock.advance(Duration::seconds(1));
+    s.ok("POST", "/v1/campaigns", campaign("two")).await;
+    let t = planned().await;
+    assert!((8..17).contains(&t), "{t}");
+
+    // An answer in free text goes while it may: she wrote at 15:00 yesterday.
+    s.text_template("hello").await;
+    s.says("in1", ANN, "Hi").await;
+    sqlx::query("UPDATE conversations SET window_until=$1")
+        .bind(at(15))
+        .execute(&s.w.pool)
+        .await
+        .unwrap();
+    let wait = json!({"best_time": {"within_hours": 24, "goal": "reply"}});
+    let g = on(
+        "go",
+        "m",
+        json!([{"id": "m", "kind": "message", "channel": "whatsapp", "template": "hello", "purpose": "transactional",
+        "wait": wait, "next": "end"}, end()]),
+    );
+    s.w.publish("answer", g).await;
+    entered(&s.w.event("ann", "go", json!({})).await);
+    let t = planned().await;
+    assert!(t < 15, "{t}");
+}
+
+// ---- What came later: more kinds of messages, numbers and reports ----
+
+#[sqlx::test]
+async fn every_kind_of_message_is_sent_as_meta_wants_it(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    s.says("in1", ANN, "hi").await;
+    let id = s.conversation().await["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/conversations/{id}/messages");
+    let long = format!("{}\n\n{}", "a word. ".repeat(500), "another. ".repeat(100));
+    for content in [
+        json!({"type": "location", "latitude": 52.5, "longitude": 13.4, "name": "Shop", "address": "Main St 1"}),
+        json!({"type": "ask_location", "body": "Where shall we deliver?"}),
+        json!({"type": "link", "body": "Our teas", "button": "Look", "url": "https://shop.example/teas", "header": {"text": "New"}}),
+        json!({"type": "buttons", "body": "Black?", "buttons": [{"id": "y", "title": "Yes"}], "header": {"media": "image", "link": "https://shop.example/a.png"}}),
+        json!({"type": "contacts", "contacts": [{"name": "Bo Smith", "phone": "+49 30 1234567", "company": "Teas"}]}),
+        json!({"type": "text", "body": long}),
+    ] {
+        s.ok("POST", &path, json!({ "content": content })).await;
+    }
+    s.settle().await;
+    let sent = s.sends();
+    assert_eq!(sent.len(), 7, "the long text goes as two");
+    assert_eq!(sent[0]["location"]["address"], "Main St 1");
+    assert_eq!(sent[1]["interactive"]["type"], "location_request_message");
+    assert_eq!(
+        sent[2]["interactive"]["action"]["parameters"]["url"],
+        "https://shop.example/teas"
+    );
+    assert_eq!(sent[2]["interactive"]["header"]["text"], "New");
+    assert_eq!(
+        sent[3]["interactive"]["header"]["image"]["link"],
+        "https://shop.example/a.png"
+    );
+    assert_eq!(sent[4]["contacts"][0]["phones"][0]["wa_id"], "49301234567");
+    assert!(sent[5..]
+        .iter()
+        .all(|m| m["text"]["body"].as_str().unwrap().len() <= 4096));
+}
+
+#[sqlx::test]
+async fn a_reply_can_wait_and_be_taken_back(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    s.says("in1", ANN, "hi").await;
+    let id = s.conversation().await["id"].clone();
+    let path = format!("/v1/conversations/{}/messages", id.as_str().unwrap());
+    let reply = |body: &str, hours: i64| {
+        let b: pyoutreach::channels::replies::NewReply = serde_json::from_value(
+            json!({"content": {"type": "text", "body": body}, "send_at": s.w.clock.now() + Duration::hours(hours)}),
+        )
+        .unwrap();
+        let wa = s.wa.clone();
+        let (t, id) = (s.w.tenant, id.as_str().unwrap().parse().unwrap());
+        async move { wa.reply(t, id, &b, None, "ina").await }
+    };
+    let first = reply("later", 2).await.unwrap();
+    let second = reply("never", 3).await.unwrap();
+    // By then only a template could go.
+    assert!(reply("too late", 25).await.is_err());
+    // It does not hold up what is written meanwhile.
+    s.ok("POST", &path, text("now")).await;
+    s.settle().await;
+    assert_eq!(s.sends().len(), 1);
+    let gone = s
+        .call(INBOX, "DELETE", &format!("{path}/{}", second.id), Value::Null)
+        .await;
+    assert_eq!((gone.0, gone.1["status"].as_str()), (200, Some("cancelled")));
+    s.later(Duration::hours(4)).await;
+    let sent = s.sends();
+    assert_eq!((sent.len(), sent[1]["text"]["body"].as_str()), (2, Some("later")));
+    let late = s
+        .call(INBOX, "DELETE", &format!("{path}/{}", first.id), Value::Null)
+        .await;
+    assert_eq!(late.0, 409);
+}
+
+#[sqlx::test]
+async fn what_meta_held_back_goes_once_more_a_day_later(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    s.journey("sale", "marketing").await;
+    s.w.event("ann", "go", json!({"order": "A1"})).await;
+    s.settle().await;
+    let outbox = s.sends()[0]["biz_opaque_callback_data"].clone();
+    let held = |id: &'static str| {
+        let more = json!({"biz_opaque_callback_data": outbox, "errors": [{"code": 131049, "title": "not delivered"}]});
+        let s = &s;
+        async move { s.report(id, "failed", more).await }
+    };
+    held("wamid.1").await;
+    assert_eq!(s.outcomes().await[0].1["reason"], "held_back_by_meta");
+    // A late word about the first try changes nothing.
+    s.report("wamid.1", "sent", json!({"biz_opaque_callback_data": outbox}))
+        .await;
+    assert_eq!((s.outcomes().await[0].0.as_str(), s.sends().len()), ("queued", 1));
+    s.later(Duration::hours(25)).await;
+    assert_eq!((s.outcomes().await[0].0.as_str(), s.sends().len()), ("sent", 2));
+    assert!(s.events("whatsapp.failed").await.is_empty());
+    // The second time it stays.
+    held("wamid.2").await;
+    s.later(Duration::hours(50)).await;
+    assert_eq!((s.outcomes().await[0].0.as_str(), s.sends().len()), ("failed", 2));
+    assert_eq!(s.events("whatsapp.failed").await.len(), 1);
+
+    // A template a person sent.
+    let id = s.conversation().await["id"].as_str().unwrap().to_string();
+    let sale = json!({"content": {"type": "template", "name": "sale", "language": "en_US", "body": [{"text": "Ann"}, {"text": "Tea"}]}});
+    s.wa.reply(
+        s.w.tenant,
+        id.parse().unwrap(),
+        &serde_json::from_value(sale).unwrap(),
+        None,
+        "ina",
+    )
+    .await
+    .unwrap();
+    s.settle().await;
+    let error = json!({"errors": [{"code": 131049}]});
+    s.report("wamid.3", "failed", error.clone()).await;
+    assert_eq!(s.thread(&json!(id)).await.last().unwrap()["status"], "queued");
+    s.later(Duration::hours(25)).await;
+    assert_eq!(s.sends().len(), 4);
+    s.report("wamid.4", "failed", error).await;
+    s.later(Duration::hours(50)).await;
+    assert_eq!(
+        (
+            s.sends().len(),
+            s.thread(&json!(id)).await.last().unwrap()["status"].as_str()
+        ),
+        (4, Some("failed"))
+    );
+}
+
+#[sqlx::test]
+async fn templates_are_handed_in_changed_and_deleted(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let base = "/v1/channels/whatsapp/templates";
+    let draft = json!({"name": "spring", "language": "en_US", "category": "MARKETING", "body": "Hi {{1}}, spring is here",
+        "examples": {"1": "Ann"}, "footer": "Reply stop to end", "buttons": [{"type": "quick_reply", "text": "Stop"}]});
+    // Only an administrator speaks for the business.
+    assert_eq!(s.call(INBOX, "POST", base, draft.clone()).await.0, 403);
+    let t = s.ok("POST", base, draft.clone()).await;
+    assert_eq!(
+        (t["status"].as_str(), t["slots"]["body"][0].as_str()),
+        (Some("PENDING"), Some("1"))
+    );
+    let asked = s.asked(Method::POST, "/900/message_templates");
+    assert_eq!(
+        (
+            asked[0]["parameter_format"].as_str(),
+            asked[0]["components"].as_array().unwrap().len()
+        ),
+        (Some("POSITIONAL"), 3)
+    );
+    assert_eq!(s.call(ADMIN, "POST", base, draft.clone()).await.0, 409);
+    // Meta is looking at it.
+    assert_eq!(
+        s.call(ADMIN, "PUT", &format!("{base}/spring/en_US"), draft).await.0,
+        409
+    );
+
+    // What fills the variables of one in use must still fit.
+    let change = |body: &str, examples: Value| json!({"name": "sale", "language": "en_US", "category": "MARKETING", "body": body, "examples": examples});
+    let other = change("Hi {{1}}, it is on sale", json!({"1": "Ann"}));
+    assert_eq!(s.call(ADMIN, "PUT", &format!("{base}/sale/en_US"), other).await.0, 409);
+    let same = change("Dear {{1}}, {{2}} is on sale", json!({"1": "Ann", "2": "Tea"}));
+    s.ok("PUT", &format!("{base}/sale/en_US"), same).await;
+    let asked = s.asked(Method::POST, "/sale-en_US");
+    assert!(asked[0]["name"].is_null() && asked[0]["components"].is_array());
+
+    let (status, why) = s.call(ADMIN, "DELETE", &format!("{base}/sale"), Value::Null).await;
+    assert_eq!(status, 409, "{why}");
+    assert_eq!(
+        s.call(
+            ADMIN,
+            "DELETE",
+            &format!("{base}/sale/de?although_used=true"),
+            Value::Null
+        )
+        .await
+        .0,
+        204
+    );
+    let deleted = s
+        .meta
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .find(|r| r.0 == Method::DELETE)
+        .unwrap()
+        .1
+        .clone();
+    assert!(
+        deleted.contains("name=sale") && deleted.contains("hsm_id=sale-de"),
+        "{deleted}"
+    );
+
+    // A sample needs the app's id.
+    let upload = || {
+        s.send(
+            s.http
+                .post(format!("{}{base}/sample?filename=a.png", s.base))
+                .bearer_auth(ADMIN)
+                .header("content-type", "image/png")
+                .body("png"),
+        )
+    };
+    assert_eq!(upload().await.0, 409);
+    s.set(json!({"app_id": "42"})).await;
+    assert_eq!(upload().await.1["handle"], "4::sample");
+}
+
+#[sqlx::test]
+async fn a_tenant_can_have_several_numbers(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let numbers = "/v1/channels/whatsapp/numbers";
+    let mut other = s.settings(s.w.tenant, "200");
+    other["waba_id"] = json!("901");
+    assert_eq!(s.call(ADMIN, "POST", numbers, other.clone()).await.0, 422);
+    other["waba_id"] = json!("900");
+    s.ok("POST", numbers, other).await;
+    assert_eq!(s.ok("GET", numbers, Value::Null).await.as_array().unwrap().len(), 2);
+
+    // Whoever writes to the second is answered from the second.
+    let mut m = s.message("in1", ANN, json!({"text": {"body": "hi"}}));
+    m["metadata"]["phone_number_id"] = json!("200");
+    s.hook("messages", m).await;
+    s.says("in2", ANN, "hi again").await;
+    let all = s.ok("GET", "/v1/conversations?number=200", Value::Null).await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    let id = all[0]["id"].as_str().unwrap();
+    s.ok("POST", &format!("/v1/conversations/{id}/messages"), text("hello"))
+        .await;
+    s.settle().await;
+    assert_eq!((s.sends_from("200").len(), s.sends().len()), (1, 0));
+
+    // A template can say which number it goes from; the rest use the main one.
+    let ship = |number: Value| json!({"name": "ship", "language": "en_US", "body": {"1": "{{ event.order | default: 'A1' }}"}, "number": number});
+    assert_eq!(
+        s.call(ADMIN, "PUT", "/v1/channels/whatsapp/templates/ship", ship(json!("300")))
+            .await
+            .0,
+        409
+    );
+    s.ok("PUT", "/v1/channels/whatsapp/templates/ship", ship(json!("200")))
+        .await;
+    s.journey("ship", "transactional").await;
+    s.w.event("ann", "go", json!({"order": "A1"})).await;
+    s.settle().await;
+    assert_eq!((s.sends_from("200").len(), s.sends().len()), (2, 0));
+
+    assert_eq!(
+        s.call(ADMIN, "DELETE", &format!("{numbers}/100"), Value::Null).await.0,
+        409
+    );
+    s.ok("POST", &format!("{numbers}/200/main"), json!({})).await;
+    s.ok("DELETE", &format!("{numbers}/100?at_meta=number"), Value::Null)
+        .await;
+    assert_eq!(
+        (
+            s.asked(Method::POST, "/100/deregister").len(),
+            s.asked(Method::DELETE, "/900/subscribed_apps").len()
+        ),
+        (1, 0)
+    );
+    s.ok("DELETE", "/v1/channels/whatsapp?at_meta=reports", Value::Null)
+        .await;
+    assert_eq!(s.asked(Method::DELETE, "/900/subscribed_apps").len(), 1);
+}
+
+#[sqlx::test]
+async fn messages_can_be_changed_and_taken_back(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let id = |t: &Value| t["id"].clone();
+    // The change may come before the message.
+    s.hook("messages", s.message("e1", ANN, json!({"type": "edit", "edit": {"original_message_id": "in1", "message": {"type": "text", "text": {"body": "two teas"}}}}))).await;
+    s.wa.process_due(5).await.unwrap();
+    s.says("in1", ANN, "one tea").await;
+    s.later(Duration::minutes(5)).await;
+    let c = s.conversation().await;
+    let m = s.thread(&id(&c)).await;
+    assert_eq!(
+        (m.len(), m[0]["body"].as_str(), m[0]["edited_at"].is_string()),
+        (1, Some("two teas"), true)
+    );
+    s.hook(
+        "messages",
+        s.message(
+            "r1",
+            ANN,
+            json!({"type": "revoke", "revoke": {"original_message_id": "in1"}}),
+        ),
+    )
+    .await;
+    s.settle().await;
+    let m = s.thread(&id(&c)).await;
+    assert_eq!(
+        (m[0]["body"].as_str(), &m[0]["content"], m[0]["deleted_at"].is_string()),
+        (Some(""), &json!({}), true)
+    );
+}
+
+#[sqlx::test]
+async fn orders_and_advertisements_reach_journeys(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let order = json!({"type": "order", "order": {"catalog_id": "c1", "product_items": [{"product_retailer_id": "tea", "quantity": "2", "item_price": 4.5, "currency": "EUR"}]},
+        "referral": {"source_type": "ad", "source_id": "ad-7", "headline": "Tea", "image_url": "https://x.example"}});
+    s.hook("messages", s.message("in1", ANN, order)).await;
+    s.settle().await;
+    let e = &s.events("whatsapp.received").await[0];
+    assert_eq!(
+        (
+            e["order"]["items"][0]["quantity"].as_f64(),
+            e["referral"]["source_id"].as_str()
+        ),
+        (Some(2.0), Some("ad-7"))
+    );
+    assert!(e["referral"]["image_url"].is_null());
+    assert_eq!(e["text"], "Order of 1 product");
+}
+
+#[sqlx::test]
+async fn a_number_that_is_also_in_the_phone_app(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    assert_eq!(
+        s.call(ADMIN, "POST", "/v1/channels/whatsapp/import", Value::Null)
+            .await
+            .0,
+        202
+    );
+    let asked = s.asked(Method::POST, "/100/smb_app_data");
+    assert_eq!(
+        (asked[0]["sync_type"].as_str(), asked[1]["sync_type"].as_str()),
+        (Some("smb_app_state_sync"), Some("history"))
+    );
+    let at = |days: i64| (s.w.clock.now() - Duration::days(days)).timestamp().to_string();
+    let meta = json!({"phone_number_id": "100"});
+    let past = json!({"metadata": meta, "history": [{"metadata": {"phase": 0}, "threads": [
+        {"id": ANN, "context": {"wa_id": ANN}, "messages": [
+            {"id": "h1", "from": ANN, "timestamp": at(9), "type": "text", "text": {"body": "Do you sell tea?"}},
+            {"id": "h2", "from": "4930999", "to": ANN, "timestamp": at(8), "type": "text", "text": {"body": "We do"}, "history_context": {"status": "READ"}},
+            {"id": "h3", "from": ANN, "timestamp": at(7), "type": "text", "text": {"body": "Stop"}}]},
+        {"id": "g", "messages": [{"id": "h4", "group_id": "g", "from": ANN, "timestamp": at(7), "type": "text", "text": {"body": "all"}}]}]}]});
+    s.hook("history", past.clone()).await;
+    s.hook("history", past).await;
+    s.settle().await;
+    let c = s.conversation().await;
+    let t = s.thread(&c["id"]).await;
+    assert_eq!(
+        (
+            t.len(),
+            t[1]["status"].as_str(),
+            t[1]["origin"].as_str(),
+            c["unread"].as_i64()
+        ),
+        (3, Some("read"), Some("history"), Some(0))
+    );
+    assert_eq!(c["customer_id"], "ann");
+    // Journeys and other products do not take the past for news.
+    assert!(s.events("whatsapp.received").await.is_empty());
+    assert_eq!(
+        s.count("SELECT count(*) FROM engagement_feed WHERE kind='message'")
+            .await,
+        0
+    );
+    // They said stop before they agreed here, so the later yes stands; without
+    // one they would get nothing.
+    assert!(c["marketing_stopped_at"].is_string());
+
+    // Written on the phone: an answer like any other.
+    s.says("in1", ANN, "Hello?").await;
+    let echo = json!({"id": "echo1", "from": "4930999", "to": ANN, "timestamp": at(0), "type": "text", "text": {"body": "Hi Ann"}});
+    s.hook(
+        "smb_message_echoes",
+        json!({"metadata": meta, "message_echoes": [echo]}),
+    )
+    .await;
+    s.settle().await;
+    let c = s.conversation().await;
+    let last = s.thread(&c["id"]).await.last().unwrap().clone();
+    assert_eq!(
+        (
+            last["direction"].as_str(),
+            last["origin"].as_str(),
+            c["unread"].as_i64()
+        ),
+        (Some("out"), Some("app"), Some(0))
+    );
+    // An address book adds nobody.
+    s.hook("smb_app_state_sync", json!({"metadata": meta, "state_sync": [{"type": "contact", "action": "add", "contact": {"full_name": "Bo", "phone_number": "4917099"}}]})).await;
+    s.settle().await;
+    s.conversation().await;
+}
+
+#[sqlx::test]
+async fn trouble_with_the_account_is_told_by_kind(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let account = || async { s.ok("GET", "/v1/channels/whatsapp", Value::Null).await["account"].clone() };
+    s.journey("sale", "marketing").await;
+    s.journey("ship", "transactional").await;
+    // Limited: it may answer, but not write first.
+    let until = (s.w.clock.now() + Duration::hours(3)).timestamp();
+    s.hook("account_update", json!({"event": "ACCOUNT_RESTRICTION", "restriction_info": [{"restriction_type": "RESTRICTED_BIZ_INITIATED_MESSAGING", "expiration": until}]})).await;
+    s.settle().await;
+    assert_eq!(
+        (
+            account().await["issue_kind"].as_str(),
+            account().await["status"].as_str()
+        ),
+        (Some("restricted"), Some("connected"))
+    );
+    s.w.event("ann", "go", json!({"order": "A1"})).await;
+    s.settle().await;
+    assert!(s.sends().is_empty());
+    assert_eq!(s.outcomes().await[0].1["reason"], "whatsapp_restricted");
+    s.later(Duration::hours(4)).await;
+    assert_eq!(s.sends().len(), 2);
+
+    // Banned: that the number still answers says nothing.
+    s.hook(
+        "account_update",
+        json!({"event": "DISABLED_UPDATE", "ban_info": {"waba_ban_state": "DISABLE"}}),
+    )
+    .await;
+    s.settle().await;
+    s.ok("POST", "/v1/channels/whatsapp/check", json!({})).await;
+    let a = account().await;
+    assert_eq!(
+        (a["issue_kind"].as_str(), a["status"].as_str()),
+        (Some("banned"), Some("error"))
+    );
+    s.w.event("ann", "go", json!({"order": "A1"})).await;
+    s.later(Duration::hours(2)).await;
+    assert_eq!(s.sends().len(), 2);
+    s.hook(
+        "account_update",
+        json!({"event": "DISABLED_UPDATE", "ban_info": {"waba_ban_state": "REINSTATE"}}),
+    )
+    .await;
+    s.settle().await;
+    let a = account().await;
+    assert_eq!(
+        (
+            a["issue_kind"].is_null(),
+            a["status"].as_str(),
+            a["held_until"].is_null()
+        ),
+        (true, Some("connected"), true)
+    );
+}
+
+#[sqlx::test]
+async fn the_inbox_has_quick_replies_pins_and_live_updates(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let quick = "/v1/quick-replies/hours";
+    let hours = json!({"content": {"type": "text", "body": "We are open 9 to 5"}});
+    assert_eq!(s.call(READER, "PUT", quick, hours.clone()).await.0, 403);
+    assert_eq!(s.call(INBOX, "PUT", quick, hours).await.0, 200);
+    assert_eq!(
+        s.call(
+            INBOX,
+            "PUT",
+            quick,
+            json!({"content": {"type": "media", "media": "image", "media_id": "1"}})
+        )
+        .await
+        .0,
+        422
+    );
+    assert_eq!(s.ok("GET", "/v1/quick-replies", Value::Null).await[0]["name"], "hours");
+    assert_eq!(s.call(INBOX, "DELETE", quick, Value::Null).await.0, 204);
+
+    let live = |key: &'static str| {
+        let r = s
+            .http
+            .get(format!("{}/v1/conversations/live", s.base))
+            .bearer_auth(key)
+            .send();
+        async move { r.await.unwrap() }
+    };
+    let (mut ours, mut theirs) = (live(READER).await, live(OTHER).await);
+    let next = |b: Result<Option<Bytes>, reqwest::Error>| String::from_utf8(b.unwrap().unwrap().to_vec()).unwrap();
+    assert!(next(ours.chunk().await).contains("event: look"));
+    assert!(next(theirs.chunk().await).contains("event: look"));
+    s.says("in1", "491709999999", "first").await;
+    s.w.clock.advance(Duration::minutes(1));
+    s.says("in2", ANN, "second").await;
+    let wait = std::time::Duration::from_secs(5);
+    let told = next(tokio::time::timeout(wait, ours.chunk()).await.unwrap());
+    assert!(told.contains("event: changed") && !told.contains("second"), "{told}");
+    // Another tenant hears nothing.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), theirs.chunk())
+            .await
+            .is_err()
+    );
+    // A server that is told to stop does not wait for open pages.
+    s.live.close();
+    for page in [&mut ours, &mut theirs] {
+        while tokio::time::timeout(wait, page.chunk())
+            .await
+            .expect("it ends")
+            .unwrap()
+            .is_some()
+        {}
+    }
+
+    let all = s.ok("GET", "/v1/conversations", Value::Null).await;
+    let older = all[1]["id"].as_str().unwrap();
+    s.call(
+        INBOX,
+        "PATCH",
+        &format!("/v1/conversations/{older}"),
+        json!({"pinned": true, "muted": true}),
+    )
+    .await;
+    let all = s.ok("GET", "/v1/conversations", Value::Null).await;
+    assert_eq!(all[0]["id"], older);
+    assert_eq!(
+        s.ok("GET", "/v1/conversations?unread=true", Value::Null)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[sqlx::test]
+async fn the_business_profile_can_be_read_and_changed(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let path = "/v1/channels/whatsapp/profile";
+    assert_eq!(s.ok("GET", path, Value::Null).await, json!({"about": "Tea"}));
+    assert_eq!(s.call(ADMIN, "PUT", path, json!({"websites": ["shop"]})).await.0, 422);
+    s.ok("PUT", path, json!({"about": "Teas and more"})).await;
+    let asked = s.asked(Method::POST, "/100/whatsapp_business_profile");
+    assert_eq!(
+        asked[0],
+        json!({"about": "Teas and more", "messaging_product": "whatsapp"})
+    );
+}
+
+#[sqlx::test]
+async fn a_campaign_grows_only_while_it_goes_well(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    for i in 0..19 {
+        s.customer(&format!("c{i:02}"), &format!("49301110{i:02}"), true).await;
+    }
+    let b = json!({"name": "Spring", "everyone": true, "template": "sale", "daily": {"first": 4, "grow_percent": 50}});
+    let bad = json!({"name": "Spring", "everyone": true, "template": "sale", "daily": {"first": 0}});
+    assert_eq!(s.call(ADMIN, "POST", "/v1/campaigns", bad).await.0, 422);
+    let c = s.ok("POST", "/v1/campaigns", b).await;
+    let path = format!("/v1/campaigns/{}", c["id"].as_str().unwrap());
+    s.settle().await;
+    assert_eq!(s.sends().len(), 4);
+    s.later(Duration::hours(12)).await;
+    assert_eq!(s.sends().len(), 4, "the day is not over");
+    s.later(Duration::hours(13)).await;
+    assert_eq!(s.sends().len(), 10, "half as many again");
+    // One of six wants no more, so it does not grow.
+    let who = s.sends()[7]["to"].as_str().unwrap().to_string();
+    s.says("in1", &who, "Stop").await;
+    s.later(Duration::hours(24)).await;
+    assert_eq!(s.sends().len(), 16);
+    let days = s.ok("GET", &path, Value::Null).await["days"].clone();
+    let limits: Vec<_> = days
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["limit"].as_i64().unwrap())
+        .collect();
+    assert_eq!(limits, [4, 6, 6]);
+    assert!(days[2]["why"].as_str().unwrap().contains("1 of 6"), "{days}");
+}
+
+#[sqlx::test]
+async fn a_campaign_stops_where_too_many_want_no_more(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let city = |i: usize| if i.is_multiple_of(2) { "Bonn" } else { "Ulm" };
+    for i in 0..40 {
+        s.customer(&format!("c{i:02}"), &format!("49301110{i:02}"), true).await;
+        let profile = json!({"profile": {"city": city(i)}});
+        s.ok("PATCH", &format!("/v1/customers/c{i:02}"), profile).await;
+    }
+    // Whoever comes first, at least 10 of the 31 are in Bonn.
+    let b = json!({"name": "Spring", "everyone": true, "template": "sale", "daily": {"first": 31},
+        "watch": {"opt_out_percent": 10, "min_messages": 10, "by": ["city"]}});
+    let c = s.ok("POST", "/v1/campaigns", b).await;
+    let path = format!("/v1/campaigns/{}", c["id"].as_str().unwrap());
+    s.settle().await;
+    assert_eq!(s.sends().len(), 31);
+    let of = |to: &Value| to.as_str().unwrap()[8..].parse::<usize>().ok();
+    let bonn: Vec<String> = s
+        .sends()
+        .iter()
+        .filter(|m| m["to"] != ANN && of(&m["to"]).is_some_and(|i| city(i) == "Bonn"))
+        .map(|m| m["to"].as_str().unwrap().to_string())
+        .collect();
+    for (i, who) in bonn.iter().take(3).enumerate() {
+        s.says(&format!("in{i}"), who, "Stop").await;
+    }
+    s.wa.upkeep().await.unwrap();
+    let now = s.ok("GET", &path, Value::Null).await;
+    assert_eq!(now["paused_groups"][0]["group"], "Bonn", "{now}");
+    assert_eq!(now["state"], "sending", "{now}");
+    s.later(Duration::hours(25)).await;
+    let later: Vec<_> = s.sends()[31..].iter().map(|m| m["to"].clone()).collect();
+    assert!(
+        !later.is_empty() && later.iter().all(|t| t == ANN || city(of(t).unwrap()) == "Ulm"),
+        "{later:?}"
+    );
+    // A person lets it go on.
+    s.ok("POST", &format!("{path}/resume"), json!({})).await;
+    s.later(Duration::minutes(20)).await;
+    assert_eq!(s.sends().len(), 41);
+
+    // Meta marks the template: nothing more goes out.
+    let b = json!({"name": "Second", "everyone": true, "template": "sale", "daily": {"first": 1}});
+    let c = s.ok("POST", "/v1/campaigns", b).await;
+    s.settle().await;
+    s.hook(
+        "message_template_quality_update",
+        json!({"message_template_name": "sale", "message_template_language": "en_US",
+        "previous_quality_score": "GREEN", "new_quality_score": "RED"}),
+    )
+    .await;
+    s.settle().await;
+    s.wa.upkeep().await.unwrap();
+    let now = s
+        .ok(
+            "GET",
+            &format!("/v1/campaigns/{}", c["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (now["state"].as_str(), now["pause_reason"].as_str()),
+        (Some("paused"), Some("Meta rates its template as poor"))
+    );
+}
+
+#[sqlx::test]
+async fn a_number_can_be_connected_on_a_page(pool: PgPool) {
+    let s = Shop::bare(pool).await;
+    let make = |b: Value| {
+        let s = &s;
+        async move { s.call(ADMIN, "POST", "/v1/channels/whatsapp/signup", b).await }
+    };
+    // The only test that sets these.
+    assert_eq!(make(json!({})).await.0, 409);
+    for (k, v) in [
+        ("META_APP_ID", "42"),
+        ("META_APP_SECRET", "the-operators-app-secret"),
+        ("META_CONFIG_ID", "43"),
+        ("META_VERIFY_TOKEN", "the-operators-word"),
+        ("VAULT_KEY", "a vault key of at least 32 characters"),
+    ] {
+        std::env::set_var(format!("PYOUTREACH_{k}"), v);
+    }
+    assert_eq!(
+        s.call(INBOX, "POST", "/v1/channels/whatsapp/signup", json!({})).await.0,
+        403
+    );
+    assert_eq!(
+        make(json!({"settings": {"token_env": "PYOUTREACH_SECRET_X"}})).await.0,
+        422
+    );
+    let first = make(json!({"settings": {"country_code": "49"}})).await;
+    let link = make(json!({"settings": {"country_code": "49"}})).await;
+    assert_eq!((first.0, link.0), (201, 201));
+    let here = |l: &(u16, Value)| l.1["url"].as_str().unwrap().replace("https://out.example", &s.base);
+    let (old, page) = (here(&first), here(&link));
+    assert_eq!(
+        s.http.get(&old).send().await.unwrap().status(),
+        404,
+        "the newer one replaced it"
+    );
+    let shown = s.http.get(&page).send().await.unwrap();
+    assert!(shown.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("frame-ancestors 'none'"));
+    let html = shown.text().await.unwrap();
+    assert!(
+        html.contains("\"config_id\":\"43\"") && !html.contains("the-operators"),
+        "{html}"
+    );
+
+    let choose = |waba: &str, number: Value| {
+        s.send(
+            s.http
+                .post(&page)
+                .json(&json!({"code": "c0de", "waba_id": waba, "phone_number_id": number})),
+        )
+    };
+    assert_eq!(choose("900/x", json!("100")).await.0, 422);
+    // Not in the business account the token opens; or not said which.
+    assert_eq!(choose("900", json!("300")).await.0, 409);
+    assert_eq!(choose("900", Value::Null).await.0, 409);
+    assert!(s.asked(Method::POST, "/register").is_empty());
+    let (status, done) = choose("900", json!("100")).await;
+    assert_eq!(
+        (status, done["status"].as_str(), done["pin"].as_str().unwrap().len()),
+        (200, Some("connected"), 6),
+        "{done}"
+    );
+    let told = s.asked(Method::POST, "/900/subscribed_apps");
+    assert_eq!(
+        told[0]["override_callback_uri"],
+        format!("https://out.example/v1/webhooks/whatsapp/{}", s.w.tenant)
+    );
+    assert_eq!(choose("900", json!("100")).await.0, 404, "a link works once");
+
+    // The token is neither shown nor stored as it is.
+    let account = s.ok("GET", "/v1/channels/whatsapp", Value::Null).await;
+    let stored: String = sqlx::query_scalar("SELECT whatsapp_accounts::text FROM whatsapp_accounts")
+        .fetch_one(&s.w.pool)
+        .await
+        .unwrap();
+    assert!(
+        !account.to_string().contains(TOKEN) && !stored.contains(TOKEN) && account.to_string().find("sealed").is_none()
+    );
+    // It sends with it, and takes reports signed with the operator's secret.
+    let verify = format!(
+        "{}/v1/webhooks/whatsapp/{}?hub.mode=subscribe&hub.challenge=7&hub.verify_token=",
+        s.base, s.w.tenant
+    );
+    assert_eq!(
+        s.http
+            .get(format!("{verify}the-operators-word"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "7"
+    );
+    assert_eq!(s.http.get(format!("{verify}wrong")).send().await.unwrap().status(), 403);
+    // Other settings can change without naming a token.
+    let more = json!({"phone_number_id": "100", "waba_id": "900", "messages_per_minute": 60});
+    assert_eq!(s.ok("PUT", "/v1/channels/whatsapp", more).await["status"], "connected");
+    let rival = json!({"phone_number_id": "200", "waba_id": "900"});
+    assert_eq!(s.call(OTHER, "PUT", "/v1/channels/whatsapp", rival).await.0, 422);
+}
+
+#[sqlx::test]
+async fn the_assistant_answers_only_what_it_may(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let n = s.w.tenant.simple().to_string().to_uppercase();
+    let assistant = |auto: Value| json!({"assistant": {"key_env": format!("PYOUTREACH_SECRET_CLAUDE_{n}"), "instructions": "Open 9 to 5. See https://tea.example/hours", "auto": auto}});
+    s.set(assistant(
+        json!({"topics": ["opening hours"], "facts": {"first": ["first_name"]}, "answers_a_day": 2}),
+    ))
+    .await;
+    let says = |reply: &str, topic: &str, person: bool| {
+        s.meta.lock().unwrap().assistant = Some(claude(
+            "end_turn",
+            json!({"summary": "Asks.", "intent": "hours", "language": "en", "needs_person": person, "reason": "", "reply": reply, "topic": topic}),
+        ));
+    };
+    let asked = || {
+        s.meta
+            .lock()
+            .unwrap()
+            .seen
+            .iter()
+            .filter(|r| r.1.starts_with("/v1/messages"))
+            .count()
+    };
+    let later = Duration::seconds(10);
+
+    // Two messages in a row are one question.
+    says("We are open 9 to 5.", "Opening hours", false);
+    s.says("in1", ANN, "Hi").await;
+    s.says("in2", ANN, "When are you open?").await;
+    assert_eq!(asked(), 0, "it waits for the rest");
+    s.later(later).await;
+    let sent = s.sends();
+    assert_eq!((asked(), sent.len()), (1, 1));
+    let text = sent[0]["text"]["body"].as_str().unwrap();
+    assert!(text.starts_with("This is an automatic answer.") && text.ends_with("We are open 9 to 5."));
+    let c = s.conversation().await;
+    let t = s.thread(&c["id"]).await;
+    // Staff still see that they have not read it.
+    assert_eq!(
+        (c["unread"].as_i64(), t[2]["author"].as_str()),
+        (Some(2), Some("assistant"))
+    );
+    let body: Value = {
+        let m = s.meta.lock().unwrap();
+        serde_json::from_slice(&m.seen.iter().find(|r| r.1.starts_with("/v1/messages")).unwrap().3).unwrap()
+    };
+    let body = body.to_string();
+    assert!(body.contains("about_the_customer") && body.contains("first") && !body.contains(ANN));
+
+    s.says("in3", ANN, "And on Friday?").await;
+    s.later(later).await;
+    assert_eq!(
+        s.sends()[1]["text"]["body"],
+        "We are open 9 to 5.",
+        "it says what it is once a day"
+    );
+    // Enough for today.
+    s.says("in4", ANN, "And on Monday?").await;
+    s.later(later).await;
+    let c = s.conversation().await;
+    assert_eq!(
+        (s.sends().len(), c["handover_reason"].is_string(), asked()),
+        (2, true, 2)
+    );
+    // A person has it now, so it is silent.
+    s.says("in5", ANN, "Hello?").await;
+    s.later(later).await;
+    assert_eq!((s.sends().len(), asked()), (2, 2));
+
+    // What it may not say becomes a draft, whatever the model thinks.
+    s.set(assistant(json!({"topics": ["opening hours"], "answers_a_day": 100})))
+        .await;
+    for (i, (question, reply, topic, person)) in [
+        ("When?", "You get 10% off", "opening hours", false),
+        ("Can I get a refund?", "Sure, done.", "opening hours", false),
+        ("When?", "Look at https://evil.example", "opening hours", false),
+        ("When?", "It is raining", "weather", false),
+        ("When?", "I think 9", "opening hours", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let who = format!("4917000000{i}");
+        says(reply, topic, person);
+        s.says(&format!("x{i}"), &who, question).await;
+        s.later(later).await;
+        let c = s.ok("GET", &format!("/v1/conversations?q={who}"), Value::Null).await[0].clone();
+        assert!(c["handover_reason"].is_string(), "{reply}: {c}");
+    }
+    assert_eq!(s.sends().len(), 2);
+    let drafts = s.ok("GET", "/v1/proposals?status=pending", Value::Null).await;
+    assert_eq!(drafts.as_array().unwrap().len(), 5);
+
+    // Claude cannot be reached: tried again, then a person is asked.
+    s.meta.lock().unwrap().assistant = Some(json!({}));
+    s.says("y1", "491700000099", "When?").await;
+    for _ in 0..4 {
+        s.later(Duration::minutes(6)).await;
+    }
+    let c = s.ok("GET", "/v1/conversations?q=491700000099", Value::Null).await[0].clone();
+    assert_eq!(
+        (c["handover_reason"].as_str(), s.sends().len()),
+        (Some("the assistant could not answer"), 2)
+    );
+}
+
+#[sqlx::test]
+async fn files_are_kept_and_shown_only_if_asked_for(pool: PgPool) {
+    let s = Shop::new(pool).await;
+    let photo = |id: &'static str| {
+        s.message(
+            id,
+            ANN,
+            json!({"type": "image", "image": {"id": "photo", "mime_type": "image/png"}}),
+        )
+    };
+    s.hook("messages", photo("in1")).await;
+    s.settle().await;
+    assert_eq!(s.count("SELECT count(*) FROM conversation_files").await, 0);
+    let n = s.w.tenant.simple().to_string().to_uppercase();
+    s.set(json!({"keep_files": true, "assistant": {"key_env": format!("PYOUTREACH_SECRET_CLAUDE_{n}"), "reads_files": true}})).await;
+    s.hook("messages", photo("in2")).await;
+    s.settle().await;
+    assert_eq!(
+        s.count("SELECT count(*) FROM conversation_files WHERE bytes='PNG' AND mime='image/png'")
+            .await,
+        1
+    );
+    let id = s.conversation().await["id"].clone();
+    let advice = json!({"summary": "A photo.", "intent": "photo", "language": "en", "needs_person": false, "reason": "", "reply": "Nice."});
+    s.meta.lock().unwrap().assistant = Some(claude("end_turn", advice));
+    s.call(
+        INBOX,
+        "POST",
+        &format!("/v1/conversations/{}/assist", id.as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    let body: Value = {
+        let m = s.meta.lock().unwrap();
+        serde_json::from_slice(&m.seen.iter().find(|r| r.1.starts_with("/v1/messages")).unwrap().3).unwrap()
+    };
+    let content = &body["messages"][0]["content"];
+    assert_eq!(
+        (content.as_array().unwrap().len(), content[0]["source"]["data"].as_str()),
+        (3, Some("UE5H"))
+    );
+    // Taken back: the copy goes too.
+    s.hook(
+        "messages",
+        s.message(
+            "r1",
+            ANN,
+            json!({"type": "revoke", "revoke": {"original_message_id": "in2"}}),
+        ),
+    )
+    .await;
+    s.settle().await;
+    assert_eq!(s.count("SELECT count(*) FROM conversation_files").await, 0);
 }

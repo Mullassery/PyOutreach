@@ -133,7 +133,7 @@ function login() {
   main().replaceChildren(...kids(
     h("form", { class: "card login", onsubmit: go },
       h("h1", {}, "Sign in"),
-      h("p", { class: "note" }, "Use a PyOutreach API key with the admin, designer or inbox role. It is kept in this tab only."),
+      h("p", { class: "note" }, "Use a PyOutreach API key with the admin, designer, inbox or helpdesk role. It is kept in this tab only."),
       field("API key", key),
       h("button", { class: "primary" }, "Sign in"))
   ));
@@ -156,7 +156,7 @@ async function route() {
   $("#out").hidden = false;
   if (!S.me) S.me = await api("GET", "/v1/me").catch(() => null);
   if (!S.key) return;
-  const home = S.me && S.me.role === "inbox" ? "inbox" : "journeys";
+  const home = S.me && ["inbox", "helpdesk"].includes(S.me.role) ? "inbox" : "journeys";
   const [page, ...rest] = (location.hash.replace(/^#\/?/, "") || home).split("/");
   for (const a of document.querySelectorAll("#nav a")) {
     const href = a.getAttribute("href");
@@ -176,7 +176,11 @@ async function route() {
   J = null;
   main().className = "";
   try {
-    if (!S.schema) S.schema = await api("GET", "/v1/studio/schema");
+    // People at the help desk see conversations with colleagues, and nothing else.
+    const desk = S.me && S.me.role === "helpdesk";
+    if (!S.schema && !desk) S.schema = await api("GET", "/v1/studio/schema");
+    for (const l of document.querySelectorAll("#nav a")) l.hidden = !!desk && l.getAttribute("href") !== "#/inbox";
+    if (desk && page !== "inbox") return void (location.hash = "#/inbox");
     await (PAGES[page] || PAGES.journeys || emailsPage)(...rest.map(decodeURIComponent));
   } catch (e) {
     main().replaceChildren(...kids(h("div", { class: "card" }, h("h1", {}, "Something went wrong"), h("p", {}, problem(e)))));

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::watch::{Daily, Watch};
 use crate::archive::{self, ArchiveJourney, Running};
 use crate::condition::Condition;
 use crate::graph::{Channel, Purpose};
@@ -39,6 +40,18 @@ pub struct NewCampaign {
     /// This many in 100 get nothing, to measure what the campaign changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holdout_percent: Option<u32>,
+    /// Then to each at the hour they usually react, within a while.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_time: Option<crate::sendtime::BestTime>,
+    /// For customers whose own time zone is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// So many people a day, growing while it goes well. All at once, if left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<Daily>,
+    /// When too many opt-outs stop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Watch>,
 }
 
 impl NewCampaign {
@@ -56,6 +69,9 @@ impl NewCampaign {
         if let Some(t) = &self.topic {
             message["topic"] = json!(t);
         }
+        if let Some(b) = &self.best_time {
+            message["wait"] = json!({"best_time": b, "timezone": self.timezone});
+        }
         let mut nodes = vec![message, json!({"id": "end", "kind": "end"})];
         let mut entry = "message";
         if let Some(c) = &self.segment {
@@ -71,7 +87,13 @@ impl NewCampaign {
     }
 
     async fn check_template(&self, pool: &PgPool, tenant: Uuid) -> Result<()> {
+        super::watch::check(self.daily.as_ref(), self.watch.as_ref()).map_err(Error::Invalid)?;
         let t = crate::templates::get(pool, tenant, &self.template, None).await?;
+        if (self.daily.is_some() || self.watch.is_some()) && !super::accounts::exists(pool, tenant).await? {
+            return Err(Error::Invalid(
+                "'daily' and 'watch' need a WhatsApp number that is connected here".into(),
+            ));
+        }
         if t.content.channel == Channel::Whatsapp
             && t.whatsapp.is_none()
             && super::accounts::exists(pool, tenant).await?
@@ -128,19 +150,25 @@ pub async fn get(pool: &PgPool, tenant: Uuid, id: Uuid) -> Result<Campaign> {
         .ok_or(Error::NotFound("campaign"))
 }
 
+const NOBODY: &str = "no customers are stored here, so everyone is nobody: with PyCustomerHub, choose an audience";
+
 /// What would go wrong, and how many people it may reach at most.
 pub async fn check(j: &Journeys<'_>, c: &NewCampaign) -> Result<Value> {
     c.check_template(j.pool, j.tenant).await?;
     let (issues, warnings) = j.check(&c.graph(j.now)).await?;
+    let mut warnings = warnings;
+    let mut as_of: Option<DateTime<Utc>> = None;
     let people: i64 = match &c.audience_id {
         Some(a) => {
-            sqlx::query_scalar(
-                "SELECT count(*) FROM audience_members WHERE tenant_id=$1 AND audience_id=$2 AND is_member",
+            let (n, changed): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE is_member), max(changed_at) FROM audience_members WHERE tenant_id=$1 AND audience_id=$2",
             )
             .bind(j.tenant)
             .bind(a)
             .fetch_one(j.pool)
-            .await?
+            .await?;
+            as_of = changed;
+            n
         }
         None => {
             sqlx::query_scalar("SELECT count(*) FROM customers WHERE tenant_id=$1 AND NOT archived")
@@ -149,7 +177,11 @@ pub async fn check(j: &Journeys<'_>, c: &NewCampaign) -> Result<Value> {
                 .await?
         }
     };
-    Ok(json!({"issues": issues, "warnings": warnings, "people": people}))
+    if people == 0 && c.everyone {
+        warnings.push(NOBODY.into());
+    }
+    // Who is in an audience is as fresh as the last change that arrived.
+    Ok(json!({"issues": issues, "warnings": warnings, "people": people, "audience_changed_at": as_of}))
 }
 
 /// Creates the campaign and starts its schedule. The same request key again
@@ -203,6 +235,16 @@ pub(crate) async fn create_in(
         ));
     }
     c.check_template(j.pool, j.tenant).await?;
+    if c.everyone {
+        let anyone: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM customers WHERE tenant_id=$1 AND NOT archived)")
+                .bind(j.tenant)
+                .fetch_one(&mut **tx)
+                .await?;
+        if !anyone {
+            return Err(Error::Invalid(NOBODY.into()));
+        }
+    }
     let journey = j
         .create_in(tx, &format!("Campaign: {}", c.name.trim()), &c.graph(j.now))
         .await?;
@@ -227,8 +269,7 @@ pub(crate) async fn create_in(
     Ok(id)
 }
 
-/// Holds what is not sent yet. Held messages expire like any other, a day
-/// after they were due.
+/// Holds what is not sent yet, for as long as it takes. See `gate::check`.
 pub async fn pause(
     pool: &PgPool,
     tenant: Uuid,
@@ -239,7 +280,8 @@ pub async fn pause(
 ) -> Result<Campaign> {
     let mut tx = pool.begin().await?;
     let changed = sqlx::query(
-        "UPDATE campaigns SET paused_at=CASE WHEN $3 THEN COALESCE(paused_at, $4) END, pause_reason=CASE WHEN $3 THEN 'paused by ' || $5 END
+        "UPDATE campaigns SET paused_at=CASE WHEN $3 THEN COALESCE(paused_at, $4) END, pause_reason=CASE WHEN $3 THEN 'paused by ' || $5 END,
+            judged_from=CASE WHEN $3 THEN judged_from ELSE $4 END
          WHERE tenant_id=$1 AND id=$2 AND cancelled_at IS NULL",
     )
     .bind(tenant)
@@ -253,10 +295,45 @@ pub async fn pause(
         get(pool, tenant, id).await?;
         return Err(Error::Conflict("this campaign was cancelled".into()));
     }
+    if !paused {
+        // Whoever lets it go on has seen why it stopped.
+        sqlx::query("DELETE FROM campaign_groups WHERE campaign_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let action = if paused { "campaign.pause" } else { "campaign.resume" };
     audit(&mut tx, now, tenant, actor, action, &id.to_string(), json!({})).await?;
     tx.commit().await?;
     get(pool, tenant, id).await
+}
+
+/// It does harm. A person can let it go on.
+pub(crate) async fn stop(pool: &PgPool, tenant: Uuid, id: Uuid, reason: &str, now: DateTime<Utc>) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let done = sqlx::query(
+        "UPDATE campaigns SET paused_at=$2, pause_reason=$3 WHERE id=$1 AND paused_at IS NULL AND cancelled_at IS NULL",
+    )
+    .bind(id)
+    .bind(now)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() > 0 {
+        let detail = json!({"reason": reason});
+        audit(
+            &mut tx,
+            now,
+            tenant,
+            "system",
+            "campaign.pause",
+            &id.to_string(),
+            detail,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The number is in trouble at Meta: sending on would make it worse.
@@ -299,6 +376,17 @@ pub async fn cancel(pool: &PgPool, tenant: Uuid, id: Uuid, actor: &str, now: Dat
         .bind(now)
         .execute(&mut *tx)
         .await?;
+    // A run is over once its message is queued, so archiving the journey
+    // stops only those who are still waiting for one.
+    sqlx::query(
+        "UPDATE outbox_messages o SET status='cancelled', finished_at=$2, lease_token=NULL, lease_until=NULL,
+            detail='{\"reason\":\"campaign_cancelled\"}' FROM executions e
+         WHERE e.id=o.execution_id AND e.journey_id=$1 AND o.status='queued'",
+    )
+    .bind(c.journey_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     audit(
         &mut tx,
         now,
@@ -330,8 +418,10 @@ pub struct Results {
     pub read: i64,
     /// People who pressed a button.
     pub clicked: i64,
-    /// People who wrote back.
+    /// People who wrote back within a day, or answered the message itself.
     pub replied: i64,
+    /// People who wanted no more marketing after it.
+    pub unsubscribed: i64,
     pub failed: i64,
     /// Held back by consent, limits or an opt-out.
     pub suppressed: i64,
@@ -345,15 +435,18 @@ pub async fn results(pool: &PgPool, tenant: Uuid, journey: Uuid) -> Result<Resul
     Ok(sqlx::query_as(
         "WITH m AS (SELECT a.id, a.status, a.customer_id, c.delivered_at, c.read_at FROM all_messages a
                 LEFT JOIN conversation_messages c ON c.outbox_message_id=a.id WHERE a.tenant_id=$1 AND a.journey_id=$2),
-            said AS (SELECT event_type, count(DISTINCT customer_id) n FROM event_inbox WHERE tenant_id=$1
-                AND ((event_type='whatsapp.clicked' AND data->>'journey_id'=$2::text)
-                    OR (event_type='whatsapp.received' AND data#>>'{in_reply_to,journey_id}'=$2::text)) GROUP BY event_type),
-            why AS (SELECT COALESCE(o.detail->>'error', o.detail->>'reason') reason, count(*) n FROM m JOIN outbox_messages o ON o.id=m.id
-                WHERE m.status NOT IN ('sent','sending') AND o.detail->>'reason' IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 10)
+            said AS (SELECT event_name, count(DISTINCT customer_id) n FROM analytics_events WHERE tenant_id=$1 AND journey_id=$2
+                AND origin='pyoutreach' AND event_name IN ('message.clicked','message.replied','message.unsubscribed') GROUP BY 1),
+            -- The archive keeps the reason, without what Meta said.
+            why AS (SELECT COALESCE(o.detail->>'error', o.detail->>'reason', a.reason) reason, count(*) n FROM m
+                LEFT JOIN outbox_messages o ON o.id=m.id LEFT JOIN archived_messages a ON a.id=m.id
+                WHERE m.status NOT IN ('sent','sending') AND COALESCE(o.detail->>'reason', a.reason) IS NOT NULL
+                GROUP BY 1 ORDER BY 2 DESC LIMIT 10)
          SELECT count(*) messages, count(*) FILTER (WHERE status IN ('queued','sending')) waiting,
             count(*) FILTER (WHERE status='sent') sent, count(delivered_at) delivered, count(read_at) \"read\",
-            COALESCE((SELECT n FROM said WHERE event_type='whatsapp.clicked'), 0) clicked,
-            COALESCE((SELECT n FROM said WHERE event_type='whatsapp.received'), 0) replied,
+            COALESCE((SELECT n FROM said WHERE event_name='message.clicked'), 0) clicked,
+            COALESCE((SELECT n FROM said WHERE event_name='message.replied'), 0) replied,
+            COALESCE((SELECT n FROM said WHERE event_name='message.unsubscribed'), 0) unsubscribed,
             count(*) FILTER (WHERE status='failed') failed, count(*) FILTER (WHERE status='suppressed') suppressed,
             count(*) FILTER (WHERE status IN ('expired','unknown','cancelled')) other,
             COALESCE((SELECT jsonb_agg(jsonb_build_object('reason', reason, 'messages', n)) FROM why), '[]') reasons FROM m",
@@ -379,6 +472,10 @@ mod tests {
         assert!(Graph::parse_and_validate(&c.graph(Utc::now())).is_err());
         c.everyone = true;
         c.segment = None;
-        Graph::parse_and_validate(&c.graph(Utc::now())).unwrap();
+        c.best_time = Some(serde_json::from_value(json!({"within_hours": 48, "goal": "reply"})).unwrap());
+        c.timezone = Some("Asia/Kolkata".into());
+        let g = c.graph(Utc::now());
+        assert_eq!(g["nodes"][0]["wait"]["best_time"]["goal"], "reply");
+        Graph::parse_and_validate(&g).unwrap();
     }
 }

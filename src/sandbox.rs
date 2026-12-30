@@ -131,6 +131,7 @@ pub async fn remove(pool: &PgPool, tenant: Uuid, id: Uuid, actor: &str) -> Resul
         "campaigns",
         "agent_proposals",
         "conversations",
+        "engagement_feed",
         "journeys",
         "event_inbox",
         "audience_members",

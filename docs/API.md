@@ -8,10 +8,23 @@ Send `Authorization: Bearer <key>`. Keys have at least 16 characters. Each key b
 | `ingest` | Send events, audience changes, products and customers' topic choices |
 | `designer` | Read everything, and build emails in the Email Studio. Brands, approving and publishing stay with admins |
 | `read_only` | Only `GET` |
-| `inbox` | Read everything, answer and assign conversations, and decide on agents' drafted replies |
-| `ai_agent` | Only `POST /v1/mcp` and `GET /v1/me` |
+| `inbox` | Read everything, answer and assign customers' conversations, and decide on agents' drafted replies |
+| `helpdesk` | Read and answer colleagues' conversations on Slack and Teams, and nothing about customers |
+| `ai_agent` | Only `POST /v1/mcp`, `POST /v1/a2a` and `GET /v1/me` |
+
+Instead of a role, a key can have `"permissions"`. None includes another, except that `engagement.admin` may do everything:
+
+| Permission | May |
+|---|---|
+| `engagement.read` | Read everything, also through `/v1/mcp`. It cannot start, send or change anything |
+| `engagement.execute` | Write to people: campaigns, conversations, runs, resending, events and `POST /v1/journeys/:id/trigger`, and propose through `/v1/mcp`. It cannot change consent, preferences, suppressions or settings, nor approve an agent's proposal |
+| `engagement.admin` | Everything, like the role `admin` |
+
+Every message is still checked against consent, opt-outs, quiet hours and limits, whatever the key may do.
 
 `GET /v1/me` says who a key is. Errors are `{"error": "..."}`. Times are RFC 3339.
+
+**In the shared format.** Every route below that takes an API key is also under `/api/v1/engagement/`, without the `/v1`: `/api/v1/engagement/campaigns` is `/v1/campaigns`, and `/api/v1/engagement/messages` is `/v1/message-outcomes`. Answers are `{"success", "data", "meta": {"request_id", "tenant_id", "api_version"}, "error": {"code", "message", "details"}}`, as in all four products ([contracts](../schemas/shared/README.md)). There, a POST with an `Idempotency-Key` runs once in a day and gives the first answer again, and a key may ask `PYOUTREACH_RATE_LIMIT_PER_MINUTE` times a minute (1200; 0 is no limit).
 
 To work inside a sandbox, add `X-Sandbox: <id>` or `?sandbox=<id>` to any call.
 
@@ -81,17 +94,17 @@ Any step can have a `wait`, which passes before it runs. A `delay` step is a wai
 
 `unit` is `minutes`, `hours`, `days`, `weeks` or `months`; `seconds` also works. `at` and `weekdays` are in the customer's time zone, from `timezone` in their profile, then the wait's `timezone`, then UTC. `until` names a time in `event.`, `customer.` or `vars.`; when it is empty or not a time, the step goes on at once and its history says why. A wait is at most 400 days.
 
-#### Sending when each customer reads
+#### Sending when each customer reacts
 
 ```json
 {"amount": 2, "unit": "days", "best_time": {"within_hours": 24, "avoid_hours": [22, 23, 0, 1, 2, 3, 4, 5, 6], "days": "weekdays"}}
 ```
 
-With `best_time`, the wait works out its planned time as usual, then moves it to the hour, up to `within_hours` (1 to 168, default 24) later, at which this customer has opened and clicked our messages most, in their time zone. A click counts twice an open. Their own history (180 days) is blended with everyone's: everyone's pattern counts as 8 engagements, so one open does not decide, and someone with no history gets everyone's best hour. With no history at all, the planned time stays. Opens and clicks within two minutes of sending, or marked by the provider as machine opens (`machine_open` or `is_machine_open` true in the event), are left out, as mail scanners. `avoid_hours` are never picked, and `weekdays` still apply.
+With `best_time`, the wait works out its planned time as usual, then moves it to the hour, up to `within_hours` (1 to 168, default 24) later, at which this customer has opened, clicked and answered our messages most, in their time zone. A click or an answer counts twice an open. `goal` says what the message is for: with `read`, `click` or `reply`, that counts four times and the rest once (`any` is the default). What happened on another channel than the step's counts half. Their own history (180 days) is blended with everyone's: everyone's pattern counts as 8 engagements, so one open does not decide, and someone with no history gets everyone's best hour. With no history at all, the planned time stays. Opens and clicks of email within two minutes of sending, or marked by the provider as machine opens (`machine_open` or `is_machine_open` true in the event), are left out, as mail scanners. `avoid_hours` are never picked, nor quiet hours for marketing, and `weekdays` still apply. A WhatsApp message in free text goes at least ten minutes before the 24 hours after the customer's last message end. Campaigns take `best_time` and `timezone` too.
 
 Weekdays (Monday to Friday) and weekends (Saturday and Sunday, where the customer is) are learned apart: someone who reads at 8 on weekdays may read at 11 on Sundays, and each candidate hour is judged by its own kind of day. While a kind of day has little data, it leans on the every-day pattern, and the customer's engagements on the other kind count half. `days` is `any` (the default), `weekdays` or `weekends`: only those days are picked. If none falls within `within_hours`, the first allowed day after it is used, at its best hour, so a Monday plan with `"days": "weekends"` goes out that Saturday. It cannot be combined with `at`, and is for the wait before a step or a `delay`, not for `within` or a digest's window. The step's history shows the planned and chosen times and what they came from. Customers who restricted analytics or profiling get everyone's pattern.
 
-`GET /v1/customers/:id/best-time` shows the hours learned for one customer (`own`, `everyone`, `shares` over all days, and the same under `weekday` and `weekend`), and when a best-time wait starting now would send. Takes `timezone`, `within_hours` and `days`.
+`GET /v1/customers/:id/best-time` shows the hours learned for one customer (`own`, `everyone`, `shares` over all days, and the same under `weekday` and `weekend`), and when a best-time wait starting now would send. Takes `timezone`, `within_hours`, `days`, `goal` and `channel`.
 
 #### Going on once a message got somewhere
 
@@ -219,9 +232,16 @@ Templates are Liquid with `profile`, `event`, `vars` and `customer_id`. A value 
 
 | | |
 |---|---|
-| `GET`, `PUT`, `DELETE /v1/channels/whatsapp` | The number: `{"phone_number_id", "waba_id", "token_env", "app_secret_env", "verify_token_env", ...}`. `GET` also gives `problems`, `webhook_path` and `events` |
+| `GET`, `PUT`, `DELETE /v1/channels/whatsapp` | The number: `{"phone_number_id", "waba_id", "token_env", "app_secret_env", "verify_token_env", ...}`. `GET` also gives `problems`, `webhook_path` and `events`. The three `_env` names are left out for a number connected on a page |
+| `GET`, `POST /v1/channels/whatsapp/numbers`, `DELETE /:number`, `POST /:number/main` | More numbers, and which is the main one |
+| `POST /v1/channels/whatsapp/signup` | `{"another", "phone_app", "hours", "settings"}`. A link on which a business connects its own number |
+| `POST /v1/channels/whatsapp/import` | Fetches past conversations of a number that is also in the phone app |
+| `GET`, `PUT /v1/channels/whatsapp/profile` | What people see about the business: `about`, `address`, `description`, `email`, `websites`, `vertical` |
 | `POST /v1/channels/whatsapp/check` | Asks Meta whether it works |
 | `GET /v1/channels/whatsapp/templates`, `POST .../sync` | Meta's templates, with the `slots` that need a value |
+| `POST /v1/channels/whatsapp/templates` | Writes a new one and sends it to Meta: `{"name", "language", "category", "header", "body", "examples", "footer", "buttons", "code_minutes"}` |
+| `POST .../templates/sample` | The file as the body: an example for a header. Returns what to put in `header` |
+| `PUT .../templates/:name/:language`, `DELETE .../:name`, `/:name/:language` | Changes or deletes it at Meta |
 | `PUT /v1/channels/whatsapp/templates/:key` | `{"name", "language", "header", "body": {"1": "{{ ... }}"}, "buttons": {"0": "..."}}`. Saves a template version that journeys can use |
 | `POST /v1/channels/whatsapp/templates/preview` | `{"template", "profile", "event", "vars"}` |
 | `GET /v1/channels/whatsapp/events`, `POST .../retry` | What Meta reported (`status`, `limit`), without contents; retry the dead ones |
@@ -232,12 +252,16 @@ Templates are Liquid with `profile`, `event`, `vars` and `customer_id`. A value 
 
 | | |
 |---|---|
-| `GET /v1/conversations` | `status`, `assigned_to` (or `none`), `customer_id`, `q`, `unread`, `handover`, `before`, `limit` |
-| `GET`, `PATCH /v1/conversations/:id` | `{"status": "open", "pending" or "closed", "assigned_to", "customer_id"}`; `null` clears |
+| `GET /v1/conversations` | `status`, `assigned_to` (or `none`), `customer_id`, `q`, `unread`, `handover`, `number`, `channel`, `party` (`customer` or `employee`), `before`, `limit` |
+| `GET /v1/conversations/live` | A stream (server-sent events) that says which conversation changed |
+| `GET`, `PATCH /v1/conversations/:id` | `{"status": "open", "pending" or "closed", "assigned_to", "customer_id", "pinned", "muted"}`; `null` clears |
 | `GET /v1/conversations/:id/messages` | Newest first. `before` is a message id |
-| `POST /v1/conversations/:id/messages` | `{"content", "reply_to"}`, with an `Idempotency-Key`. 202: it is queued. 409 if the rules do not allow it |
+| `POST /v1/conversations/:id/messages` | `{"content", "reply_to", "send_at"}`, with an `Idempotency-Key`. 202: it is queued. 409 if the rules do not allow it. `send_at` is up to 30 days ahead |
+| `DELETE /v1/conversations/:id/messages/:message` | Cancels one that has not gone yet |
 | `GET /v1/conversations/:id/messages/:message/file` | The file in a message |
 | `POST /v1/conversations/:id/notes`, `/read`, `/assist` | `{"body"}` for the team only; mark as read; ask the assistant for a draft |
+| `POST /v1/conversations/:id/handover` | `{"reason", "to": "inbox" or "sales"}`. Marks it as waiting for a person. With `sales`, the CRM is told too and makes a follow-up task of it. `reason` is in your words, not the customer's |
+| `GET /v1/quick-replies`, `PUT`, `DELETE /:name` | `{"content"}`, as below |
 
 `content` is one of:
 
@@ -247,14 +271,24 @@ Templates are Liquid with `profile`, `event`, `vars` and `customer_id`. A value 
 {"type": "media", "media": "image", "media_id": "...", "caption": "..."}
 {"type": "buttons", "body": "Black or red?", "buttons": [{"id": "b", "title": "Black"}]}
 {"type": "list", "body": "Which one?", "button": "Choose", "rows": [{"id": "1", "title": "Green tea"}]}
+{"type": "link", "body": "Your invoice", "button": "Open", "url": "https://..."}
+{"type": "location", "latitude": 52.5, "longitude": 13.4, "name": "Our shop"}
+{"type": "ask_location", "body": "Where shall we deliver?"}
+{"type": "contacts", "contacts": [{"name": "Ann Lee", "phone": "+4917012345"}]}
 {"type": "reaction", "message_id": "...", "emoji": "👍"}
 ```
+
+Buttons, lists and links also take a `header` and a `footer`. A text of more than 4096 characters goes out as several messages. On other channels, buttons and lists become plain text where the channel has none.
+
+### What became of messages
+
+`GET /v1/message-outcomes?after=<cursor>&limit=500` gives other products what was sent, delivered, read, clicked, answered, failed or opted out of, on every channel, and requests for sales: `{"items", "cursor", "more"}`, oldest first, each an [`engagement.event.v1`](../schemas/shared/engagement.event.v1.json). It never says what was written. Left out are people whose data may not be passed on, erased people, and people not recognised yet, whose events come once they are. An event can come twice with the same `event_id`. A reader that stays away for more than 90 days misses what was in between.
 
 ### Campaigns
 
 | | |
 |---|---|
-| `GET`, `POST /v1/campaigns` | `{"name", "template", "audience_id" or "everyone": true, "segment", "start", "purpose", "topic", "holdout_percent"}`, with an `Idempotency-Key`. `segment` is a condition on the profile |
+| `GET`, `POST /v1/campaigns` | `{"name", "template", "audience_id" or "everyone": true, "segment", "start", "purpose", "topic", "holdout_percent", "best_time", "timezone", "daily", "watch"}`, with an `Idempotency-Key`. `segment` is a condition on the profile. [The last four](WHATSAPP.md#campaigns) |
 | `POST /v1/campaigns/check` | The same body. Says what is wrong and how many people it is for, and sends nothing |
 | `GET /v1/campaigns/:id` | With `results`: sent, delivered, read, clicked, replied, failed, and why |
 | `POST /v1/campaigns/:id/pause`, `/resume`, `/cancel` | |
@@ -264,8 +298,21 @@ Templates are Liquid with `profile`, `event`, `vars` and `customer_id`. A value 
 | | |
 |---|---|
 | `POST /v1/mcp` | A Model Context Protocol server (JSON-RPC, no sessions). See [the tools](WHATSAPP.md#ai-agents) |
+| `POST /v1/a2a` | The same for agents that speak Agent2Agent |
 | `GET /v1/proposals` | `status`, `conversation_id` |
 | `POST /v1/proposals/:id/approve`, `/reject` | To change a reply first, approve with `{"reply": {"content"}}`. Campaigns need an admin |
+
+### Other channels and your own agents
+
+Web chat, Instagram, TikTok, Slack, Teams, employees, agents, their tasks, and what was used: [CONNECT.md](CONNECT.md#the-api).
+
+### After an outage
+
+| | |
+|---|---|
+| `GET /v1/backlog` | What still waits and why, and what gave up |
+| `POST /v1/executions/retry` | `{"journey_id"}`. Starts failed runs again from the step where they stopped |
+| `POST /v1/messages/resend` | `{"message_ids"}` or `{"journey_id"}`, `"statuses"`. For `unknown` ones also `"may_arrive_twice": true` |
 
 ## The Studio
 

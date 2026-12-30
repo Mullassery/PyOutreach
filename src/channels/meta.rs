@@ -13,9 +13,11 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::accounts::Account;
+use super::signup::Platform;
 use super::wa_templates::MetaTemplate;
 use super::{
-    Accepted, Contact, Failure, Filled, Header, Item, Media, MediaKind, Outgoing, Param, Parcel, Provider, Standing,
+    Accepted, Card, Contact, Failure, Filled, Header, Import, Item, Media, MediaKind, Outgoing, Param, Parcel,
+    Provider, Standing, Top,
 };
 use crate::outbox::SendError;
 
@@ -23,6 +25,9 @@ const API: &str = "https://graph.facebook.com";
 pub const VERSION: &str = "v25.0";
 /// Where Meta serves files from. The token goes nowhere else.
 const FILE_HOSTS: [&str; 4] = ["facebook.com", "fbsbx.com", "fbcdn.net", "whatsapp.net"];
+
+/// What can be changed about the business.
+pub const PROFILE: [&str; 6] = ["about", "address", "description", "email", "websites", "vertical"];
 
 #[derive(Clone)]
 pub struct MetaCloudProvider {
@@ -170,7 +175,10 @@ fn payload(p: &Parcel) -> Value {
     if let Some(about) = p.about.filter(|_| !reaction) {
         m["context"] = json!({"message_id": about});
     }
-    let footer = |v: &mut Value, f: &Option<String>| {
+    let around = |v: &mut Value, h: &Option<Top>, f: &Option<String>| {
+        if let Some(h) = h {
+            v["header"] = top(h);
+        }
         if let Some(f) = f {
             v["footer"] = json!({"text": f});
         }
@@ -204,6 +212,7 @@ fn payload(p: &Parcel) -> Value {
         Outgoing::Buttons {
             body,
             buttons,
+            header: h,
             footer: f,
         } => {
             let buttons: Vec<Value> = buttons
@@ -211,25 +220,89 @@ fn payload(p: &Parcel) -> Value {
                 .map(|b| json!({"type": "reply", "reply": {"id": b.id, "title": b.title}}))
                 .collect();
             let mut v = json!({"type": "button", "body": {"text": body}, "action": {"buttons": buttons}});
-            footer(&mut v, f);
+            around(&mut v, h, f);
             ("interactive", v)
         }
         Outgoing::List {
             body,
             button,
             rows,
+            header: h,
             footer: f,
         } => {
             let mut v = json!({"type": "list", "body": {"text": body},
                 "action": {"button": button, "sections": [{"rows": rows}]}});
-            footer(&mut v, f);
+            around(&mut v, h, f);
             ("interactive", v)
         }
+        Outgoing::Link {
+            body,
+            button,
+            url,
+            header: h,
+            footer: f,
+        } => {
+            let mut v = json!({"type": "cta_url", "body": {"text": body},
+                "action": {"name": "cta_url", "parameters": {"display_text": button, "url": url}}});
+            around(&mut v, h, f);
+            ("interactive", v)
+        }
+        Outgoing::AskLocation { body } => (
+            "interactive",
+            json!({"type": "location_request_message", "body": {"text": body}, "action": {"name": "send_location"}}),
+        ),
+        Outgoing::Location {
+            latitude,
+            longitude,
+            name,
+            address,
+        } => {
+            let mut v = json!({"latitude": latitude, "longitude": longitude});
+            for (k, given) in [("name", name), ("address", address)] {
+                if let Some(given) = given {
+                    v[k] = json!(given);
+                }
+            }
+            ("location", v)
+        }
+        Outgoing::Contacts { contacts } => ("contacts", contacts.iter().map(card).collect()),
         Outgoing::Reaction { emoji, .. } => ("reaction", json!({"message_id": p.about, "emoji": emoji})),
     };
     m["type"] = json!(kind);
     m[kind] = content;
     m
+}
+
+fn top(h: &Top) -> Value {
+    match (&h.text, h.media) {
+        (Some(t), _) => json!({"type": "text", "text": t}),
+        (None, Some(kind)) => {
+            let kind = kind.as_str();
+            let file = match &h.media_id {
+                Some(id) => json!({"id": id}),
+                None => json!({"link": h.link}),
+            };
+            json!({"type": kind, kind: file})
+        }
+        (None, None) => Value::Null,
+    }
+}
+
+fn card(c: &Card) -> Value {
+    // Meta wants a first or last name besides the whole.
+    let first = c.name.split_whitespace().next().unwrap_or(&c.name);
+    let mut v = json!({"name": {"formatted_name": c.name, "first_name": first}});
+    if let Some(p) = &c.phone {
+        let digits: String = p.chars().filter(char::is_ascii_digit).collect();
+        v["phones"] = json!([{"phone": p, "type": "WORK", "wa_id": digits}]);
+    }
+    if let Some(e) = &c.email {
+        v["emails"] = json!([{"email": e, "type": "WORK"}]);
+    }
+    if let Some(o) = &c.company {
+        v["org"] = json!({"company": o});
+    }
+    v
 }
 
 fn template(t: &Filled) -> Value {
@@ -395,8 +468,133 @@ impl Provider for MetaCloudProvider {
         Ok(out)
     }
 
+    async fn save_template(&self, account: &Account, id: Option<&str>, template: &Value) -> Result<Value, Failure> {
+        let url = match id {
+            Some(id) => self.url(id),
+            None => self.url(&format!("{}/message_templates", account.waba_id)),
+        };
+        self.call(account, self.http.post(url).json(template)).await
+    }
+
+    async fn delete_template(&self, account: &Account, name: &str, id: Option<&str>) -> Result<(), Failure> {
+        let mut query = vec![("name", name)];
+        query.extend(id.map(|id| ("hsm_id", id)));
+        let url = self.url(&format!("{}/message_templates", account.waba_id));
+        self.call(account, self.http.delete(url).query(&query))
+            .await
+            .map(|_| ())
+    }
+
+    async fn sample(&self, account: &Account, media: Media, filename: &str) -> Result<String, Failure> {
+        let rejected = |e: &str| Failure::from(SendError::Rejected(e.into()));
+        let app = account
+            .app_id()
+            .ok_or_else(|| rejected("sample files need the app's id: set app_id in the WhatsApp settings"))?;
+        let about = [
+            ("file_name", filename.to_string()),
+            ("file_length", media.bytes.len().to_string()),
+            ("file_type", media.mime.clone()),
+        ];
+        let begun = self
+            .call(
+                account,
+                self.http.post(self.url(&format!("{app}/uploads"))).query(&about),
+            )
+            .await?;
+        let session = begun["id"]
+            .as_str()
+            .filter(|s| s.starts_with("upload:") && !s.contains(['/', '\\']) && !s.contains(".."))
+            .ok_or_else(|| rejected("Meta did not begin the upload"))?;
+        let sent = self
+            .http
+            .post(self.url(session))
+            .timeout(std::time::Duration::from_secs(120))
+            .header("file_offset", "0")
+            .body(media.bytes);
+        let done = self.call(account, sent).await?;
+        done["h"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| rejected("Meta's answer does not name the file"))
+    }
+
+    async fn profile(&self, account: &Account) -> Result<Value, Failure> {
+        let url = self.url(&format!("{}/whatsapp_business_profile", account.phone_number_id));
+        let fields = [("fields", format!("{},profile_picture_url", PROFILE.join(",")))];
+        let answer = self.call(account, self.http.get(url).query(&fields)).await?;
+        let mut out = Map::new();
+        for k in PROFILE.iter().chain(&["profile_picture_url"]) {
+            let v = &answer["data"][0][*k];
+            if !v.is_null() {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+        Ok(Value::Object(out))
+    }
+
+    async fn set_profile(&self, account: &Account, profile: &Value) -> Result<(), Failure> {
+        let url = self.url(&format!("{}/whatsapp_business_profile", account.phone_number_id));
+        let mut body = profile.clone();
+        body["messaging_product"] = json!("whatsapp");
+        self.call(account, self.http.post(url).json(&body)).await.map(|_| ())
+    }
+
+    fn version(&self) -> String {
+        self.version.clone()
+    }
+
+    async fn trade(&self, app: &Platform, code: &str) -> Result<String, Failure> {
+        let form = [
+            ("client_id", app.app_id.as_str()),
+            ("client_secret", app.app_secret.as_str()),
+            ("code", code),
+        ];
+        // In the body, where no log of addresses has it.
+        let r = self.http.post(self.url("oauth/access_token")).form(&form);
+        let answer = r.send().await.map_err(unanswered)?;
+        let status = answer.status().as_u16();
+        let body: Value = serde_json::from_slice(&answer.bytes().await.map_err(unanswered)?).unwrap_or(Value::Null);
+        match body["access_token"].as_str() {
+            Some(t) if (200..300).contains(&status) => Ok(t.into()),
+            _ if (200..300).contains(&status) => Err(SendError::Rejected("Meta gave no token".into()).into()),
+            _ => Err(classify(status, &body, &app.app_secret)),
+        }
+    }
+
+    async fn numbers(&self, account: &Account) -> Result<Vec<String>, Failure> {
+        let url = self.url(&format!("{}/phone_numbers", account.waba_id));
+        let r = self.http.get(url).query(&[("fields", "id"), ("limit", "100")]);
+        let v = self.call(account, r).await?;
+        let all = v["data"].as_array().cloned().unwrap_or_default();
+        Ok(all.iter().filter_map(|n| n["id"].as_str().map(String::from)).collect())
+    }
+
+    async fn join(&self, account: &Account, callback: &str, verify: &str, pin: Option<&str>) -> Result<(), Failure> {
+        let url = self.url(&format!("{}/subscribed_apps", account.waba_id));
+        let body = json!({"override_callback_uri": callback, "verify_token": verify});
+        self.call(account, self.http.post(url).json(&body)).await?;
+        if let Some(pin) = pin {
+            let url = self.url(&format!("{}/register", account.phone_number_id));
+            let body = json!({"messaging_product": "whatsapp", "pin": pin});
+            self.call(account, self.http.post(url).json(&body)).await?;
+        }
+        Ok(())
+    }
+
+    async fn leave(&self, account: &Account, number: bool, reports: bool) -> Result<(), Failure> {
+        if number {
+            let url = self.url(&format!("{}/deregister", account.phone_number_id));
+            self.call(account, self.http.post(url)).await?;
+        }
+        if !reports {
+            return Ok(());
+        }
+        let url = self.url(&format!("{}/subscribed_apps", account.waba_id));
+        self.call(account, self.http.delete(url)).await.map(|_| ())
+    }
+
     async fn check(&self, account: &Account) -> Result<Standing, Failure> {
-        let fields = "display_phone_number,verified_name,quality_rating,messaging_limit_tier";
+        let fields = "display_phone_number,verified_name,quality_rating,whatsapp_business_manager_messaging_limit";
         let r = self
             .http
             .get(self.url(&account.phone_number_id))
@@ -407,7 +605,7 @@ impl Provider for MetaCloudProvider {
             display_phone: text("display_phone_number"),
             verified_name: text("verified_name"),
             quality: text("quality_rating"),
-            daily_limit: daily_limit(&v["messaging_limit_tier"]),
+            daily_limit: daily_limit(&v["whatsapp_business_manager_messaging_limit"]),
         })
     }
 
@@ -423,7 +621,17 @@ impl Provider for MetaCloudProvider {
         Ok(given.is_some_and(|g| mac.verify_slice(&g).is_ok()))
     }
 
-    fn read(&self, account: &Account, body: &[u8]) -> Result<Vec<Item>, String> {
+    async fn import(&self, account: &Account, what: Import) -> Result<(), Failure> {
+        let kind = match what {
+            Import::Contacts => "smb_app_state_sync",
+            Import::Messages => "history",
+        };
+        let url = self.url(&format!("{}/smb_app_data", account.phone_number_id));
+        let body = json!({"messaging_product": "whatsapp", "sync_type": kind});
+        self.call(account, self.http.post(url).json(&body)).await.map(|_| ())
+    }
+
+    fn read(&self, accounts: &[Account], body: &[u8]) -> Result<Vec<Item>, String> {
         let v: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON")?;
         if v["object"] != "whatsapp_business_account" {
             return Err("this is not a WhatsApp webhook".into());
@@ -432,16 +640,27 @@ impl Provider for MetaCloudProvider {
         let mut out = vec![];
         for entry in list(&v["entry"]) {
             // One app may serve several businesses; only this tenant's count.
-            if entry["id"] != account.waba_id.as_str() {
+            if !accounts.iter().any(|a| entry["id"] == a.waba_id.as_str()) {
                 continue;
             }
             for change in list(&entry["changes"]) {
                 let value = &change["value"];
                 let field = change["field"].as_str().unwrap_or_default();
-                if field == "messages" {
-                    if value["metadata"]["phone_number_id"] == account.phone_number_id.as_str() {
-                        out.extend(messages(value));
+                if ["messages", "smb_message_echoes", "history", "smb_app_state_sync"].contains(&field) {
+                    let number = accounts
+                        .iter()
+                        .find(|a| value["metadata"]["phone_number_id"] == a.phone_number_id.as_str());
+                    let Some(number) = number else { continue };
+                    let mut found = match field {
+                        "messages" => messages(value),
+                        "smb_message_echoes" => echoes(value),
+                        "history" => history(value),
+                        _ => vec![app_contacts(value)],
+                    };
+                    for i in &mut found {
+                        i.payload["number"] = json!(number.phone_number_id);
                     }
+                    out.extend(found);
                     continue;
                 }
                 let kind = match field {
@@ -461,6 +680,47 @@ impl Provider for MetaCloudProvider {
             }
         }
         Ok(out)
+    }
+}
+
+fn digest_of(v: &Value) -> String {
+    hex::encode(&Sha256::digest(v.to_string())[..16])
+}
+
+/// What the business wrote in the phone app.
+fn echoes(value: &Value) -> Vec<Item> {
+    let all = value["message_echoes"].as_array().into_iter().flatten();
+    all.filter_map(|m| {
+        Some(Item {
+            kind: "echo",
+            key: format!("message:{}", m["id"].as_str()?),
+            payload: json!({"message": m}),
+        })
+    })
+    .collect()
+}
+
+/// Earlier conversations, one item for each part of one.
+fn history(value: &Value) -> Vec<Item> {
+    let mut out = vec![];
+    for part in value["history"].as_array().into_iter().flatten() {
+        for t in part["threads"].as_array().into_iter().flatten() {
+            out.push(Item {
+                kind: "history",
+                key: format!("history:{}", digest_of(t)),
+                payload: json!({"thread": t}),
+            });
+        }
+    }
+    out
+}
+
+fn app_contacts(value: &Value) -> Item {
+    let all = &value["state_sync"];
+    Item {
+        kind: "contacts",
+        key: format!("contacts:{}", digest_of(all)),
+        payload: json!({"contacts": all}),
     }
 }
 

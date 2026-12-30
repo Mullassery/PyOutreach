@@ -44,7 +44,11 @@ finished journeys            quarantine             webhook steps   restrictions
 | The Studio is plain JavaScript embedded in the binary | Nothing to build or host separately, and it can only do what the API allows its key |
 | A WhatsApp campaign is a journey | One engine decides who gets what and that each gets it once. A campaign only adds pausing and its own results |
 | Replies have their own queue | A person's answer has no journey run, and must not wait behind a campaign. The same lease and "never send twice by guessing" rules apply |
-| Agents propose, people approve | A language model can be talked into things. It has no tool that sends, so there is nothing to talk it into |
+| Agents propose, people approve | A language model can be talked into things. It has no tool that sends, so there is nothing to talk it into. Answering without a person is off by default, and fixed rules decide which answers may go |
+| Every channel and every agent platform sits behind one small interface | Rules, inbox, retries and limits are written once. What is particular to Slack or to A2A stays in its adapter (`src/connect`) |
+| Customers, colleagues and agents are different kinds of identity | A colleague asking about a data sync must not become a customer who gets marketing |
+| Others read what became of messages; nothing reads our tables | `GET /v1/message-outcomes` has a stable order and ids, so a reader can stop and carry on |
+| The versioned API wraps the existing one | One set of rules for both, and nothing that used `/v1` breaks |
 | Webhook items are stored, then processed | Meta sends many at once and gives up on a slow answer. A stored item can be retried and looked at |
 | Canvas positions live in the draft as `layout` | One document to save and version; the runner ignores it |
 | Best send time blends a customer's hours with everyone's | Most customers have a handful of opens. Their own pattern takes over as it grows |
@@ -61,4 +65,4 @@ Dittofeed, Adobe Journey Optimizer, Braze Canvas, Iterable, Customer.io, Laudspe
 
 ## Code
 
-`src/lib.rs` describes each module. `migrations/` holds the schema. `tests/runtime.rs` covers the engine, `tests/features.rs` data safety, audiences, sandboxes, templates and delivery, `tests/privacy.rs` consent and erasure, `tests/studio.rs` the Email Studio and adaptive experiments, `tests/analytics.rs` the reports, `tests/timing.rs` waits, best send times, digests, webhook steps and the scheduled, webhook and journey-finished triggers, `tests/whatsapp.rs` WhatsApp, conversations, campaigns and agents, `tests/python` the installed package, and `tests/integration` the other repositories' real packages.
+`src/lib.rs` describes each module. `migrations/` holds the schema. `tests/runtime.rs` covers the engine, `tests/features.rs` data safety, audiences, sandboxes, templates and delivery, `tests/privacy.rs` consent and erasure, `tests/studio.rs` the Email Studio and adaptive experiments, `tests/analytics.rs` the reports, `tests/timing.rs` waits, best send times, digests, webhook steps and the scheduled, webhook and journey-finished triggers, `tests/whatsapp.rs` WhatsApp, conversations, campaigns and agents, `tests/connect.rs` the other channels and agent platforms, `tests/telemetry.rs` what is sent to observability tools, `tests/python` the installed package, and `tests/integration` the other repositories' real packages.

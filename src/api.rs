@@ -27,12 +27,15 @@ use crate::intake::{AudienceChange, Event, Intake};
 use crate::journeys::Journeys;
 use crate::preferences;
 use crate::quality::{self, Field, Received, Settings};
+use crate::recovery;
 use crate::runner::ProfileSource;
 use crate::sandbox::{self, Promote, TestCustomer};
 use crate::squid::{self, Workspaces};
 use crate::templates::{self, NewTemplate, Preview};
 use crate::tracking::{self, Kind, Tracking};
-use crate::{archive, audiences, audit, consent, customers, esp, feedback, metrics, privacy, push, Error};
+use crate::{
+    archive, audiences, audit, consent, customers, engagement, esp, feedback, metrics, privacy, push, versioned, Error,
+};
 
 #[derive(Clone)]
 pub struct App {
@@ -64,10 +67,15 @@ pub struct App {
     pub email: esp::Email,
     /// Talks to Meta.
     pub whatsapp: Arc<dyn crate::channels::Provider>,
+    /// PyCustomerHub, unless `standalone`.
+    pub hub: Option<Arc<hub::Hub>>,
     /// Tests point the assistant at a local address.
     pub assistant_url: Option<String>,
     /// What a monitoring system presents to read /metrics. Unset means off.
     pub metrics_token: Option<String>,
+    /// Open pages hear of changed conversations through it.
+    pub live: crate::channels::live::Live,
+    pub connect: crate::connect::Connect,
 }
 
 impl App {
@@ -85,7 +93,9 @@ impl App {
         crate::channels::WhatsApp {
             intake: self.intake_at(clock),
             provider: self.whatsapp.clone(),
+            hub: self.hub.clone(),
             assistant_url: self.assistant_url.clone(),
+            connect: self.connect.clone(),
         }
     }
     fn client_secret(&self) -> Result<&str, Error> {
@@ -135,7 +145,13 @@ impl IntoResponse for Error {
 
 type Reply<T> = Result<Json<T>, Error>;
 
+/// Every route, and the versioned API beside them.
 pub fn router(app: App) -> Router {
+    let pool = app.pool.clone();
+    versioned::beside(routes(app), pool, versioned::limit_from_env())
+}
+
+pub fn routes(app: App) -> Router {
     let keyed = Router::new()
         .route("/v1/journeys", get(list_journeys).post(create_journey))
         .route("/v1/journeys/validate", post(validate))
@@ -153,6 +169,10 @@ pub fn router(app: App) -> Router {
         .route("/v1/journeys/:id/hook", post(new_hook).delete(remove_hook))
         .route("/v1/journeys/:id/schedule", get(get_schedule))
         .route("/v1/executions", get(list_executions))
+        .route("/v1/backlog", get(backlog))
+        .route("/v1/executions/retry", post(retry_runs))
+        .route("/v1/messages/resend", post(resend))
+        .route("/v1/message-outcomes", get(message_outcomes))
         .route("/v1/executions/:id", get(inspect))
         .route("/v1/executions/:id/:action", post(control))
         .route("/v1/events", post(post_event))
@@ -212,6 +232,7 @@ pub fn router(app: App) -> Router {
             "/v1/customers/:id",
             get(get_customer).patch(change_customer).delete(erase),
         )
+        .route("/v1/customers/:id/aliases/:alias", put(link_customer))
         .route("/v1/customers/:id/erasure", delete(forget_erasure))
         .route("/v1/customers/:id/privacy", get(privacy_overview))
         .route("/v1/customers/:id/consent", put(put_consent))
@@ -227,6 +248,7 @@ pub fn router(app: App) -> Router {
             get(get_preferences).put(set_preferences),
         )
         .merge(crate::channels::routes::routes())
+        .merge(crate::connect::routes::routes())
         .merge(crate::studio::routes::routes())
         .layer(middleware::from_fn_with_state(
             (app.keys.clone(), app.pool.clone()),
@@ -259,9 +281,11 @@ pub fn router(app: App) -> Router {
         .route("/v1/t/u/:token", get(unsubscribe_page).post(unsubscribe))
         .route("/v1/t/p/:token", get(preferences_page).post(save_preferences_page))
         .merge(crate::channels::routes::public())
+        .merge(crate::connect::routes::public())
         .merge(crate::studio::routes::public())
         .merge(keyed)
         .merge(client)
+        .layer(middleware::from_fn(crate::telemetry::requests))
         .with_state(app)
 }
 
@@ -458,6 +482,18 @@ async fn list_executions(State(app): State<App>, c: Caller, Query(f): Query<Filt
 async fn inspect(State(app): State<App>, c: Caller, Path(id): Path<Uuid>) -> Result<Response, Error> {
     Ok(Json(executions::inspect(&app.pool, c.tenant_id, id).await?).into_response())
 }
+async fn backlog(State(app): State<App>, c: Caller) -> Reply<Value> {
+    Ok(Json(recovery::backlog(&app.pool, c.tenant_id, c.clock().now()).await?))
+}
+async fn retry_runs(State(app): State<App>, c: Caller, Json(b): Json<recovery::RetryRuns>) -> Reply<Value> {
+    let n = recovery::retry_runs(&app.pool, c.tenant_id, &b, &c.name, c.clock().now()).await?;
+    Ok(Json(json!({"executions": n})))
+}
+async fn resend(State(app): State<App>, c: Caller, Json(b): Json<recovery::Resend>) -> Reply<Value> {
+    let n = recovery::resend(&app.pool, c.tenant_id, &b, &c.name, c.clock().now()).await?;
+    Ok(Json(json!({"messages": n})))
+}
+
 async fn control(
     State(app): State<App>,
     c: Caller,
@@ -531,7 +567,27 @@ struct SyncOptions {
     batch_id: Option<String>,
 }
 
-/// PyReverseETL's webhook destination sends one flat row per request. Extra
+/// What became of messages, for PyReverseETL to hand on.
+async fn message_outcomes(State(app): State<App>, c: Caller, Query(q): Query<engagement::Place>) -> Reply<Value> {
+    Ok(Json(engagement::feed(&app.pool, c.tenant_id, &q).await?))
+}
+
+/// `event.v1` about an audience, as the flat row it stands for.
+fn flattened(mut row: Map<String, Value>) -> Result<Map<String, Value>, Error> {
+    let Some(name) = row.remove("event_type") else {
+        return Ok(row);
+    };
+    let change = name.as_str().and_then(|n| n.strip_prefix("customer.audience."));
+    let audience = row.get("data").and_then(|d| d.get("audience_id")).cloned();
+    let (Some(change), Some(audience)) = (change, audience) else {
+        return Err(Error::Invalid(format!("{name} is not about an audience")));
+    };
+    row.insert("change".into(), json!(change));
+    row.insert("audience_id".into(), audience);
+    Ok(row)
+}
+
+/// PyReverseETL's webhook destination sends one flat row, or one event, per request. Extra
 /// columns such as email are ignored and never stored.
 async fn pyreverseetl(
     State(app): State<App>,
@@ -540,6 +596,7 @@ async fn pyreverseetl(
     Query(options): Query<SyncOptions>,
     Json(row): Json<Map<String, Value>>,
 ) -> Result<Response, Error> {
+    let row = flattened(row)?;
     let text = |names: &[&str]| {
         names
             .iter()
@@ -736,6 +793,34 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Two ids are one person: what is known under `alias` moves to `id`, and
+/// `alias` means `id` from then on. For after a change of setup, when a
+/// Squid-CRM person is a PyCustomerHub profile.
+async fn link_customer(
+    State(app): State<App>,
+    c: Caller,
+    Path((id, alias)): Path<(String, String)>,
+) -> Result<Response, Error> {
+    if id == alias {
+        return Err(Error::Invalid("these are the same id".into()));
+    }
+    app.intake(&c).merge_customers(c.tenant_id, &alias, &id).await?;
+    let mut tx = app.pool.begin().await?;
+    let now = c.clock().now();
+    audit(
+        &mut tx,
+        now,
+        c.tenant_id,
+        &c.name,
+        "customer.linked",
+        &id,
+        json!({"alias": alias}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"customer_id": id, "alias": alias})).into_response())
 }
 
 async fn get_customer(State(app): State<App>, c: Caller, Path(id): Path<String>) -> Reply<customers::Customer> {
@@ -1144,6 +1229,15 @@ async fn link_owner(app: &App, message: Uuid) -> Result<(Uuid, String), Error> {
         .ok_or(Error::NotFound("link"))
 }
 
+/// The WhatsApp box is shown to those it means something to: the tenant has a
+/// number, or the customer already decided.
+async fn whatsapp_choice(app: &App, tenant: Uuid, mine: &preferences::Choices) -> Result<Option<bool>, Error> {
+    let decided = mine.channels.get("whatsapp").copied();
+    let number = decided.is_some() || crate::channels::accounts::get(&app.pool, tenant).await?.is_some();
+    // Nobody has agreed by not having been asked.
+    Ok(number.then(|| decided.unwrap_or(false)))
+}
+
 async fn preference_form(app: &App, tenant: Uuid, customer: &str, note: &str) -> Result<Response, Error> {
     let topics = preferences::topics(&app.pool, tenant, false).await?;
     let mine = preferences::choices(&app.pool, tenant, customer).await?;
@@ -1164,12 +1258,23 @@ async fn preference_form(app: &App, tenant: Uuid, customer: &str, note: &str) ->
             escape(&t.name)
         ));
     }
+    let whatsapp = whatsapp_choice(app, tenant, &mine).await?;
+    let more = whatsapp.map_or(String::new(), |on| {
+        format!(
+            "<p><label><input type=\"checkbox\" name=\"whatsapp\"{}> Marketing on WhatsApp</label></p>",
+            check(on)
+        )
+    });
     let body = format!(
         "{note}<form method=\"post\">{rows}<p><label><input type=\"checkbox\" name=\"email\"{}> Marketing email at all</label></p>\
-         <p><button>Save</button></p></form>",
+         {more}<p><button>Save</button></p></form>",
         check(email)
     );
-    Ok(page("Your email preferences", &body))
+    let title = match whatsapp {
+        Some(_) => "Your preferences",
+        None => "Your email preferences",
+    };
+    Ok(page(title, &body))
 }
 
 /// Showing the page changes nothing: mail scanners open every link.
@@ -1189,8 +1294,17 @@ async fn save_preferences_page(
     let ticked = |name: &str| form.iter().any(|(k, _)| k == name);
     // A box left unticked is not sent, so every topic shown is decided.
     let topics = preferences::topics(&app.pool, tenant, false).await?;
+    let mut channels = std::collections::BTreeMap::from([("email".to_string(), ticked("email"))]);
+    // Left as it was, the box says nothing new: an answer never given is not
+    // written down as a refusal.
+    let mine = preferences::choices(&app.pool, tenant, &customer).await?;
+    if let Some(before) = whatsapp_choice(&app, tenant, &mine).await? {
+        if before != ticked("whatsapp") {
+            channels.insert("whatsapp".into(), ticked("whatsapp"));
+        }
+    }
     let choice = preferences::Choices {
-        channels: [("email".to_string(), ticked("email"))].into(),
+        channels,
         topics: topics
             .iter()
             .map(|t| (t.key.clone(), ticked(&format!("topic.{}", t.key))))
@@ -1595,8 +1709,11 @@ struct BestTimeQuery {
     within_hours: Option<u32>,
     #[serde(default)]
     days: crate::sendtime::Days,
+    #[serde(default)]
+    goal: crate::sendtime::Goal,
+    channel: Option<Channel>,
 }
-/// When this customer usually reads, and when a `best_time` wait starting
+/// When this customer usually reacts, and when a `best_time` wait starting
 /// now would send.
 async fn best_time(
     State(app): State<App>,
@@ -1615,6 +1732,7 @@ async fn best_time(
             within_hours: q.within_hours.unwrap_or(24),
             avoid_hours: vec![],
             days: q.days,
+            goal: q.goal,
         }),
         ..Default::default()
     };
@@ -1624,8 +1742,9 @@ async fn best_time(
     let root = json!({"customer": crate::templates::customer(&id, &profile)});
     let zone = w.zone(&root);
     let now = c.clock().now();
-    let hours = crate::sendtime::hours(&app.pool, c.tenant_id, &id, zone, now).await?;
-    let (ends, why) = w.ends_best(&root, now, &hours);
+    let channel = q.channel.map(Channel::as_str);
+    let hours = crate::sendtime::hours(&app.pool, c.tenant_id, &id, zone, channel, q.goal, now).await?;
+    let (ends, why) = w.ends_best(&root, now, &hours, |_| true);
     w.best_time = None;
     let next = match ends {
         crate::timing::Ends::At(t) => json!(t),
@@ -1642,7 +1761,7 @@ async fn best_time(
 async fn client_config(State(app): State<App>) -> Json<Value> {
     Json(json!({"vapid_public_key": app.vapid_public_key}))
 }
-fn client(app: &App, headers: &HeaderMap) -> Result<push::ClientToken, Response> {
+pub(crate) fn client(app: &App, headers: &HeaderMap) -> Result<push::ClientToken, Response> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))

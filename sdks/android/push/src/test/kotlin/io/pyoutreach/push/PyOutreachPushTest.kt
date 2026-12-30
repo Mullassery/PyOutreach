@@ -97,6 +97,19 @@ class PyOutreachPushTest {
         assertEquals(1, notifications.size())
     }
 
+    @Test fun reportsWaitForAConnection() {
+        status = 503
+        receive(data)
+        receive(data + mapOf("message_id" to "m2", "receipt" to "r2"))
+        status = 204
+        calls.clear()
+        PyOutreachPush.flush(app)
+        assertEquals(listOf("r1", "r2"), calls.map { it.body["receipt"] })
+        calls.clear()
+        PyOutreachPush.flush(app)
+        assertEquals(0, calls.size)
+    }
+
     private fun tap(link: String): Intent? {
         receive(data + ("link" to link))
         val intent = shadowOf(notifications.allNotifications.last().contentIntent).savedIntent

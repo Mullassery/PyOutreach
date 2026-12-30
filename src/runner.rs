@@ -14,11 +14,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::condition::Context;
-use crate::graph::{choose_branch, key_value, Graph, Node, NodeKind, Reached, JOURNEY_FINISHED};
+use crate::graph::{choose_branch, key_value, Channel, Graph, Node, NodeKind, Purpose, Reached, JOURNEY_FINISHED};
 use crate::intake::{event_view, last_seq, lock_customer, stored_graph, Event, Intake};
 use crate::quality::settings;
 use crate::timing::Ends;
@@ -37,7 +38,9 @@ pub const MAX_ATTEMPTS: i32 = 8;
 const MAX_STEPS: i32 = 10_000;
 /// Nodes run per claim before yielding to other executions.
 const STEPS_PER_CLAIM: usize = 100;
-const MESSAGE_LIFETIME_HOURS: i64 = 24;
+const MESSAGE_LIFETIME_HOURS: i32 = 24;
+/// For what another system's outage holds up: about a day.
+const MAX_WAITS: i32 = 74;
 
 /// Where conditions read the customer from. PyOutreach keeps no copy.
 #[async_trait]
@@ -170,7 +173,8 @@ impl Runner {
             .map(|c| {
                 let runner = self.clone();
                 let id = c.id;
-                (id, tokio::spawn(async move { runner.drive(c).await }))
+                let span = crate::telemetry::work("take a journey further", id);
+                (id, tokio::spawn(async move { runner.drive(c).await }.instrument(span)))
             })
             .collect();
         for (execution, task) in tasks {
@@ -277,11 +281,14 @@ impl Runner {
     }
 
     async fn try_drive(&self, claim: &Claim) -> Result<(), StepError> {
-        if claim.attempts > MAX_ATTEMPTS {
+        // A step that stops its worker, and so leaves no error, gets fewer.
+        let most = match claim.last_error {
+            Some(_) => MAX_WAITS,
+            None => MAX_ATTEMPTS,
+        };
+        if claim.attempts > most {
             let last = claim.last_error.as_deref().unwrap_or("the worker stopped each time");
-            return Err(StepError::Permanent(format!(
-                "gave up after {MAX_ATTEMPTS} attempts: {last}"
-            )));
+            return Err(StepError::Permanent(format!("gave up after {most} attempts: {last}")));
         }
         let raw: Value = sqlx::query_scalar("SELECT graph FROM journey_versions WHERE journey_id=$1 AND version=$2")
             .bind(claim.journey_id)
@@ -394,7 +401,15 @@ impl Runner {
                 Some(_) => {}
                 None => {
                     let (ends, why) = self
-                        .wait_end(w, &root(&state, &profile), claim.tenant_id, &customer, now)
+                        .wait_end(
+                            w,
+                            node,
+                            &root(&state, &profile),
+                            &profile,
+                            claim.tenant_id,
+                            &customer,
+                            now,
+                        )
                         .await?;
                     let until = match ends {
                         Ends::At(t) => t,
@@ -475,7 +490,15 @@ impl Runner {
                     Some(d) => d,
                     None => {
                         let (ends, w) = self
-                            .wait_end(wait, &root(state, profile), claim.tenant_id, &state.customer_id, now)
+                            .wait_end(
+                                wait,
+                                node,
+                                &root(state, profile),
+                                profile,
+                                claim.tenant_id,
+                                &state.customer_id,
+                                now,
+                            )
                             .await?;
                         why = w;
                         match ends {
@@ -938,7 +961,7 @@ impl Runner {
         let now = self.clock.now();
         let mut tx = self.pool.begin().await?;
         if !permanent {
-            let delay = Duration::seconds(5 * (1 << claim.attempts.clamp(0, 9)));
+            let delay = Duration::seconds(5 * (1 << claim.attempts.clamp(0, 8)));
             sqlx::query(
                 "UPDATE executions SET last_error=$3, wake_at=$4, lease_token=NULL, lease_until=NULL, updated_at=$5
                  WHERE id=$1 AND lease_token=$2",
@@ -1021,7 +1044,8 @@ async fn queue(
     sqlx::query(
         "INSERT INTO outbox_messages (id, tenant_id, execution_id, step_no, node_id, customer_id, channel,
             template, context, status, next_attempt_at, expires_at, created_at, purpose, template_version, topic)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'queued',$10,$11,$10,$14,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'queued',$10,$10::timestamptz + make_interval(hours => COALESCE(
+                (SELECT message_lifetime_hours FROM tenant_settings WHERE tenant_id=$2), $11)),$10,$14,
             (SELECT (template_versions->>$8)::int FROM journey_versions WHERE journey_id=$12 AND version=$13),
             (SELECT n->>'topic' FROM journey_versions v, jsonb_array_elements(v.graph->'nodes') n
              WHERE v.journey_id=$12 AND v.version=$13 AND n->>'id'=$5))",
@@ -1036,7 +1060,7 @@ async fn queue(
     .bind(template)
     .bind(json!({"event": state.event, "vars": state.vars}))
     .bind(now)
-    .bind(now + Duration::hours(MESSAGE_LIFETIME_HOURS))
+    .bind(MESSAGE_LIFETIME_HOURS)
     .bind(claim.journey_id)
     .bind(claim.version)
     .bind(purpose)
@@ -1143,20 +1167,42 @@ async fn engagement(
 
 impl Runner {
     /// When a wait that starts now ends, at this customer's best hour if it
-    /// asks for one, with why.
+    /// asks for one, with why. That hour is outside quiet hours, and an answer
+    /// on WhatsApp goes out while it still may.
+    #[allow(clippy::too_many_arguments)]
     async fn wait_end(
         &self,
         w: &crate::timing::Wait,
+        node: &Node,
         root: &Value,
+        profile: &Value,
         tenant: Uuid,
         customer: &str,
         now: DateTime<Utc>,
     ) -> Result<(Ends, Value), StepError> {
-        if w.best_time.is_none() {
+        let Some(best) = &w.best_time else {
             return Ok((w.ends(root, now), Value::Null));
+        };
+        let (mut channel, mut quiet, mut window) = (None, None, None);
+        if let NodeKind::Message {
+            channel: by,
+            template,
+            purpose,
+            ..
+        } = &node.kind
+        {
+            channel = Some(by.as_str());
+            if *purpose == Purpose::Marketing {
+                quiet = crate::quality::settings(&self.pool, tenant).await?.quiet_hours;
+            }
+            if *by == Channel::Whatsapp {
+                window = crate::channels::gate::free_text_until(&self.pool, tenant, customer, template).await?;
+            }
         }
-        let hours = crate::sendtime::hours(&self.pool, tenant, customer, w.zone(root), now).await?;
-        Ok(w.ends_best(root, now, &hours))
+        let hours = crate::sendtime::hours(&self.pool, tenant, customer, w.zone(root), channel, best.goal, now).await?;
+        Ok(w.ends_best(root, now, &hours, |t| {
+            quiet.as_ref().is_none_or(|q| q.until(profile, t).is_none()) && window.is_none_or(|end| t < end)
+        }))
     }
 
     /// Whether the step's own wait, if any, is over.

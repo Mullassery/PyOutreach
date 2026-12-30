@@ -901,13 +901,14 @@ function waitEditor(w, ownWait, plain) {
       w.best_time ? null : field("Then at (their time)", jin(w, "at", "line", { placeholder: "09:00" })),
       field("Only on", days),
       field("Time zone if theirs is not known", jin(w, "timezone", "line", { placeholder: "Europe/Berlin" })),
-      ownWait || !plain ? h("label", { class: "row" }, best, "Send at the hour they usually read") : null,
+      ownWait || !plain ? h("label", { class: "row" }, best, "Send at the hour they usually react") : null,
       w.best_time ? h("div", {},
         field("Move by at most (hours)", jin(w.best_time, "within_hours", "number", { min: 1, max: 168 })),
         field("On", jselect(w.best_time, "days", [["any", "Any day"], ["weekdays", "Weekdays only"], ["weekends", "Weekends only"]], { fallback: "any", after: (v) => { if (v === "any") delete w.best_time.days; } }),
           "Weekdays and weekends are learned apart. If no allowed day is in reach, the next one is used."),
+        field("The message hopes for", jselect(w.best_time, "goal", [["any", "Anything"], ["read", "Being read"], ["click", "A click"], ["reply", "An answer"]], { fallback: "any", after: (v) => { if (v === "any") delete w.best_time.goal; } })),
         h("label", { class: "row" }, quiet, "Never between 22:00 and 07:00"),
-        h("p", { class: "note" }, "From each customer's opens and clicks, blended with everyone's while they have little history. Scanner opens right after sending are left out.")) : null));
+        h("p", { class: "note" }, "From each customer's opens, clicks and answers, on this channel above all, blended with everyone's while they have little history. Mail scanners are left out, quiet hours are kept, and an answer on WhatsApp goes while free text may still be sent.")) : null));
 }
 
 // A simple condition builder, with JSON for anything more.

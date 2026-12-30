@@ -33,6 +33,7 @@ public final class PyOutreachPush: @unchecked Sendable {
     /// Call at every launch after sign-in: Apple may change the token.
     public func register(deviceToken: Data) async throws {
         try await device("PUT", deviceToken)
+        await Self.flush(url, session)
     }
 
     /// Call on sign-out, before your session ends.
@@ -76,10 +77,44 @@ public final class PyOutreachPush: @unchecked Sendable {
     @discardableResult
     static func report(_ kind: String, _ userInfo: [AnyHashable: Any], _ url: URL, _ session: URLSession) async -> Message? {
         guard let message = Message(userInfo: userInfo) else { return nil }
-        // Best effort: a lost report must never disturb the notification.
-        try? await send(
-            "POST", url.appendingPathComponent("v1/client/receipts"), ["receipt": message.receipt, "kind": kind], nil, session)
+        // Kept until PyOutreach has it. It never disturbs the notification,
+        // and reporting something twice counts once.
+        Unsent.add("\(kind) \(message.receipt)")
+        await flush(url, session)
         return message
+    }
+
+    /// Sends the reports that could not be sent before.
+    static func flush(_ url: URL, _ session: URLSession) async {
+        for entry in Unsent.all().suffix(20) {
+            let parts = entry.split(separator: " ", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                do {
+                    try await send(
+                        "POST", url.appendingPathComponent("v1/client/receipts"), ["receipt": parts[1], "kind": parts[0]], nil, session)
+                } catch let refused as Failure where (400..<500).contains(refused.status) && ![408, 429].contains(refused.status) {
+                    // It will never be taken.
+                } catch {
+                    return
+                }
+            }
+            Unsent.remove(entry)
+        }
+    }
+
+    /// The app and its extension each keep their own.
+    enum Unsent {
+        static let key = "PyOutreachUnsentReports"
+        private static let lock = NSLock()
+
+        static func all() -> [String] { lock.withLock { read() } }
+        static func add(_ entry: String) {
+            lock.withLock { write(Array((read().filter { $0 != entry } + [entry]).suffix(100))) }
+        }
+        static func remove(_ entry: String) { lock.withLock { write(read().filter { $0 != entry }) } }
+
+        private static func read() -> [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+        private static func write(_ entries: [String]) { UserDefaults.standard.set(entries, forKey: key) }
     }
 
     private static func send(_ method: String, _ url: URL, _ body: [String: String], _ token: String?, _ session: URLSession) async throws {

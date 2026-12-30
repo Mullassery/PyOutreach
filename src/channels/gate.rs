@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -47,6 +48,17 @@ pub async fn contact(pool: &PgPool, account: &Account, customer: &str, profile: 
     Ok(known.map(|(phone, user_id)| Contact { phone, user_id }))
 }
 
+/// The number a journey's message goes from: the one its template names, else
+/// the main one.
+pub async fn sender(pool: &PgPool, m: &Message) -> Result<Option<Account>> {
+    let named = m
+        .content
+        .as_ref()
+        .and_then(|c| c.whatsapp.as_ref())
+        .and_then(|f| f.number.as_deref());
+    accounts::at(pool, m.tenant_id, named).await
+}
+
 /// Whether they stopped marketing and have not agreed again since.
 pub async fn stopped(pool: &PgPool, tenant: Uuid, who: &Contact, customer: Option<&str>) -> Result<bool> {
     Ok(sqlx::query_scalar(
@@ -62,15 +74,51 @@ pub async fn stopped(pool: &PgPool, tenant: Uuid, who: &Contact, customer: Optio
     .await?)
 }
 
-pub async fn check(pool: &PgPool, m: &Message, now: DateTime<Utc>) -> Result<Verdict> {
-    let paused: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM executions e JOIN campaigns c ON c.journey_id=e.journey_id
-            WHERE e.id=$1 AND c.paused_at IS NOT NULL)",
+/// How long before the 24 hours end an answer in free text has to go, so that
+/// it is not stuck behind others.
+const WINDOW_MARGIN_MINUTES: i64 = 10;
+
+/// Until when this template may be sent to this customer, if it is free text
+/// and they wrote lately.
+pub async fn free_text_until(
+    pool: &PgPool,
+    tenant: Uuid,
+    customer: &str,
+    template: &str,
+) -> Result<Option<DateTime<Utc>>> {
+    let end: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT max(c.window_until) FROM conversations c JOIN whatsapp_accounts a ON a.tenant_id=c.tenant_id AND a.phone_number_id=c.phone_number_id
+         WHERE c.tenant_id=$1 AND c.customer_id=$2 AND (SELECT t.whatsapp IS NULL FROM templates t WHERE t.tenant_id=$1 AND t.key=$3
+            ORDER BY t.version DESC LIMIT 1)",
     )
-    .bind(m.execution_id)
+    .bind(tenant)
+    .bind(customer)
+    .bind(template)
     .fetch_one(pool)
     .await?;
-    if paused {
+    Ok(end.map(|t| t - Duration::minutes(WINDOW_MARGIN_MINUTES)))
+}
+
+pub async fn check(pool: &PgPool, m: &Message, now: DateTime<Utc>) -> Result<Verdict> {
+    let campaign: Option<(bool, bool, Uuid)> = sqlx::query_as(
+        "SELECT c.cancelled_at IS NOT NULL, c.paused_at IS NOT NULL, c.id FROM executions e JOIN campaigns c ON c.journey_id=e.journey_id
+         WHERE e.id=$1",
+    )
+    .bind(m.execution_id)
+    .fetch_optional(pool)
+    .await?;
+    // Queued at the very moment it was cancelled.
+    if campaign.as_ref().is_some_and(|c| c.0) {
+        return Ok(Verdict::Suppress(json!({"reason": "campaign_cancelled"})));
+    }
+    if campaign.as_ref().is_some_and(|c| c.1) {
+        // A pause may last over a weekend. Its messages wait with it, and have
+        // a day left once it goes on.
+        sqlx::query("UPDATE outbox_messages SET expires_at=GREATEST(expires_at, $2) WHERE id=$1")
+            .bind(m.id)
+            .bind(now + Duration::hours(24))
+            .execute(pool)
+            .await?;
         return Ok(Verdict::Wait(
             json!({"reason": "campaign_paused"}),
             Duration::minutes(1),
@@ -78,8 +126,11 @@ pub async fn check(pool: &PgPool, m: &Message, now: DateTime<Utc>) -> Result<Ver
     }
     // Without a number of its own, the tenant's messages go to the delivery
     // address, whose owner knows its rules.
-    let Some(account) = accounts::get(pool, m.tenant_id).await? else {
-        return Ok(Verdict::Go);
+    let Some(account) = sender(pool, m).await? else {
+        return Ok(match accounts::exists(pool, m.tenant_id).await? {
+            true => Verdict::Fail(json!({"reason": "number_not_set_up"})),
+            false => Verdict::Go,
+        });
     };
     if let Some(until) = account.held_until.filter(|t| *t > now) {
         let detail = json!({"reason": "whatsapp_on_hold", "error": account.issue, "until": until});
@@ -103,6 +154,10 @@ pub async fn check(pool: &PgPool, m: &Message, now: DateTime<Utc>) -> Result<Ver
     .fetch_optional(pool)
     .await?;
     let window = known.and_then(|k| k.1).is_some_and(|t| t > now);
+    if let Some(until) = account.restricted_until.filter(|t| *t > now && !window) {
+        let detail = json!({"reason": "whatsapp_restricted", "error": account.issue, "until": until});
+        return Ok(Verdict::Wait(detail, (until - now).min(Duration::hours(6))));
+    }
     match m.content.as_ref().and_then(|c| c.whatsapp.as_ref()) {
         None if !window => {
             return Ok(Verdict::Suppress(json!({"reason": "outside_service_window",
@@ -126,6 +181,14 @@ pub async fn check(pool: &PgPool, m: &Message, now: DateTime<Utc>) -> Result<Ver
             }
         }
     }
+    if let Some((_, _, campaign)) = campaign {
+        if !first_for(pool, campaign, &who, m.id).await? {
+            return Ok(Verdict::Suppress(json!({"reason": "same_number"})));
+        }
+        if let Some(wait) = super::watch::room(pool, campaign, &account, m, now).await? {
+            return Ok(wait);
+        }
+    }
     if let Some(limit) = account.daily_limit.filter(|l| *l <= COUNTED_LIMIT && !window) {
         let (others, already): (i64, bool) = sqlx::query_as(
             "SELECT count(DISTINCT conversation_id) FILTER (WHERE conversation_id IS DISTINCT FROM $3),
@@ -147,6 +210,25 @@ pub async fn check(pool: &PgPool, m: &Message, now: DateTime<Utc>) -> Result<Ver
         Some(wait) => Verdict::Wait(json!({"reason": "rate_limit"}), wait),
         None => Verdict::Go,
     })
+}
+
+/// Whether this is the campaign's one message to that number. A place whose
+/// message will never go is free again.
+async fn first_for(pool: &PgPool, campaign: Uuid, who: &Contact, message: Uuid) -> Result<bool> {
+    let Some(contact) = who.phone.as_ref().or(who.user_id.as_ref()) else {
+        return Ok(true);
+    };
+    let mine = sqlx::query(
+        "INSERT INTO campaign_recipients VALUES ($1,$2,$3) ON CONFLICT (campaign_id, contact) DO UPDATE SET message_id=$3
+         WHERE campaign_recipients.message_id=$3 OR EXISTS (SELECT 1 FROM outbox_messages o
+            WHERE o.id=campaign_recipients.message_id AND o.status IN ('suppressed','cancelled','expired'))",
+    )
+    .bind(campaign)
+    .bind(Sha256::digest(format!("{campaign}:{contact}")).to_vec())
+    .bind(message)
+    .execute(pool)
+    .await?;
+    Ok(mine.rows_affected() > 0)
 }
 
 /// Journeys and replies share one allowance per number.

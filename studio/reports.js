@@ -43,7 +43,7 @@ async function report(name, params = {}) {
 function table(cols, rows) {
   return h("table", { class: "list" },
     h("tr", {}, cols.map((c) => h("th", { class: c.num ? "num" : "" }, c.label))),
-    rows.length ? rows.map((r) => h("tr", {}, cols.map((c) => h("td", { class: c.num ? "num" : "" }, c.get(r))))) : h("tr", {}, h("td", { colspan: cols.length, class: "note" }, "Nothing in this period.")));
+    rows.length ? rows.map((r) => h("tr", {}, cols.map((c) => h("td", { class: c.num ? "num" : "" }, c.get(r))))) : h("tr", {}, h("td", { colspan: cols.length, class: "note" }, "Nothing here.")));
 }
 
 function sel(options, value, onchange) {
@@ -215,10 +215,15 @@ const REPORT_PAGES = {
   async journeys() {
     R.byVersion = R.byVersion || false;
     const r = await report("journeys", { by: R.byVersion ? "version" : undefined });
-    const email = (j) => j.messages.email || {};
+    // One row per journey, one channel at a time: rates of two channels do not add up.
+    const used = ["email", "whatsapp", "push", "sms"].filter((c) => r.journeys.some((j) => j.messages[c]));
+    if (!used.includes(R.channel)) R.channel = used[0] || "email";
+    const sent = (j) => j.messages[R.channel] || {};
+    const names = { email: "Email", whatsapp: "WhatsApp", push: "Push", sms: "SMS" };
     const maxEntries = Math.max(1, ...r.journeys.map((j) => j.entries));
     return h("div", {},
-      h("div", { class: "filters" }, h("label", { class: "row" }, (() => { const b = h("input", { type: "checkbox", checked: R.byVersion }); b.addEventListener("change", () => { R.byVersion = b.checked; reportsPage("journeys"); }); return b; })(), "Each version apart")),
+      h("div", { class: "filters" }, h("label", { class: "row" }, (() => { const b = h("input", { type: "checkbox", checked: R.byVersion }); b.addEventListener("change", () => { R.byVersion = b.checked; reportsPage("journeys"); }); return b; })(), "Each version apart"),
+        used.length > 1 ? field("Messages by", sel(used.map((c) => [c, names[c]]), R.channel, (v) => { R.channel = v; reportsPage("journeys"); })) : null),
       table([
         { label: "Journey", get: (j) => h("a", { href: "#/journey/" + j.journey_id }, j.journey + (j.version ? " v" + j.version : "")) },
         { label: "Entered", get: (j) => meter(j.entries / maxEntries, num(j.entries)) },
@@ -226,13 +231,14 @@ const REPORT_PAGES = {
         { label: "Completed", num: true, get: (j) => pct(j.completion_rate) },
         { label: "Failed", num: true, get: (j) => num(j.failed) },
         { label: "Time to complete", num: true, get: (j) => secs(j.average_seconds_to_complete) },
-        { label: "Emails sent", num: true, get: (j) => num(email(j).sent) },
-        { label: "Opened", num: true, get: (j) => pct(email(j).open_rate) },
-        { label: "Clicked", num: true, get: (j) => pct(email(j).click_rate) },
-        { label: "Unsubscribed", num: true, get: (j) => pct(email(j).unsubscribe_rate) },
+        { label: names[R.channel] + " sent", num: true, get: (j) => num(sent(j).sent) },
+        { label: "Opened", num: true, get: (j) => pct(sent(j).open_rate) },
+        { label: "Clicked", num: true, get: (j) => pct(sent(j).click_rate) },
+        R.channel === "whatsapp" ? { label: "Replied", num: true, get: (j) => pct(sent(j).reply_rate) } : null,
+        { label: "Unsubscribed", num: true, get: (j) => pct(sent(j).unsubscribe_rate) },
         R.goal ? { label: "Converted", num: true, get: (j) => pct(j.conversion && j.conversion.conversion_rate) } : null,
       ].filter(Boolean), r.journeys),
-      h("p", { class: "note" }, "Opens are counted from images, which mail scanners and privacy features load: treat open rates as high."));
+      h("p", { class: "note" }, R.channel === "whatsapp" ? "Only people who share read receipts count as opened. Replied: they wrote back within a day." : "Opens are counted from images, which mail scanners and privacy features load: treat open rates as high."));
   },
 
   async funnel() {
@@ -415,19 +421,19 @@ const REPORT_PAGES = {
         h("h3", {}, kind === "weekday" ? "Weekdays" : "Weekends"),
         barChart(shares.map((v, i) => ({ label: hh(i), v, tip: pct(v) + " of their " + kind + " reading" })), "%", top(shares)));
       out.replaceChildren(
-        h("p", {}, r.basis === "none" ? "No opens or clicks yet, from anyone: a best-time wait keeps its planned time."
-          : "Usually reads around " + hh(top(wd)) + ":00 on weekdays and " + hh(top(we)) + ":00 at weekends (" + r.zone + "), from " + (r.basis === "own" ? num(r.why.own_engagements) + " of their own opens and clicks, blended with everyone's" : "everyone's pattern: they have none of their own yet") + ". A best-time wait starting now would send at " + when(r.next_send) + "."),
+        h("p", {}, r.basis === "none" ? "No opens, clicks or answers yet, from anyone: a best-time wait keeps its planned time."
+          : "Usually reads around " + hh(top(wd)) + ":00 on weekdays and " + hh(top(we)) + ":00 at weekends (" + r.zone + "), from " + (r.basis === "own" ? num(r.why.own_engagements) + " of their own opens, clicks and answers, blended with everyone's" : "everyone's pattern: they have none of their own yet") + ". A best-time wait starting now would send at " + when(r.next_send) + "."),
         day("weekday", wd), day("weekend", we),
         h("details", {}, h("summary", {}, "As a table"), table([
           { label: "Hour", get: (x) => x.h },
-          { label: "Their weekday opens and clicks", num: true, get: (x) => num(x.ownWd) }, { label: "Their weekend", num: true, get: (x) => num(x.ownWe) },
+          { label: "Their weekday reactions", num: true, get: (x) => num(x.ownWd) }, { label: "Their weekend", num: true, get: (x) => num(x.ownWe) },
           { label: "Everyone's weekday", num: true, get: (x) => num(x.allWd) }, { label: "Everyone's weekend", num: true, get: (x) => num(x.allWe) },
           { label: "Weekday share", num: true, get: (x) => pct(x.wd) }, { label: "Weekend share", num: true, get: (x) => pct(x.we) },
         ], wd.map((v, i) => ({ h: hh(i) + ":00", ownWd: r.weekday.own[i], ownWe: r.weekend.own[i], allWd: r.weekday.everyone[i], allWe: r.weekend.everyone[i], wd: v, we: we[i] })))));
     };
     if (R.customer) show();
     return h("div", {},
-      h("p", { class: "note" }, "Any step's wait can send at the hour each customer usually reads, learned apart for weekdays and weekends. Look one up to see what it learned."),
+      h("p", { class: "note" }, "Any step's wait can send at the hour each customer usually reacts, learned apart for weekdays and weekends. Look one up to see what it learned."),
       h("div", { class: "filters" }, field("Customer", input), h("button", { onclick: show }, "Look up")),
       out);
   },

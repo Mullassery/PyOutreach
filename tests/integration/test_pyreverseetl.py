@@ -1,4 +1,5 @@
-"""The real chain: PyCustomerHub's table -> PyReverseETL -> PyOutreach.
+"""The real chain: a warehouse table -> PyReverseETL -> PyOutreach. What comes
+from PyCustomerHub is in test_audience_route.py.
 
 Runs the actual PyReverseETL command against a real database and the real
 PyOutreach server. Needs PYOUTREACH_TEST_DATABASE_URL (an empty database) and
@@ -21,12 +22,11 @@ from test_pyoutreach import DATABASE, KEY, TENANT, Server, World  # noqa: E402
 
 from pyoutreach import Client  # noqa: E402
 
-VIEW = Path(__file__).parents[2] / "docs" / "pyreverseetl_source.sql"
-# The columns PyCustomerHub's migration gives this table.
+# Somebody's own warehouse, whose rows are flat.
 TABLE = """
-CREATE TABLE audience_membership_events (
-    id uuid PRIMARY KEY, tenant_id uuid NOT NULL, audience_id uuid NOT NULL,
-    profile_id uuid NOT NULL, kind text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE warehouse_changes (
+    id text PRIMARY KEY, tenant_id text NOT NULL, audience_id text NOT NULL, profile_id text NOT NULL, kind text NOT NULL,
+    created_at text NOT NULL DEFAULT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
 """
 
 
@@ -43,12 +43,12 @@ class Chain(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         # Its documented key for headless use, so the OS keychain is not involved.
         self.key = base64.urlsafe_b64encode(os.urandom(32)).decode()
-        sql(TABLE + VIEW.read_text())
+        sql(TABLE)
 
     def change(self, profile, kind):
         sql(
-            "INSERT INTO audience_membership_events VALUES "
-            f"('{uuid.uuid4()}','{TENANT}','{self.audience}','{profile}','{kind}', clock_timestamp())"
+            "INSERT INTO warehouse_changes VALUES "
+            f"('{uuid.uuid4()}','{TENANT}','{self.audience}','{profile}','{kind}')"
         )
 
     def run_etl(self, *args):
@@ -77,7 +77,7 @@ class Chain(unittest.TestCase):
         self.client.publish(journey["id"])
         db = urlsplit(DATABASE)
         url = f"{self.client.url}/v1/sources/pyreverseetl/audience-changes"
-        self.run_etl("create-workflow", "audiences", "Audience changes", "postgres", "pyoutreach_audience_changes",
+        self.run_etl("create-workflow", "audiences", "Audience changes", "postgres", "warehouse_changes",
                      "--source-config", json.dumps({"host": db.hostname, "port": db.port or 5432, "database": db.path[1:],
                       "username": db.username, "password": db.password or ""}))
         self.run_etl("create-activation", "to_pyoutreach", "audiences", "webhook", "--dest-config",

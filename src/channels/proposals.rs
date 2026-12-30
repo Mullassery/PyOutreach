@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::campaigns::{self, NewCampaign};
 use super::replies::{self, NewReply};
 use super::{conversations, WhatsApp};
-use crate::auth::Role;
+use crate::auth::{Caller, Role};
 use crate::journeys::Journeys;
 use crate::{audit, Error, Result};
 
@@ -39,7 +39,7 @@ const COLS: &str =
 const MAX_PENDING: i64 = 200;
 
 pub enum Wish {
-    Reply(Uuid, NewReply),
+    Reply(Uuid, Box<NewReply>),
     Campaign(Box<NewCampaign>),
 }
 
@@ -122,14 +122,16 @@ pub struct Which {
     _sandbox: Option<Uuid>,
 }
 
-pub async fn list(pool: &PgPool, tenant: Uuid, w: &Which) -> Result<Vec<Proposal>> {
+pub async fn list(pool: &PgPool, tenant: Uuid, w: &Which, party: Option<&str>) -> Result<Vec<Proposal>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {COLS} FROM agent_proposals WHERE tenant_id=$1 AND ($2::text IS NULL OR status=$2)
-            AND ($3::uuid IS NULL OR conversation_id=$3) ORDER BY created_at DESC LIMIT 200"
+            AND ($3::uuid IS NULL OR conversation_id=$3)
+            AND ($4::text IS NULL OR COALESCE((SELECT c.party FROM conversations c WHERE c.id=conversation_id), 'customer')=$4) ORDER BY created_at DESC LIMIT 200"
     ))
     .bind(tenant)
     .bind(&w.status)
     .bind(w.conversation_id)
+    .bind(party)
     .fetch_all(pool)
     .await?)
 }
@@ -144,14 +146,16 @@ pub struct Approve {
 
 impl WhatsApp {
     /// `decided` is `None` to turn it down.
-    pub async fn decide(&self, j: &Journeys<'_>, role: Role, id: Uuid, decided: Option<&Approve>) -> Result<Proposal> {
+    pub async fn decide(&self, j: &Journeys<'_>, by: &Caller, id: Uuid, decided: Option<&Approve>) -> Result<Proposal> {
         let mut tx = self.pool().begin().await?;
         // Locked, so that two people cannot both approve it.
         let p: Proposal = sqlx::query_as(&format!(
-            "SELECT {COLS} FROM agent_proposals WHERE tenant_id=$1 AND id=$2 FOR UPDATE"
+            "SELECT {COLS} FROM agent_proposals WHERE tenant_id=$1 AND id=$2
+                AND ($3::text IS NULL OR COALESCE((SELECT c.party FROM conversations c WHERE c.id=conversation_id), 'customer')=$3) FOR UPDATE"
         ))
         .bind(j.tenant)
         .bind(id)
+        .bind(by.party())
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound("proposal"))?;
@@ -174,7 +178,7 @@ impl WhatsApp {
                 )
             }
             (Some(_), None) => {
-                if role != Role::Admin {
+                if by.role != Role::Admin {
                     return Err(Error::Conflict("only an administrator can approve a campaign".into()));
                 }
                 let c: NewCampaign = serde_json::from_value(p.body.clone()).map_err(unreadable)?;

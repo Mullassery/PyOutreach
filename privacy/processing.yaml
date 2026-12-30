@@ -40,17 +40,31 @@ processing_activities:
       keep_days, or until the person is erased; files stay at Meta. Webhook
       items lose their contents once handled. If the optional assistant is set
       up, the last messages of a conversation go to Anthropic, without name or
-      number, when staff ask for a draft, unless the customer has an all or
-      third_party_sharing restriction. AI agents with a key of their own can
-      read conversations under the same rule, and cannot send.
+      number, when staff ask for a draft or an administrator has allowed
+      answers without a person on named topics, unless the customer has an all
+      or third_party_sharing restriction. Pictures and PDFs are included only
+      if that is turned on. AI agents with a key of their own can read
+      conversations under the same rule, and cannot send. Files people send
+      stay at Meta unless keep_files is on; then they are kept with the
+      message. Messages on Instagram, TikTok and a website chat are handled the
+      same way. Colleagues who write on Slack or Microsoft Teams are kept as
+      employees, with name and work address, apart from customers; their
+      conversations never reach customer reports. Registered agents of others
+      get a question, chosen profile facts and, if turned on, the last
+      messages, without name, number or id; questions and answers are kept
+      with the conversation. PyCustomerHub and Squid-CRM can read what became
+      of messages, without their text, unless the customer has an all or
+      third_party_sharing restriction. If OpenTelemetry is set up, errors, logs
+      and traces go to the address given, with email addresses, numbers and
+      keys removed.
     data_categories: [direct_identifier, online_identifier, inferred]
-    data_subject_categories: [customers, prospects]
+    data_subject_categories: [customers, prospects, employees]
     purposes: [marketing_email, personalization]
     legal_basis: {type: consent}
-    sources: [PyCustomerHub, PyReverseETL, people writing on WhatsApp, systems posting to a journey's own address]
-    destinations: [email provider, Meta (WhatsApp), Anthropic (optional assistant), AI agents given a key, Web Push services, Firebase Cloud Messaging, Apple Push Notification service, webhooks, addresses called by journey webhook steps]
+    sources: [PyCustomerHub, PyReverseETL, people writing on WhatsApp, Instagram, TikTok, a website chat, Slack or Microsoft Teams, systems posting to a journey's own address]
+    destinations: [email provider, Meta (WhatsApp, Instagram), TikTok, Slack, Microsoft Teams, Anthropic (optional assistant), AI agents given a key, registered agents, PyCustomerHub and Squid-CRM (what became of messages), observability tool (optional), Web Push services, Firebase Cloud Messaging, Apple Push Notification service, webhooks, addresses called by journey webhook steps]
     processors:
-      - {name: "TODO(controller): email provider, Meta, Anthropic, Google, Apple, hosting provider", dpa_reference: "TODO(controller)"}
+      - {name: "TODO(controller): email provider, Meta, TikTok, Slack, Microsoft, Anthropic, providers of registered agents, observability tool, Google, Apple, hosting provider", dpa_reference: "TODO(controller)"}
     retention: {policy: prx_journey_history}
     international_transfers:
       possible: true
@@ -58,5 +72,5 @@ processing_activities:
       mechanism: "TODO(controller)"
     profiling: {enabled: true}
     security:
-      access_control: API keys with admin, ingest, designer, inbox, ai_agent and read_only roles per tenant
+      access_control: API keys with admin, ingest, designer, inbox, helpdesk, ai_agent and read_only roles, or separate permissions, per tenant
       encryption_at_rest: "TODO(controller): encrypt the Postgres volume"

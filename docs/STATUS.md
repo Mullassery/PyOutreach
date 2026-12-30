@@ -10,9 +10,9 @@ Beta, except what is listed under "Not tested with the real service", which is a
 | 2. Core runtime | Done |
 | 3. Visual designer | Done: a journey canvas and the Email Studio at `/studio`. Validation, publishing, versions, results and runs on the canvas |
 | 4. Behavioural orchestration | Done: event, webhook, schedule and journey-finished triggers; event waits, keys, re-entry, audiences; waits on any step, by interval, local time, weekday or a date in the data; going on once a message was sent, delivered, opened or clicked, with late reports counted and scanner opens left out; condition steps that ask whether an earlier message was opened; digests; webhook steps; sandboxes; data safety |
-| 5. Messaging and governance | Done: templates, the Email Studio with brands, shared sections, approval and test sends, email, push, consent, topics and a preference page, restrictions, limits, quiet hours. WhatsApp through Meta's Cloud API, with campaigns and an inbox (alpha). SMS goes through a webhook |
+| 5. Messaging and governance | Done: templates, the Email Studio with brands, shared sections, approval and test sends, email, push, consent, topics and a preference page, restrictions, limits, quiet hours. WhatsApp through Meta's Cloud API, with campaigns and an inbox, and web chat, Instagram, TikTok, Slack and Teams (alpha). SMS goes through a webhook |
 | 6. Analytics and debugger | Done: report screens for every report, step results on the canvas, and each run's path lit up with its steps. Late data counts as it comes; history loads by backfill; a freshness report says from when numbers are still filling in |
-| 7. Fragments, experiments, holdouts, simulation, AI copilot | **Partly.** Shared email sections, email variants with fixed or adaptive (Thompson sampling) splits, send times learned per customer for weekdays and weekends, journey holdouts, splits and sandbox rehearsal. For WhatsApp conversations, drafts by an assistant or by agents over MCP, which a person approves. No AI copilot for journeys |
+| 7. Fragments, experiments, holdouts, simulation, AI copilot | **Partly.** Shared email sections, email variants with fixed or adaptive (Thompson sampling) splits, send times learned per customer for weekdays and weekends, journey holdouts, splits and sandbox rehearsal. For WhatsApp conversations, drafts by an assistant or by agents over MCP or A2A, which a person approves, and answers without a person within topics you allow. No AI copilot for journeys |
 
 ## What has been tested
 
@@ -26,13 +26,15 @@ Beta, except what is listed under "Not tested with the real service", which is a
 | PyConsent | Its 31 conformance vectors, and random histories compared with its own ledger |
 | PyDSR | Its real orchestrator over HTTP |
 | WhatsApp | A local stand-in for Meta and Claude: [in detail](WHATSAPP.md#what-is-tested) |
+| Other channels and AI agents | Local stand-ins for each: [in detail](CONNECT.md#what-is-tested) |
+| Errors, logs and traces | A local stand-in for a collector |
 | Package | Wheels built and installed with pip and uv in CI, on Linux and macOS (x86 and ARM) and Windows |
 | Web SDK | Node, with a simulated browser |
 | Android SDK | Compiled, and run under Robolectric (Android 6 and 14) |
 | iOS SDK | Compiled, and unit tested on macOS |
 | Web push encryption | The worked example in RFC 8291 |
 
-**Not tested with the real service, so alpha:** Apple, Google, browser push services, the email providers, Meta's WhatsApp and Claude. The tests use local stand-ins, because real ones need your accounts. Try each with a test customer first.
+**Not tested with the real service, so alpha:** Apple, Google, browser push services, the email providers, Meta's WhatsApp and Instagram, TikTok, Slack, Teams, Claude, and other agent platforms. The tests use local stand-ins, because real ones need your accounts. Try each with a test customer first.
 
 ## Known limitations
 
@@ -50,7 +52,7 @@ Beta, except what is listed under "Not tested with the real service", which is a
 - A webhook step calls one address per step and keeps up to 64 KB of its answer. Calls to one server are limited per tenant and minute; the limit is per server name, so two names for one server count apart.
 - A journey's own address takes 600 posts a minute unless set otherwise, whoever sends them. Keep it secret, and make a new one if it leaks.
 - Erasing a person removes them from past reports too.
-- Best send times learn by hour, for weekdays and weekends apart, not for each day of the week. Weekend is Saturday and Sunday everywhere. They learn from opens and clicks, which mail apps and scanners can blur; scanner opens are left out only when they come within two minutes of sending or the provider marks them. Everyone's pattern is worked out at most hourly per time zone, per server.
+- Best send times learn by hour, for weekdays and weekends apart, not for each day of the week. Weekend is Saturday and Sunday everywhere. They learn from opens, clicks and answers, which mail apps and scanners can blur; scanner opens are left out only when they come within two minutes of sending or the provider marks them. Everyone's pattern is worked out at most hourly per time zone, per server.
 - A backfill records history for analytics only. To replay late events into journeys that are still waiting, send them to `POST /v1/events`; a journey that already decided does not change its mind. A backfill of 100,000 rows takes minutes, row by row.
 - Asking whether an earlier message was opened looks at the last message that step sent in this run. A step that sends again in a loop is asked about its latest message.
 - An adaptive experiment shifts people between variants, so its report's confidence intervals are a guide, not a test. It steers by opens or clicks, not conversions.

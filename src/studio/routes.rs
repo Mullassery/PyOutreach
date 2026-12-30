@@ -66,7 +66,7 @@ pub fn public() -> Router<App> {
         .route("/studio/:file", get(|Path(f): Path<String>| page(f)))
 }
 
-const UI: [(&str, &str, &str); 7] = [
+const UI: [(&str, &str, &str); 8] = [
     (
         "index.html",
         "text/html; charset=utf-8",
@@ -96,6 +96,11 @@ const UI: [(&str, &str, &str); 7] = [
         "whatsapp.js",
         "text/javascript; charset=utf-8",
         include_str!("../../studio/whatsapp.js"),
+    ),
+    (
+        "connect.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../studio/connect.js"),
     ),
     (
         "app.css",

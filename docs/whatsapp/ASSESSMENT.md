@@ -55,7 +55,7 @@ Read at commits `9135820` (open-bsp-api), `b4a7205` (open-bsp-ui) and `ab865d3`
 | Campaigns | Recipients in a table, a daily messaging limit, pause on quality drops |
 | Tenancy | Organizations, enforced by row-level security; tokens are kept in the database |
 | Agents | Its own agent loop over several model APIs, with tools; an MCP server that can read, reply and publish |
-| A2A | Not in the source: no protocol code and no mention |
+| A2A | A comment names a file of types for it. No server or client that we found |
 | Tests | Mostly SQL and Deno tests of the functions |
 | Licence | API and UI: Unlicense (public domain). n8n node: MIT, © 2026 Matías Battocchia |
 
@@ -70,16 +70,17 @@ where those could be read.
 |---|---|---|
 | Cloud API payloads and error classes | Yes | Rebuilt in `channels/meta.rs` |
 | Webhook verification and signature | Yes | Rebuilt; a bad signature gets 401, as with our other webhooks |
-| Conversations and assignment | Yes | Rebuilt, smaller: no groups, no internal chat |
+| Conversations and assignment | Yes | Rebuilt: no groups and no internal chat |
 | Service window | Yes | Rebuilt, and checked again at the moment of sending |
 | Template copy and checks | Yes | Rebuilt; filled with PyOutreach's own Liquid |
 | Campaign tables and runner | Yes | Not taken: journeys do this |
 | Daily limit, pause on trouble | Yes | Rebuilt in the check before sending |
 | Tokens in the database | Yes | Not taken: they stay in the environment |
 | Row-level security | Yes | Not taken: every query names the tenant, as elsewhere here |
-| Agent loop with code and SQL tools | Yes | Not taken: too much power for a marketing system. Drafts and MCP tools instead |
+| Agent loop with code and SQL tools | Yes | Not taken: too much power for a marketing system. Drafts, answers within allowed topics, MCP tools, and agents of your own that can only answer ([CONNECT.md](../CONNECT.md)) |
 | MCP server | Yes | Rebuilt; its tools can propose and never send |
-| Billing, other social channels, history import | Yes | Out of scope |
+| Other social channels, history import, limits on use | Yes | Rebuilt later: see [OPENBSP_COMPARISON.md](OPENBSP_COMPARISON.md) |
+| Billing | Yes | Out of scope |
 
 ## 4. Design
 

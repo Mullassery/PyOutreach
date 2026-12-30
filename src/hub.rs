@@ -42,6 +42,68 @@ impl Hub {
     }
 }
 
+/// What came of telling PyCustomerHub something.
+#[derive(Debug, PartialEq)]
+pub enum Told {
+    Yes,
+    /// It will never take this, so asking again is pointless.
+    Refused(u16),
+}
+
+impl Hub {
+    /// Profiles whose phone number is this one, in digits with the country
+    /// code. The number goes in the body: addresses end up in logs. An older
+    /// PyCustomerHub has no such lookup, and then nobody is found.
+    pub async fn with_phone(&self, tenant: Uuid, digits: &str) -> anyhow::Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Found {
+            profile_ids: Vec<Uuid>,
+        }
+        let r = self
+            .http
+            .post(format!("{}/profiles/lookup", self.url))
+            .headers(crate::telemetry::headers())
+            .bearer_auth(&self.key)
+            .json(&json!({"tenant_id": tenant, "phone": format!("+{digits}")}))
+            .send()
+            .await?;
+        if [404, 405].contains(&r.status().as_u16()) {
+            return Ok(vec![]);
+        }
+        let found: Found = r
+            .error_for_status()
+            .context("PyCustomerHub could not look up a number")?
+            .json()
+            .await?;
+        Ok(found.profile_ids.iter().map(Uuid::to_string).collect())
+    }
+
+    /// Records that this person wants no marketing on WhatsApp.
+    pub async fn refuse_whatsapp(&self, tenant: Uuid, customer: &str) -> anyhow::Result<Told> {
+        let Ok(profile) = Uuid::parse_str(customer) else {
+            return Ok(Told::Refused(400));
+        };
+        let r = self
+            .http
+            .post(format!("{}/consent", self.url))
+            .headers(crate::telemetry::headers())
+            .bearer_auth(&self.key)
+            .json(
+                &json!({"tenant_id": tenant, "profile_id": profile, "purpose": "whatsapp", "granted": false,
+                "source": "whatsapp opt-out"}),
+            )
+            .send()
+            .await?;
+        match r.status().as_u16() {
+            s @ (400 | 404 | 410 | 422) => Ok(Told::Refused(s)),
+            _ => {
+                r.error_for_status().context("PyCustomerHub did not take a refusal")?;
+                Ok(Told::Yes)
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl ProfileSource for Hub {
     async fn profile(&self, tenant: Uuid, customer: &str) -> anyhow::Result<Value> {
@@ -52,6 +114,7 @@ impl ProfileSource for Hub {
         let Hub { http, url, key } = self;
         let response = http
             .get(format!("{url}/profiles/{id}?tenant_id={tenant}"))
+            .headers(crate::telemetry::headers())
             .bearer_auth(key)
             .send()
             .await?;
@@ -88,6 +151,7 @@ impl ConsentSource for Hub {
         let Hub { http, url, key } = self;
         let body: Body = http
             .post(format!("{url}/consent/decisions"))
+            .headers(crate::telemetry::headers())
             .bearer_auth(key)
             .json(&json!({"tenant_id": tenant, "profile_id": customer, "action": action}))
             .send()
@@ -129,6 +193,7 @@ impl ChannelSender for WebhookSender {
         let mut request = self
             .http
             .post(&self.url)
+            .headers(crate::telemetry::headers())
             .header("idempotency-key", message.id.to_string())
             .json(message);
         if let Some(t) = &self.token {

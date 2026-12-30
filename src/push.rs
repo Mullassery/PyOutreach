@@ -31,11 +31,19 @@ use uuid::Uuid;
 
 use crate::esp::{self, Email};
 use crate::intake::{lock_known, Event, Intake};
-use crate::outbox::{ChannelSender, Message, SendError};
+use crate::outbox::{ChannelSender, Message, SendError, MAX_UNANSWERED};
 use crate::{Error, Result};
 
 const CLIENT_TOKEN_SECONDS: i64 = 3600;
-const TIME_TO_LIVE_SECONDS: i64 = 86_400;
+/// The longest Google keeps a push for a phone that is off.
+const LONGEST_KEPT_SECONDS: i64 = 28 * 86_400;
+
+/// A phone that is off gets the push while the message is not too old.
+fn time_to_live(m: &Message) -> i64 {
+    (m.expires_at - Utc::now())
+        .num_seconds()
+        .clamp(3600, LONGEST_KEPT_SECONDS)
+}
 
 // ---- Tokens for the SDKs ----
 
@@ -540,8 +548,8 @@ impl Push {
         // FCM data values must all be strings, so every platform gets that.
         let data = json!({"title": title, "body": body, "link": link, "message_id": m.id, "receipt": receipt});
         let request = match d.platform {
-            Platform::Web => self.web_request(d, &data),
-            Platform::Android => self.fcm_request(d, &data).await,
+            Platform::Web => self.web_request(m, d, &data),
+            Platform::Android => self.fcm_request(m, d, &data).await,
             Platform::Ios => self.apns_request(m, d, title, body, &data).await,
         };
         let request = match request {
@@ -582,7 +590,7 @@ impl Push {
         }
     }
 
-    fn web_request(&self, d: &Target, data: &Value) -> anyhow::Result<Option<reqwest::RequestBuilder>> {
+    fn web_request(&self, m: &Message, d: &Target, data: &Value) -> anyhow::Result<Option<reqwest::RequestBuilder>> {
         let Some(web) = &self.web else { return Ok(None) };
         let keys: WebKeys = serde_json::from_value(d.keys.clone().unwrap_or_default())?;
         let origin = reqwest::Url::parse(&d.token)?.origin().ascii_serialization();
@@ -598,17 +606,24 @@ impl Push {
                 .post(&d.token)
                 .header("authorization", format!("vapid t={jwt}, k={}", web.public_key()))
                 .header("content-encoding", "aes128gcm")
-                .header("ttl", TIME_TO_LIVE_SECONDS)
+                .header("ttl", time_to_live(m))
+                // A repeat replaces one that still waits.
+                .header("topic", m.id.simple().to_string())
                 .body(body),
         ))
     }
 
-    async fn fcm_request(&self, d: &Target, data: &Value) -> anyhow::Result<Option<reqwest::RequestBuilder>> {
+    async fn fcm_request(
+        &self,
+        m: &Message,
+        d: &Target,
+        data: &Value,
+    ) -> anyhow::Result<Option<reqwest::RequestBuilder>> {
         let Some(fcm) = &self.fcm else { return Ok(None) };
         let access = fcm.access_token(&self.http).await.context("could not sign in to FCM")?;
         // Data only: the SDK shows it, so it can report that it was shown.
         let body = json!({"message": {"token": d.token, "data": data,
-            "android": {"priority": "HIGH", "ttl": format!("{TIME_TO_LIVE_SECONDS}s")}}});
+            "android": {"priority": "HIGH", "ttl": format!("{}s", time_to_live(m))}}});
         let url = format!("{}/v1/projects/{}/messages:send", fcm.base, fcm.account.project_id);
         Ok(Some(self.http.post(url).bearer_auth(access).json(&body)))
     }
@@ -635,7 +650,7 @@ impl Push {
                 .header("apns-priority", "10")
                 // A repeat replaces the first instead of showing twice.
                 .header("apns-collapse-id", m.id.to_string())
-                .header("apns-expiration", Utc::now().timestamp() + TIME_TO_LIVE_SECONDS)
+                .header("apns-expiration", Utc::now().timestamp() + time_to_live(m))
                 .json(&payload),
         ))
     }
@@ -675,7 +690,7 @@ impl ChannelSender for Push {
         // On a retry, devices that already answered are left alone.
         let targets: Vec<Target> = sqlx::query_as(
             "SELECT d.id, d.platform, d.token, d.keys FROM devices d LEFT JOIN push_deliveries p ON p.device_id=d.id AND p.message_id=$3
-             WHERE d.tenant_id=$1 AND d.customer_id=$2 AND d.disabled_at IS NULL AND (p.status IS NULL OR p.status='retry')",
+             WHERE d.tenant_id=$1 AND d.customer_id=$2 AND d.disabled_at IS NULL AND (p.status IS NULL OR p.status IN ('retry','unknown'))",
         )
         .bind(m.tenant_id)
         .bind(&m.customer_id)
@@ -709,8 +724,13 @@ impl ChannelSender for Push {
                 Answer::Gone(e) | Answer::Rejected(e) => rejected = Some(e),
             }
         }
-        // One device is enough: the person has been reached.
+        // One device is enough: the person has been reached. The others get a
+        // few more tries.
+        let again = m.attempts + 1 < MAX_UNANSWERED;
         match (accepted, retry, unknown, rejected) {
+            (1.., Some(e), ..) | (1.., _, Some(e), _) if again => Err(SendError::NotAccepted(format!(
+                "{accepted} device(s) reached, others not yet: {e}"
+            ))),
             (1.., ..) => Ok(Some(format!("{accepted} device(s)"))),
             (_, _, Some(e), _) => Err(SendError::NoAnswer(e)),
             (_, Some(e), _, _) => Err(SendError::NotAccepted(e)),
@@ -718,8 +738,9 @@ impl ChannelSender for Push {
         }
     }
 
+    /// The SDKs show a repeat in place of the first.
     async fn deduplicates(&self, _: Uuid, _: &str) -> crate::Result<bool> {
-        Ok(false)
+        Ok(true)
     }
 }
 
@@ -779,10 +800,11 @@ impl ChannelSender for Senders {
         }
     }
 
-    /// Push platforms and email providers do not promise it.
+    /// A repeated push replaces the first on the device. Email providers and
+    /// Meta do not promise it.
     async fn deduplicates(&self, tenant: Uuid, channel: &str) -> crate::Result<bool> {
         let own_route = match channel {
-            "push" => self.push.is_some(),
+            "push" if self.push.is_some() => return Ok(true),
             "email" => esp::get(&self.pool, tenant).await?.is_some(),
             "whatsapp" => crate::channels::accounts::exists(&self.pool, tenant).await?,
             _ => false,

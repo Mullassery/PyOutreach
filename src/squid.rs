@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::customers::{self, Change, Changed};
@@ -174,6 +174,7 @@ async fn apply(intake: &Intake, tenant: Uuid, e: &Envelope) -> Result<Value> {
             ),
             _ => return ignored("no_point_of_contact"),
         },
+        "automation" if action == "triggered" => return automation(intake, tenant, e).await,
         _ => return ignored("not_about_a_customer"),
     };
     let data: Map<String, Value> = fields
@@ -192,9 +193,68 @@ async fn apply(intake: &Intake, tenant: Uuid, e: &Envelope) -> Result<Value> {
     Ok(json!({"result": "applied", "event": r}))
 }
 
+/// A sales rule's own webhook. The event has the run's id, so a run that is
+/// tried again, with a new envelope, still counts once.
+async fn automation(intake: &Intake, tenant: Uuid, e: &Envelope) -> Result<Value> {
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    let at = |k: &str| e.data.get(k).cloned().unwrap_or_default();
+    let object = at("object").as_str().unwrap_or_default().to_lowercase();
+    let customer = match object.as_str() {
+        "person" | "people" => text(&at("id")),
+        _ => text(&at("record")["pointOfContactId"]).or_else(|| text(&at("record")["personId"])),
+    };
+    let Some(customer) = customer else {
+        return Ok(json!({"result": "ignored", "reason": "no_point_of_contact"}));
+    };
+    let event_id = match (text(&at("runId")), text(&at("ruleId"))) {
+        (Some(run), rule) => {
+            let name = format!("squid-crm:{tenant}:{}:{run}:{}", rule.unwrap_or_default(), at("id"));
+            let hash = Sha256::digest(name);
+            uuid::Builder::from_custom_bytes(hash[..16].try_into().expect("16 bytes")).into_uuid()
+        }
+        _ => e.id,
+    };
+    // Which rule and record, not the record itself, which can hold anything.
+    let event = Event {
+        event_id,
+        event_type: e.kind.clone(),
+        customer_id: customer,
+        occurred_at: e.occurred_at,
+        data: json!({"rule_id": at("ruleId"), "run_id": at("runId"), "object": object, "record_id": at("id")}),
+        batch_id: None,
+    };
+    let r: Received<_> = intake.receive(tenant, "squid-crm", event).await?;
+    Ok(json!({"result": "applied", "event": r}))
+}
+
+/// Squid-CRM may keep the calling code (`+49`) beside the number. Written as
+/// one, `0170 1234567` is +49170...; a number that has its code stays.
+fn phone(phones: &Value) -> Option<String> {
+    let text = |k: &str| phones[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let (number, code) = (text("primaryPhoneNumber")?, text("primaryPhoneCallingCode")?);
+    let code = code.trim_start_matches(['+', '0']);
+    if number.starts_with('+')
+        || number.starts_with("00")
+        || code.is_empty()
+        || !code.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    // Italian numbers keep their zero.
+    let rest = if code == "39" {
+        number
+    } else {
+        number.strip_prefix('0').unwrap_or(number)
+    };
+    Some(format!("+{code} {rest}"))
+}
+
 /// The whole person comes every time, so what is absent has been cleared.
 fn profile(data: &Map<String, Value>) -> Map<String, Value> {
-    let data = Value::Object(data.clone());
+    let mut data = Value::Object(data.clone());
+    if let Some(phone) = phone(&data["phones"]) {
+        data["phones"]["primaryPhoneNumber"] = json!(phone);
+    }
     let pick = |fields: &[(&str, &str)]| {
         let found: Map<String, Value> = fields
             .iter()

@@ -114,7 +114,9 @@ impl World {
         WhatsApp {
             intake: self.intake(),
             provider: Arc::new(provider),
+            hub: None,
             assistant_url: None,
+            connect: Default::default(),
         }
     }
     pub fn runner(&self) -> Runner {

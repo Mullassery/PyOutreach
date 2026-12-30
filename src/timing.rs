@@ -253,14 +253,20 @@ impl Wait {
     }
 
     /// Like `ends`, then moved to the customer's best hour if the wait asks
-    /// for it, with why.
-    pub fn ends_best(&self, root: &Value, now: DateTime<Utc>, hours: &crate::sendtime::Hours) -> (Ends, Value) {
+    /// for it, with why. `possible` rules out times for reasons of the message's.
+    pub fn ends_best(
+        &self,
+        root: &Value,
+        now: DateTime<Utc>,
+        hours: &crate::sendtime::Hours,
+        possible: impl Fn(DateTime<Utc>) -> bool,
+    ) -> (Ends, Value) {
         let planned = self.ends(root, now);
         match (&self.best_time, &planned) {
             (Some(best), Ends::At(t)) => {
                 let days: Vec<Weekday> = self.weekdays.iter().filter_map(|d| day(d)).collect();
                 let (t, why) = crate::sendtime::pick(best, hours, (*t).max(now), self.zone(root), |l| {
-                    days.is_empty() || days.contains(&l.weekday())
+                    (days.is_empty() || days.contains(&l.weekday())) && possible(l.with_timezone(&Utc))
                 });
                 (Ends::At(t), why)
             }
