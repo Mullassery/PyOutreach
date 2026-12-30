@@ -14,11 +14,11 @@
 [![Open Issues](https://img.shields.io/github/issues/Mullassery/PyOutreach)](https://github.com/Mullassery/PyOutreach/issues)
 <!-- badges:end -->
 
-Self-hosted customer journey orchestration that runs on nothing but Postgres.
+Self-hosted customer journeys, WhatsApp campaigns and a shared inbox, running on nothing but Postgres.
 
 ## What it is
 
-PyOutreach moves each customer through journeys you design: it waits, branches, reacts to what they do, calls your other systems, and sends email, push, SMS and [WhatsApp](#whatsapp). Every step is a database transaction, so a crash, a restart or a deploy never loses a customer or sends a message twice. Consent is checked just before every send, never earlier.
+PyOutreach moves each customer through journeys you design: it waits, branches, reacts to what they do, calls your other systems, and sends email, push, SMS and [WhatsApp](#whatsapp). When people write back, on WhatsApp, Instagram, TikTok or your website, their messages reach [one inbox](#one-inbox-for-people-and-ai-agents), where your team or an AI agent answers. Every step is a database transaction, so a crash, a restart or a deploy never loses a customer or sends a message twice. Consent is checked just before every send, never earlier.
 
 It is one Rust binary, one Postgres database, and a typed Python client. No Kafka, no Redis, no workflow engine to run beside it. It ships as `pyoutreach` on PyPI: the package holds both the server command and the client.
 
@@ -27,6 +27,8 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 - **Correct under failure.** A step, its history and the message it causes commit together. Workers hold leases with fencing tokens, and a message whose provider never answered is marked `unknown` instead of being guessed at. The test suite kills the server dozens of times mid-journey and checks that nothing was lost or repeated.
 - **Consent is a gate, not a filter.** Restrictions, consent records, topic choices, contact limits and quiet hours are checked under the customer's lock just before sending. A withdrawal stops a message that was already being prepared.
 - **Bad data does not reach customers.** Event contracts, quarantine with correct-and-release, entry limits, and undoing a whole bad load. A template value that is missing stops the message rather than sending "Hi ,".
+- **Conversations, not only sends.** Answers come back to the same place: they reach your team, can start or steer a journey, and a STOP on WhatsApp ends marketing there.
+- **AI agents propose, people approve.** An agent that connects from outside can read, draft and ask for a person, but it has no way to send. Automatic answers are off until you name the topics they may cover.
 - **Rehearse before going live.** A sandbox is a copy with its own customers and a clock you move forward. Only the exact version you rehearsed can be promoted.
 - **Yours to run.** Apache-2.0, self-hosted, and your customer data stays in your database.
 
@@ -42,8 +44,10 @@ It is one Rust binary, one Postgres database, and a typed Python client. No Kafk
 | **Smart delivery** | Send at the hour each customer usually reads, learned from their opens, clicks and answers for weekdays and weekends apart, and blended with everyone's. Limit it to weekdays or weekends. Adaptive experiments send more people the variant doing best, by Thompson sampling, while still exploring |
 | **Email** | SendGrid, Postmark, Mailgun, Resend, or any SMTP server, Amazon SES included. Their bounces, complaints and delivery reports are read, and dead addresses get no more. Open and click tracking, one-click unsubscribe, and a preference page in every email |
 | **Push** | Web, Android and iOS, with [SDKs](sdks) that report what was displayed and clicked. SMS through your delivery webhook |
-| **WhatsApp** (alpha) | Meta's Cloud API: approved templates in journeys and campaigns, delivery and read reports, opt-outs, and a team inbox. [More below](#whatsapp) |
-| **Connect** (alpha) | Customers on web chat, Instagram and TikTok, colleagues on Slack and Teams, and your own AI agents over A2A, MCP, LangGraph, CrewAI or HTTP, in one inbox under one set of rules. [How](docs/CONNECT.md) |
+| **WhatsApp** (alpha) | Meta's official Cloud API with your own business account: templates, campaigns, delivery and read reports, opt-outs. [More below](#whatsapp) |
+| **Inbox and channels** (alpha) | WhatsApp, web chat, Instagram and TikTok for customers, Slack and Teams for colleagues. [More below](#one-inbox-for-people-and-ai-agents) |
+| **AI agents** (alpha) | Drafts by Claude, your own agents over A2A, MCP, LangGraph, CrewAI, chat completions or HTTP, and agents that connect to PyOutreach. [How](docs/CONNECT.md#agents) |
+| **Message outcomes** | What became of each message, for Squid-CRM's timeline and PyCustomerHub's audiences, such as everyone a campaign did not reach |
 | **Governance** | Consent records, topics customers choose, restrictions, contact limits across journeys, quiet hours, holdouts, and transactional messages kept separate from marketing |
 | **Reports** | Screens and an API for funnels, paths, cohorts, retention, attribution, journey and step results, holdout lift and experiments, with confidence intervals. Late data counts as it arrives, history loads by backfill (JSON, NDJSON or CSV), and a freshness report says which days are still filling in |
 | **Operations** | Drafts and immutable published versions, inspection of every step a customer took and why, pause, resume, retry and cancel, sandboxes, roles for admins, designers, the inbox, colleagues' questions, agents, ingest and read-only keys, a versioned API, and errors, logs and traces for Datadog or any [OpenTelemetry](docs/OBSERVABILITY.md) tool. After an outage, messages go out by themselves, and a page shows what gave up and starts it again |
@@ -106,6 +110,8 @@ To run unreleased changes from `main`, install from the repository, which builds
 pip install git+https://github.com/Mullassery/PyOutreach
 uv tool install git+https://github.com/Mullassery/PyOutreach
 ```
+
+WhatsApp, the other channels, AI agents, message outcomes, the versioned API and OpenTelemetry are not in `0.2.1` on PyPI yet. The [changelog](CHANGELOG.md) lists what is unreleased.
 
 ## Quick start
 
@@ -175,7 +181,16 @@ Build the same journey on the canvas at `/studio`, or through the Python client 
 
 ### WhatsApp
 
-Journeys, campaigns and an inbox over WhatsApp's official API, with your own business account:
+Journeys, campaigns and conversations over WhatsApp's official API. **Alpha:** it is tested against a stand-in that answers as Meta documents, not against Meta itself, so begin with a test number. It is newer than the release on PyPI: [install from the repository](#installation).
+
+| | |
+|---|---|
+| **Numbers** | Several per tenant, with quality and daily limit checked. Businesses can connect their own on a page, and keep using the WhatsApp Business app on their phone with its past conversations brought in |
+| **Templates** | Write, change and delete them here, or fetch those you have at Meta. Each person gets their language if Meta approved it |
+| **Messages** | Text, pictures, video, documents, buttons, lists, links, locations, contacts and reactions. Incoming orders, edits, deletions, and which advertisement someone came from |
+| **Campaigns** | A check before the start, segments and holdouts, each person's best hour, and a daily number that grows only while it goes well. Pause, cancel, and results |
+| **Safeguards** | Consent, quiet hours, contact limits and Meta's 24-hour window, checked before sending. Campaigns stop by themselves when too many opt out or Meta marks the number or template as bad |
+| **Failures** | Webhooks are signed, stored before they are answered, and retried. A marketing message Meta held back is tried once more a day later. One that got no answer is marked `unknown`, never repeated by guessing |
 
 1. Make an app with WhatsApp in Meta's developer dashboard, and put its token, app secret and a verify token in the server's environment.
 2. Connect the number in the Studio under **WhatsApp**, and enter the address it shows as the webhook at Meta.
@@ -193,9 +208,32 @@ outreach.create_campaign({
 })
 ```
 
-Answers land in the inbox, where your team, a draft by Claude, or an agent of yours takes over. A person who writes STOP gets no more marketing from that moment. What became of each message shows on the person's timeline in Squid-CRM, and becomes audiences in PyCustomerHub, such as everyone a campaign did not reach.
+A person who writes STOP gets no more WhatsApp marketing. What became of each message shows on their timeline in Squid-CRM, and becomes audiences in PyCustomerHub. [docs/WHATSAPP.md](docs/WHATSAPP.md) has every step, and Docker files to run it.
 
-It has not been tried against Meta itself yet, so begin with a test number. [docs/WHATSAPP.md](docs/WHATSAPP.md) has every step.
+### One inbox for people and AI agents
+
+PyOutreach Connect brings every conversation into one inbox under one set of rules. Also **alpha**, tested against stand-ins only.
+
+| Who | Where they write | Who can answer |
+|---|---|---|
+| **Customers** | WhatsApp, Instagram, TikTok, a chat on your website | A person, Claude, or an AI agent of yours |
+| **Colleagues** | Slack, Microsoft Teams | A person, or an AI agent of yours |
+| **AI agents of others** | MCP or A2A | They read and propose. They never write to a customer |
+
+- **For your team**: assignment, notes, search, quick replies, files, pinning, replies scheduled for later, live updates, and handover to sales, which becomes a task in Squid-CRM.
+- **Answers without a person**: only about topics you name, only so many a day, and the first one each day says that it is automatic. An answer to a customer that mentions prices or payment, or has a link you did not give, waits for a person.
+- **Kept apart**: customers, colleagues and agents are different identities, with their own roles and permissions. A colleague never becomes a customer who gets marketing.
+- **Limits**: messages, looks by Claude and questions to agents are counted by month, and can be capped per tenant.
+
+```python
+outreach.add_channel("slack", "Company Slack", "T024BE7LD",
+    token_env="PYOUTREACH_SECRET_SLACK_BOT", secret_env="PYOUTREACH_SECRET_SLACK_SIGNING")
+
+outreach.register_agent("orders", "Order help", "a2a", "https://agents.example/orders",
+    parties=["customer"], may_answer=False)             # its answers are drafts
+```
+
+There are also [nodes for n8n](integrations/n8n-nodes-pyoutreach). [docs/CONNECT.md](docs/CONNECT.md) has every channel and agent platform.
 
 ### How it fits
 
@@ -208,7 +246,6 @@ PyCustomerHub ──audience changes──▶ PyReverseETL ──signed webhook,
 ```
 
 PyCustomerHub knows who the customer is; PyOutreach decides what happens next. What became of each message goes back through PyReverseETL to PyCustomerHub and to Squid-CRM's timeline. No product reads another's database: they share [versioned contracts](schemas/shared/README.md). Real-time events, merges and erasures come from PyCustomerHub directly, in its signed webhook.
-
 
 | | |
 |---|---|
@@ -239,6 +276,7 @@ PyCustomerHub knows who the customer is; PyOutreach decides what happens next. W
 - One email provider per tenant. Its bounce and complaint reports need [setting up](docs/INTEGRATIONS.md#email-providers-reports).
 - Nothing is deleted by age until you set an archive policy; until then it is kept until the person is erased.
 - Opens are counted from an image, which mail scanners and privacy features load too, so opens and clicks run high.
+- WhatsApp has no carousel templates, and voice messages are not written down. TikTok carries text only. Posts and comments on Instagram and TikTok are not read.
 - The Studio is tested in a desktop browser and is in English only.
 
 The full list is in [docs/STATUS.md](docs/STATUS.md#known-limitations).
@@ -255,7 +293,7 @@ cargo clippy --all-targets -- -D warnings
 
 The Python package's tests run the installed server: `pip install .` then `PYOUTREACH_TEST_DATABASE_URL=... python tests/python/test_pyoutreach.py`.
 
-Ideas were studied from Dittofeed, Adobe Journey Optimizer, Braze, Iterable, Customer.io, Laudspeaker, Novu and OpenBSP. No code was taken from any of them.
+Ideas were studied from other journey, messaging and inbox products. No code was taken from any of them.
 
 ## Related projects
 
