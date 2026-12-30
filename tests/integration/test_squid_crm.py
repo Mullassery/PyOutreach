@@ -13,7 +13,6 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "python"))
@@ -41,19 +40,14 @@ class SquidTest(unittest.TestCase):
         port = free_port()
         cls.url = f"http://127.0.0.1:{port}"
         env = {**os.environ, "DATABASE_URL": os.environ["SQUID_TEST_DATABASE_URL"], "APP_SECRET": "x" * 40,
-               "BIND_ADDR": f"127.0.0.1:{port}", "RUST_LOG": "error"}
+               "BIND_ADDR": f"127.0.0.1:{port}", "RUST_LOG": "error", "HTTP_JOB_ALLOWED_HOSTS": "127.0.0.1"}
         cls.squid = subprocess.Popen([os.environ["SQUID_BIN"]], env=env)
         cls.addClassCleanup(cls.squid.kill)
         eventually(cls.up, "Squid-CRM starts")
         owner = {"email": "owner@example.com", "password": "a-test-password", "workspaceName": "Shop"}
         new = cls.crm("POST", "/auth/signup", owner)
         cls.token = new["tokens"]["accessOrWorkspaceAgnosticToken"]["token"]
-        key = cls.graphql("mutation($input: CreateApiKeyInput!) { createApiKey(input: $input) { id } }",
-                          {"input": {"name": "tests", "expiresAt": "2035-01-01T00:00:00.000Z",
-                                     "roleId": str(uuid.uuid4())}})["createApiKey"]["id"]
-        cls.login, cls.token = cls.token, cls.graphql(
-            "mutation($id: UUID!, $at: String!) { generateApiKeyToken(apiKeyId: $id, expiresAt: $at) { token } }",
-            {"id": key, "at": "2035-01-01T00:00:00.000Z"})["generateApiKeyToken"]["token"]
+        cls.login, cls.token = cls.token, cls.api_key()
         cls.world = World()
         workspaces = {new["workspace"]["id"]: {"tenant_id": TENANT, "secrets": [SECRET]}}
         cls.server = Server(cls.world, PYOUTREACH_HUB_URL="", PYOUTREACH_SQUID_CRM_WORKSPACES=json.dumps(workspaces))
@@ -82,6 +76,15 @@ class SquidTest(unittest.TestCase):
         reply = cls.crm("POST", "/metadata", {"query": query, "variables": variables})
         assert not reply.get("errors"), reply
         return reply["data"]
+
+    @classmethod
+    def api_key(cls):
+        """One for a program, with an administrator's role."""
+        role = next(r["id"] for r in cls.graphql("{ getRoles { id label } }", {})["getRoles"] if r["label"] == "Admin")
+        key = cls.graphql("mutation($input: CreateApiKeyInput!) { createApiKey(input: $input) { id } }",
+                          {"input": {"name": "tests", "expiresAt": "2035-01-01T00:00:00.000Z", "roleId": role}})["createApiKey"]["id"]
+        return cls.graphql("mutation($id: UUID!, $at: String!) { generateApiKeyToken(apiKeyId: $id, expiresAt: $at) { token } }",
+                           {"id": key, "at": "2035-01-01T00:00:00.000Z"})["generateApiKeyToken"]["token"]
 
     def person(self, first, email):
         body = {"name": {"firstName": first, "lastName": "Lee"}, "emails": {"primaryEmail": email}}

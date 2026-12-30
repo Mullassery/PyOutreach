@@ -225,6 +225,7 @@ impl Journeys<'_> {
                 });
             }
         }
+        self.resolve_whatsapp(tx, graph, &mut issues).await?;
         let retired: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM audiences WHERE tenant_id=$1 AND audience_id=ANY($2) AND retired_at IS NOT NULL FOR SHARE",
         )
@@ -243,6 +244,45 @@ impl Journeys<'_> {
         Ok((issues, versions))
     }
 
+    /// Templates tied to Meta's must be approved there and fit the purpose.
+    async fn resolve_whatsapp(&self, tx: &mut Tx<'_>, graph: &Graph, issues: &mut Vec<Issue>) -> Result<()> {
+        for n in &graph.nodes {
+            let crate::graph::NodeKind::Message { template, purpose, .. } = &n.kind else {
+                continue;
+            };
+            // Sandboxes have no number, so there is nothing to compare with.
+            let at_meta: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT t.whatsapp->>'name', m.status, m.category FROM (SELECT whatsapp FROM templates WHERE tenant_id=$1 AND key=$2
+                    ORDER BY version DESC LIMIT 1) t JOIN whatsapp_accounts a ON a.tenant_id=$1 AND a.main
+                 LEFT JOIN whatsapp_templates m ON m.tenant_id=$1 AND m.name=t.whatsapp->>'name' AND m.language=t.whatsapp->>'language'
+                 WHERE t.whatsapp IS NOT NULL AND t.whatsapp <> 'null'",
+            )
+            .bind(self.tenant)
+            .bind(template)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let message = match at_meta {
+                None => continue,
+                Some((name, None, _)) => format!("Meta no longer has the template '{name}'"),
+                Some((name, Some(status), _)) if status != "APPROVED" => {
+                    format!("the template '{name}' is {} at Meta", status.to_lowercase())
+                }
+                Some((name, _, Some(category)))
+                    if category == "MARKETING" && *purpose == crate::graph::Purpose::Transactional =>
+                {
+                    format!("Meta counts the template '{name}' as marketing, so this step's purpose must be marketing")
+                }
+                _ => continue,
+            };
+            issues.push(Issue {
+                code: "template",
+                node: Some(n.id.clone()),
+                message,
+            });
+        }
+        Ok(())
+    }
+
     /// Everything wrong with a draft, without publishing it.
     pub async fn check(&self, draft: &Value) -> Result<(Vec<Issue>, Vec<String>)> {
         let graph = match Graph::parse_and_validate(draft) {
@@ -259,7 +299,7 @@ impl Journeys<'_> {
     /// never been seen here, usually a misspelt name or a missing integration.
     pub async fn warnings(&self, graph: &Graph) -> Result<Vec<String>> {
         let unseen_events: Vec<String> = sqlx::query_scalar(
-            "SELECT t FROM unnest($2::text[]) t WHERE t NOT LIKE 'audience.%' AND t NOT LIKE 'push.%'
+            "SELECT t FROM unnest($2::text[]) t WHERE t NOT LIKE 'audience.%' AND t NOT LIKE 'push.%' AND t NOT LIKE 'whatsapp.%'
                AND NOT EXISTS (SELECT 1 FROM event_contracts c WHERE c.tenant_id=$1 AND c.event_type=t)
                AND NOT EXISTS (SELECT 1 FROM event_inbox e WHERE e.tenant_id=$1 AND e.event_type=t)",
         )
@@ -274,6 +314,21 @@ impl Journeys<'_> {
         .bind(graph.audiences().into_iter().collect::<Vec<_>>())
         .fetch_all(self.pool)
         .await?;
+        let everyone = matches!(
+            &graph.trigger,
+            crate::graph::Trigger::Schedule { audience_id: None, .. }
+        );
+        let nobody = everyone
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM customers WHERE tenant_id=$1 AND NOT archived)",
+            )
+            .bind(self.tenant)
+            .fetch_one(self.pool)
+            .await?;
+        let nobody = nobody.then(|| {
+            "no customers are stored here, so a schedule for everyone reaches nobody: with PyCustomerHub, choose an audience"
+                .to_string()
+        });
         Ok(unseen_events
             .into_iter()
             .map(|t| format!("no '{t}' event has ever arrived and it has no contract"))
@@ -282,6 +337,7 @@ impl Journeys<'_> {
                     .into_iter()
                     .map(|t| format!("audience '{t}' has never been synced or imported")),
             )
+            .chain(nobody)
             .collect())
     }
 

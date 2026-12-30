@@ -1,0 +1,16 @@
+{
+  "name": "n8n-nodes-pyoutreach",
+  "version": "0.1.0",
+  "description": "Answer conversations, start journeys, ask agents and react to outcomes in PyOutreach",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/Mullassery/PyOutreach.git", "directory": "integrations/n8n-nodes-pyoutreach" },
+  "keywords": ["n8n-community-node-package"],
+  "files": ["credentials", "nodes"],
+  "scripts": { "test": "node --test" },
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "credentials": ["credentials/PyOutreachApi.credentials.js"],
+    "nodes": ["nodes/PyOutreach/PyOutreach.node.js", "nodes/PyOutreach/PyOutreachTrigger.node.js"]
+  },
+  "peerDependencies": { "n8n-workflow": "*" }
+}

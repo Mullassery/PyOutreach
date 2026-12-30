@@ -6,10 +6,13 @@ use std::time::Duration;
 use anyhow::Context;
 use pyoutreach::api::{router, App};
 use pyoutreach::auth::Keys;
+use pyoutreach::channels::meta::MetaCloudProvider;
+use pyoutreach::channels::{Provider, WhatsApp};
 use pyoutreach::clock::Clock;
 use pyoutreach::customers::Standalone;
 use pyoutreach::esp::Email;
 use pyoutreach::hub::{Hub, WebhookSender};
+use pyoutreach::intake::Intake;
 use pyoutreach::outbox::{ConsentSource, Outbox};
 use pyoutreach::push::{new_vapid_keys, Apns, Fcm, Push, Senders, WebPush, WEB_PUSH_HOSTS};
 use pyoutreach::quality;
@@ -33,7 +36,8 @@ Usage: pyoutreach <command>
 Settings (environment variables):
   DATABASE_URL                     Postgres connection (required)
   PYOUTREACH_API_KEYS              JSON: {\"<key>\": {\"name\", \"tenant_id\", \"role\"}} (required by the API)
-                                   role: admin, ingest, read_only or designer
+                                   role: admin, ingest, read_only, designer, inbox, helpdesk or ai_agent; or instead
+                                   permissions: engagement.read, .execute, .admin
   PYOUTREACH_BIND                  Address to listen on (default 127.0.0.1:8088)
   PYOUTREACH_HUB_URL               PyCustomerHub address, for profiles and consent. Without it,
                                    PyOutreach keeps its own
@@ -48,7 +52,8 @@ Settings (environment variables):
   PYOUTREACH_DELIVERY_URL          Where messages without their own provider are posted
   PYOUTREACH_DELIVERY_TOKEN        Bearer token for that address
   PYOUTREACH_DELIVERY_DEDUPLICATES Set to 1 if it honours Idempotency-Key
-  PYOUTREACH_SECRET_<NAME>         Keys that an email provider's settings or a webhook step can refer to
+  PYOUTREACH_SECRET_<NAME>         Keys that an email provider's or WhatsApp's settings, or a webhook step,
+                                   can refer to
   PYOUTREACH_TENANT_SECRETS        JSON: {\"<tenant id>\": [\"<NAME>\"]}, which tenant may use each of those.
                                    Required when there are any
   PYOUTREACH_CLIENT_SECRET         Turns on push; at least 32 random characters
@@ -61,8 +66,16 @@ Settings (environment variables):
   PYOUTREACH_APNS_KEY_ID, PYOUTREACH_APNS_TEAM_ID, PYOUTREACH_APNS_TOPIC (bundle id)
   PYOUTREACH_APNS_SANDBOX          Set to 1 for development builds
   PYOUTREACH_APNS_URL              Another address to use instead of Apple's, for tests
+  PYOUTREACH_META_APP_ID           With _APP_SECRET, _CONFIG_ID and _VERIFY_TOKEN: your Meta app, so that
+                                   businesses can connect their number on a page
+  PYOUTREACH_VAULT_KEY             Encrypts the tokens of numbers connected that way (32 characters or more)
+  PYOUTREACH_PRIVATE_AGENTS        Set to 1 to let registered agents and lookups be on your own network, or without https
+  PYOUTREACH_MONTHLY_LIMITS        What a tenant may use in a month, as JSON (see docs/CONNECT.md)
+  PYOUTREACH_META_API_VERSION      Version of Meta's API for WhatsApp (default v25.0)
+  PYOUTREACH_META_URL              Another address to use instead of Meta's, for tests
   PYOUTREACH_METRICS_TOKEN         Turns on /metrics for Prometheus, which must send it as a bearer token
   PYOUTREACH_POLL_MS               Worker poll interval (default 500)
+  OTEL_EXPORTER_OTLP_ENDPOINT      Sends errors, logs and traces there (OTLP, see docs/OBSERVABILITY.md)
   RUST_LOG                         Log level (default info)";
 
 fn var(name: &str) -> Option<String> {
@@ -92,11 +105,16 @@ async fn main() -> anyhow::Result<()> {
         }
         other => anyhow::bail!("unknown command '{other}'\n\n{HELP}"),
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_writer(std::io::stderr)
-        .init();
+    let telemetry = pyoutreach::telemetry::start("pyoutreach", env!("CARGO_PKG_VERSION"), "info")?;
+    let ended = run(api, worker).await;
+    if let Err(e) = &ended {
+        tracing::error!(error = format!("{e:#}"), "stopped by an error");
+    }
+    telemetry.stop().await;
+    ended
+}
 
+async fn run(api: bool, worker: bool) -> anyhow::Result<()> {
     // Check settings before touching the database.
     let database = var("DATABASE_URL").context("set DATABASE_URL")?;
     let keys = if api {
@@ -109,6 +127,12 @@ async fn main() -> anyhow::Result<()> {
         for name in pyoutreach::secrets::check().map_err(anyhow::Error::msg)? {
             tracing::warn!("PYOUTREACH_SECRET_{name} is not assigned to any tenant in PYOUTREACH_TENANT_SECRETS");
         }
+    }
+    pyoutreach::connect::usage::check().map_err(anyhow::Error::msg)?;
+    let connect = pyoutreach::connect::Connect::from_env();
+    let connects = pyoutreach::channels::signup::Platform::read().map_err(anyhow::Error::msg)?;
+    if api && connects.is_some() {
+        var("PYOUTREACH_PUBLIC_URL").context("connecting WhatsApp numbers on a page needs PYOUTREACH_PUBLIC_URL")?;
     }
     let hub_url = var("PYOUTREACH_HUB_URL");
     // The older name, from before Squid-CRM's rename, still works.
@@ -154,15 +178,19 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let clock = Clock::default();
+    let mut meta =
+        MetaCloudProvider::with_version(var("PYOUTREACH_META_API_VERSION")).context("PYOUTREACH_META_API_VERSION")?;
+    meta.api_base = var("PYOUTREACH_META_URL").map(|u| u.trim_end_matches('/').to_string());
+    let meta: Arc<dyn Provider> = Arc::new(meta);
+    let hub = hub_url
+        .as_ref()
+        .map(|url| Arc::new(Hub::new(url, var("PYOUTREACH_HUB_API_KEY").unwrap_or_default())));
     let (stop, stopped) = watch::channel(false);
     let mut tasks = vec![];
     if worker {
         let poll = Duration::from_millis(var("PYOUTREACH_POLL_MS").map_or(Ok(500), |v| v.parse())?);
-        let (profiles, consent): (Arc<dyn ProfileSource>, Arc<dyn ConsentSource>) = match &hub_url {
-            Some(url) => {
-                let hub = Arc::new(Hub::new(url, var("PYOUTREACH_HUB_API_KEY").unwrap_or_default()));
-                (hub.clone(), hub)
-            }
+        let (profiles, consent): (Arc<dyn ProfileSource>, Arc<dyn ConsentSource>) = match &hub {
+            Some(hub) => (hub.clone(), hub.clone()),
             None => {
                 tracing::info!(
                     "PYOUTREACH_HUB_URL is not set: using the customer profiles and permissions stored here"
@@ -188,6 +216,17 @@ async fn main() -> anyhow::Result<()> {
                 async move { r.run_due(n).await }
             },
         )));
+        let whatsapp = WhatsApp {
+            intake: Intake {
+                pool: pool.clone(),
+                clock: clock.clone(),
+                tag_salt: var("PYOUTREACH_PYTAGSHIELD_SALT"),
+            },
+            provider: meta.clone(),
+            hub: hub.clone(),
+            assistant_url: None,
+            connect: connect.clone(),
+        };
         let delivery = var("PYOUTREACH_DELIVERY_URL").map(|url| {
             let dedup = var("PYOUTREACH_DELIVERY_DEDUPLICATES").as_deref() == Some("1");
             WebhookSender::new(url, var("PYOUTREACH_DELIVERY_TOKEN"), dedup)
@@ -201,6 +240,7 @@ async fn main() -> anyhow::Result<()> {
                 pool: pool.clone(),
                 push: push_platforms(&pool, client_secret.clone(), web_push)?,
                 email: Email::default(),
+                whatsapp: whatsapp.clone(),
                 delivery,
                 tracking: tracking.clone(),
             }),
@@ -215,6 +255,77 @@ async fn main() -> anyhow::Result<()> {
             move |n| {
                 let o = outbox.clone();
                 async move { o.deliver_due(n).await }
+            },
+        )));
+        let wa = whatsapp.clone();
+        tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
+            "whatsapp-reports",
+            50,
+            poll,
+            stopped.clone(),
+            move |n| {
+                let wa = wa.clone();
+                async move { wa.process_due(n).await }
+            },
+        )));
+        let wa = whatsapp.clone();
+        tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
+            "replies",
+            20,
+            poll,
+            stopped.clone(),
+            move |n| {
+                let wa = wa.clone();
+                async move { wa.send_due(n).await }
+            },
+        )));
+        let wa = whatsapp.clone();
+        tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
+            "automatic-answers",
+            10,
+            poll,
+            stopped.clone(),
+            move |n| {
+                let wa = wa.clone();
+                async move { wa.answer_due(n).await }
+            },
+        )));
+        let wa = whatsapp.clone();
+        tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
+            "agent-questions",
+            20,
+            poll,
+            stopped.clone(),
+            move |n| {
+                let wa = wa.clone();
+                async move { wa.ask_agents(n).await }
+            },
+        )));
+        let wa = whatsapp.clone();
+        tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
+            "whatsapp-files",
+            10,
+            Duration::from_secs(5),
+            stopped.clone(),
+            move |n| {
+                let wa = wa.clone();
+                async move { wa.keep_files(n).await }
+            },
+        )));
+        tasks.push(tokio::spawn(poll_loop(
+            pool.clone(),
+            "whatsapp-upkeep",
+            i64::MAX,
+            Duration::from_secs(30),
+            stopped.clone(),
+            move |_| {
+                let wa = whatsapp.clone();
+                async move { wa.upkeep().await }
             },
         )));
         let db = pool.clone();
@@ -255,23 +366,32 @@ async fn main() -> anyhow::Result<()> {
             client_secret,
             push_hosts: WEB_PUSH_HOSTS.iter().map(|h| h.to_string()).collect(),
             vapid_public_key,
-            standalone: hub_url.is_none(),
+            standalone: hub.is_none(),
+            hub: hub.clone(),
             squid: Arc::new(squid),
             tracking,
-            profiles: match &hub_url {
-                Some(url) => Arc::new(Hub::new(url, var("PYOUTREACH_HUB_API_KEY").unwrap_or_default())),
+            profiles: match &hub {
+                Some(hub) => hub.clone(),
                 None => Arc::new(Standalone(app_pool.clone())),
             },
             email: Email::default(),
+            whatsapp: meta,
+            assistant_url: None,
             metrics_token: var("PYOUTREACH_METRICS_TOKEN"),
+            live: Default::default(),
+            connect,
         };
+        let live = app.live.clone();
         let bind = var("PYOUTREACH_BIND").unwrap_or_else(|| "127.0.0.1:8088".into());
         let listener = tokio::net::TcpListener::bind(&bind)
             .await
             .with_context(|| format!("could not listen on {bind}"))?;
         tracing::info!("listening on http://{}", listener.local_addr()?);
         axum::serve(listener, router(app))
-            .with_graceful_shutdown(shutdown())
+            .with_graceful_shutdown(async move {
+                shutdown().await;
+                live.close();
+            })
             .await?;
     } else {
         shutdown().await;

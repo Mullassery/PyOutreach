@@ -20,6 +20,8 @@
 //!   Studio's pages for journeys, reports and email are in `studio/`.
 //! * `variants`: adaptive experiments, which shift people to the best variant.
 //! * `analytics`, `tracking`: what happened, who converted, and why.
+//! * `channels`: two-way messaging, now WhatsApp: conversations, provider
+//!   reports, campaigns, and what AI agents may do.
 //! * `api`, `auth`: HTTP.
 
 pub mod analytics;
@@ -28,10 +30,13 @@ pub mod archive;
 pub mod audiences;
 pub mod auth;
 pub mod canonical;
+pub mod channels;
 pub mod clock;
 pub mod condition;
+pub mod connect;
 pub mod consent;
 pub mod customers;
+pub mod engagement;
 pub mod esp;
 pub mod executions;
 pub mod feedback;
@@ -47,6 +52,7 @@ pub mod privacy;
 pub mod push;
 pub mod quality;
 pub mod quiet;
+pub mod recovery;
 pub mod runner;
 pub mod sandbox;
 pub mod schedules;
@@ -54,10 +60,13 @@ pub mod secrets;
 pub mod sendtime;
 pub mod squid;
 pub mod studio;
+pub mod telemetry;
 pub mod templates;
 pub mod timing;
 pub mod tracking;
 pub mod variants;
+pub mod vault;
+pub mod versioned;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 

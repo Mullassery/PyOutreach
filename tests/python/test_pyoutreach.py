@@ -291,6 +291,57 @@ class PackageTest(unittest.TestCase):
         self.client.unpublish(live["journey_id"])
         self.client.delete_sandbox(box)
 
+    def test_whatsapp_and_campaigns(self):
+        """The client's calls fit the server. Without a number nothing can be sent."""
+        setup = self.client.whatsapp()
+        self.assertIsNone(setup["account"])
+        self.assertEqual(setup["webhook_path"], f"/v1/webhooks/whatsapp/{TENANT}")
+        with self.assertRaises(OutreachError) as e:
+            self.client.set_whatsapp("1", "2", token_env="PYOUTREACH_SECRET_NOT_MINE", app_secret_env="PYOUTREACH_SECRET_A", verify_token_env="PYOUTREACH_SECRET_B")
+        self.assertEqual(e.exception.status, 422)
+        for listing in (self.client.whatsapp_templates(), self.client.conversations(unread=True, q="tea"), self.client.campaigns(), self.client.proposals()):
+            self.assertEqual(listing, [])
+        nobody = str(uuid.uuid4())
+        for call in (
+            lambda: self.client.conversation_messages(nobody),
+            lambda: self.client.reply(nobody, "hello", send_at=datetime.now(timezone.utc) + timedelta(hours=1)),
+            lambda: self.client.cancel_reply(nobody, nobody),
+            lambda: self.client.hand_over(nobody, "wants an offer", to="sales"),
+            lambda: self.client.agent_task(nobody),
+            lambda: self.client.campaign(nobody),
+            lambda: self.client.control_campaign(nobody, "pause"),
+            lambda: self.client.decide(nobody, True),
+        ):
+            with self.assertRaises(OutreachError) as e:
+                call()
+            self.assertEqual(e.exception.status, 404)
+        for call in (self.client.check_campaign, self.client.create_campaign):
+            with self.assertRaises(OutreachError) as e:
+                call({"name": "x", "everyone": True, "template": "nope"})
+            self.assertEqual(e.exception.status, 404)
+
+    def test_channels_agents_and_the_backlog(self):
+        chat = self.client.add_channel("web_chat", "Website", "website", anonymous=True)
+        self.assertIn(chat["id"], [c["id"] for c in self.client.channels()])
+        self.client.register_agent("helper", "Helper", "http", "https://agent.example/ask", parties=["customer"])
+        self.assertEqual([a["key"] for a in self.client.agents()], ["helper"])
+        with self.assertRaises(OutreachError) as e:
+            self.client.ask_agent("nobody", "hello?")
+        self.assertEqual(e.exception.status, 404)
+        self.assertEqual(self.client.whatsapp_numbers(), [])
+        for call in (self.client.whatsapp_signup_link, lambda: self.client.create_whatsapp_template({"name": "a", "language": "en", "category": "UTILITY", "body": "Hi"})):
+            with self.assertRaises(OutreachError):
+                call()
+        self.assertIsNotNone(self.client.usage())
+        self.assertIn("items", self.client.message_outcomes(limit=10))
+        self.assertIn("waiting", self.client.backlog())
+        self.client.retry_runs(str(uuid.uuid4()))
+        self.client.resend(message_ids=[str(uuid.uuid4())])
+        with self.assertRaises(OutreachError):
+            self.client.resend(message_ids=[str(uuid.uuid4())], statuses=["unknown"])
+        self.client.link_customer("linked-1", "linked-2")
+        self.assertIn("own", self.client.best_time("linked-1", goal="reply", channel="whatsapp"))
+
     def test_survives_being_killed(self):
         """Kills the server over and over while customers move through."""
         journey = self.client.create_journey("durable", two_step("order.placed"))

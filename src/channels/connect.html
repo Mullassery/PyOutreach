@@ -1,0 +1,35 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Connect WhatsApp</title>
+<style nonce="NONCE">body{font:16px/1.5 system-ui;max-width:32rem;margin:10vh auto;padding:0 1rem}button{font:inherit;padding:.6rem 1.2rem}</style>
+<h1>Connect WhatsApp</h1>
+<p>This lets PyOutreach send and receive messages for your business number. Meta asks you to sign in, and to choose the number.</p>
+<p><button id="go" disabled>Continue with Meta</button></p>
+<p id="say" role="status"></p>
+<script nonce="NONCE">
+const S = SETTINGS, say = t => { document.getElementById("say").textContent = t; }, go = document.getElementById("go");
+let told = {}, code = null, sent = false;
+async function finish() {
+  if (sent || !code || !told.waba_id) return;
+  sent = true; go.disabled = true; say("Connecting. This takes a few seconds.");
+  try {
+    const r = await fetch(location.pathname, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code, waba_id: told.waba_id, phone_number_id: told.phone_number_id || null }) });
+    const b = await r.json();
+    if (!r.ok) throw new Error(typeof b.error === "string" ? b.error : "That did not work.");
+    say("Connected" + (b.phone ? ": " + b.phone : "") + "." + (b.pin ? " Write down this PIN, which Meta asks for if the number is moved: " + b.pin + ". It is not shown again." : "") + " You can close this page.");
+  } catch (e) { say(e.message); sent = false; code = null; go.disabled = false; }
+}
+addEventListener("message", e => {
+  let host; try { host = new URL(e.origin); } catch { return; }
+  if (host.protocol !== "https:" || !(host.hostname === "facebook.com" || host.hostname.endsWith(".facebook.com"))) return;
+  let d; try { d = JSON.parse(e.data); } catch { return; }
+  if (!d || d.type !== "WA_EMBEDDED_SIGNUP") return;
+  if (d.event === "CANCEL" || d.event === "ERROR") { say(d.data && d.data.error_message || "It was not finished."); return; }
+  told = d.data || {}; finish();
+});
+window.fbAsyncInit = () => { FB.init({ appId: S.app_id, autoLogAppEvents: false, xfbml: false, version: S.version }); go.disabled = false; };
+go.addEventListener("click", () => FB.login(r => { code = r.authResponse && r.authResponse.code; if (code) finish(); else say("It was not finished."); },
+  { config_id: S.config_id, response_type: "code", override_default_response_type: true,
+    extras: { setup: {}, sessionInfoVersion: "3", featureType: S.phone_app ? "whatsapp_business_app_onboarding" : "" } }));
+</script>
+<script nonce="NONCE" async defer crossorigin="anonymous" src="https://connect.facebook.net/en_US/sdk.js"></script>
+</html>

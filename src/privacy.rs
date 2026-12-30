@@ -523,6 +523,7 @@ const HELD_IN: &[&str] = &[
     "topic_choices",
     "analytics_events",
     "suppressed_addresses",
+    "conversations",
 ];
 
 async fn known(pool: &PgPool, tenant: Uuid, id: &str) -> Result<bool> {
@@ -613,6 +614,13 @@ async fn export(pool: &PgPool, tenant: Uuid, ids: &[String]) -> Result<Value> {
             'medium', medium, 'campaign', campaign_id, 'channel', channel, 'revenue', revenue, 'currency', currency, 'properties', properties) v
             FROM analytics_events WHERE tenant_id=$1
             AND (customer_id=ANY($2) OR (customer_id IS NULL AND anonymous_id=ANY($2))) ORDER BY occurred_at"),
+        ("conversations", "SELECT jsonb_build_object('channel', c.channel, 'contact', c.contact, 'name', c.contact_name, 'summary', c.summary,
+            'intent', c.intent, 'direction', m.direction, 'kind', m.kind, 'text', m.body, 'status', m.status, 'at', m.created_at) v
+            FROM conversations c LEFT JOIN conversation_messages m ON m.conversation_id=c.id
+            WHERE c.tenant_id=$1 AND c.customer_id=ANY($2) ORDER BY m.created_at"),
+        ("asked_of_agents", "SELECT jsonb_build_object('agent', t.agent, 'question', t.question, 'with', t.input, 'answer', t.answer, 'at', t.created_at) v
+            FROM agent_tasks t JOIN conversations c ON c.id=t.conversation_id
+            WHERE t.tenant_id=$1 AND c.tenant_id=$1 AND c.customer_id=ANY($2) ORDER BY t.created_at"),
         ("restrictions", "SELECT jsonb_build_object('scope', scope, 'created_at', created_at) v
             FROM processing_restrictions WHERE tenant_id=$1 AND customer_id=ANY($2)"),
     ] {

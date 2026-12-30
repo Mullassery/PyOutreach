@@ -1,8 +1,8 @@
 """The whole audience route, every part real:
 
-an event -> PyCustomerHub (API and worker) -> its pyoutreach_audience_changes
-view -> the pyreverseetl command -> PyOutreach -> a message, with the profile
-and the consent decision read back from PyCustomerHub.
+an event -> PyCustomerHub (API and worker) -> its /audiences/changes -> the
+pyreverseetl command -> PyOutreach -> a message, with the profile and the
+consent decision read back from PyCustomerHub.
 
 Needs what test_pycustomerhub.py needs, and PYREVERSEETL_BIN: the pyreverseetl
 command.
@@ -20,21 +20,19 @@ import unittest
 import uuid
 from pathlib import Path
 from subprocess import run
-from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 import test_pycustomerhub as hub  # noqa: E402
-from test_pycustomerhub import HUB_DB, KEY, TENANT, eventually, sql  # noqa: E402
+from test_pycustomerhub import KEY, TENANT, eventually, sql  # noqa: E402
 
 
 class AudienceRoute(hub.HubTest):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.key = base64.urlsafe_b64encode(os.urandom(32)).decode()
-        db = urlsplit(HUB_DB)
-        self.etl("create-workflow", "audiences", "Audience changes", "postgres", "pyoutreach_audience_changes",
-                 "--source-config", json.dumps({"host": db.hostname, "port": db.port or 5432, "database": db.path[1:],
-                                                "username": db.username, "password": db.password or ""}))
+        self.etl("create-workflow", "audiences", "Audience changes", "api", "changes", "--source-config", json.dumps({
+            "url": f"http://127.0.0.1:{self.port}/audiences/changes", "id_field": "event_id",
+            "auth": {"type": "bearer", "token": "hub-key"}}))
         self.point_at(self.client.url)
 
     def etl(self, *args):
@@ -59,7 +57,7 @@ class AudienceRoute(hub.HubTest):
         return audience["id"]
 
     def changes(self, audience, count):
-        rows = f"select count(*) from pyoutreach_audience_changes where audience_id='{audience}'"
+        rows = f"select count(*) from audience_membership_events where audience_id='{audience}'"
         eventually(lambda: sql(rows) == str(count), f"PyCustomerHub records {count} changes")
 
     def members(self, audience):

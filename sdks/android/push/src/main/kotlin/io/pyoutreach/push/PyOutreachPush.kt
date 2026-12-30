@@ -10,6 +10,7 @@ import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONObject
 import java.io.IOException
@@ -62,6 +63,7 @@ object PyOutreachPush {
             done(
                 try {
                     if (task.isSuccessful) device(method, task.result) else throw IOException("no FCM token", task.exception)
+                    flush(FirebaseApp.getInstance().applicationContext)
                     null
                 } catch (e: Exception) {
                     e
@@ -77,13 +79,36 @@ object PyOutreachPush {
         call(method, "${c.url}/v1/client/device", token, mapOf("platform" to "android", "token" to fcmToken))
     }
 
-    /** Best effort, blocking: a lost report must never disturb the app. */
-    internal fun report(receipt: String, kind: String) {
-        val c = config ?: return Unit.also { Log.w(TAG, "not configured, so '$kind' was not reported") }
-        try {
-            call("POST", "${c.url}/v1/client/receipts", null, mapOf("receipt" to receipt, "kind" to kind))
-        } catch (e: IOException) {
-            Log.w(TAG, "could not report '$kind': ${e.message}")
+    private class Refused(val status: Int) : IOException("PyOutreach answered HTTP $status")
+
+    private const val UNSENT = "unsent"
+    private fun store(context: Context) =
+        context.applicationContext.getSharedPreferences("io.pyoutreach.push", Context.MODE_PRIVATE)
+
+    /** Blocking. Kept until PyOutreach has it; reporting twice counts once. */
+    @Synchronized
+    internal fun report(context: Context, receipt: String, kind: String) {
+        val waiting = unsent(context).filter { it != "$kind $receipt" } + "$kind $receipt"
+        store(context).edit().putString(UNSENT, waiting.takeLast(100).joinToString("\n")).commit()
+        flush(context)
+    }
+
+    private fun unsent(context: Context): List<String> =
+        store(context).getString(UNSENT, null).orEmpty().split("\n").filter { it.isNotEmpty() }
+
+    /** Blocking. Sends the reports that could not be sent before. */
+    @Synchronized
+    internal fun flush(context: Context) {
+        val c = config ?: return Unit.also { Log.w(TAG, "not configured, so nothing was reported yet") }
+        for (entry in unsent(context).takeLast(20)) {
+            val (kind, receipt) = entry.split(" ", limit = 2)
+            try {
+                call("POST", "${c.url}/v1/client/receipts", null, mapOf("receipt" to receipt, "kind" to kind))
+            } catch (e: IOException) {
+                val never = e is Refused && e.status in 400..499 && e.status != 408 && e.status != 429
+                if (!never) return Unit.also { Log.w(TAG, "'$kind' is reported later: ${e.message}") }
+            }
+            store(context).edit().putString(UNSENT, (unsent(context) - entry).joinToString("\n")).commit()
         }
     }
 
@@ -98,7 +123,7 @@ object PyOutreachPush {
             token?.let { connection.setRequestProperty("authorization", "Bearer $it") }
             connection.outputStream.use { it.write(JSONObject(body).toString().toByteArray()) }
             val status = connection.responseCode
-            if (status !in 200..299) throw IOException("PyOutreach answered HTTP $status")
+            if (status !in 200..299) throw Refused(status)
         } finally {
             connection.disconnect()
         }
@@ -132,6 +157,8 @@ object PyOutreachPush {
             .setStyle(NotificationCompat.BigTextStyle().bigText(data["body"]))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
+            // A repeat makes no second sound.
+            .setOnlyAlertOnce(true)
             .setContentIntent(PendingIntent.getActivity(context, 0, open, flags))
             .build()
         // Off for the app or for the channel: nothing is shown, so nothing is reported.
@@ -144,7 +171,7 @@ object PyOutreachPush {
         } catch (e: SecurityException) {
             return true
         }
-        report(receipt, "displayed")
+        report(context, receipt, "displayed")
         return true
     }
 }

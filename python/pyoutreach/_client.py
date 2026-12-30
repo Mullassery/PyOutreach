@@ -386,11 +386,15 @@ class Client:
         timezone: Optional[str] = None,
         within_hours: Optional[int] = None,
         days: Optional[str] = None,
+        *,
+        goal: Optional[str] = None,
+        channel: Optional[str] = None,
     ) -> Json:
-        """When this customer usually reads, by hour on weekdays and at
+        """When this customer usually reacts, by hour on weekdays and at
         weekends, and when a ``best_time`` wait starting now would send.
-        ``days`` is ``any``, ``weekdays`` or ``weekends``."""
-        query = {"timezone": timezone, "within_hours": within_hours, "days": days}
+        ``days`` is ``any``, ``weekdays`` or ``weekends``, and ``goal``
+        ``any``, ``read``, ``click`` or ``reply``."""
+        query = {"timezone": timezone, "within_hours": within_hours, "days": days, "goal": goal, "channel": channel}
         return self.request("GET", f"/v1/customers/{_q(customer_id)}/best-time", query=query)
 
     # ---- Templates and delivery ----
@@ -437,6 +441,187 @@ class Client:
         """A one-hour token for the push SDK of this signed-in customer."""
         return self.request("POST", "/v1/push/client-tokens", {"customer_id": customer_id})
 
+    # ---- WhatsApp, conversations and campaigns ----
+
+    def whatsapp(self) -> Json:
+        """The number, what is wrong with it, and the webhook's path."""
+        return self.request("GET", "/v1/channels/whatsapp")
+
+    def set_whatsapp(
+        self,
+        phone_number_id: str,
+        waba_id: str,
+        *,
+        token_env: Optional[str] = None,
+        app_secret_env: Optional[str] = None,
+        verify_token_env: Optional[str] = None,
+        another: bool = False,
+        **settings: Json,
+    ) -> Json:
+        """Connect a number, or change its settings.
+
+        The ``_env`` values name environment variables of the server, never
+        secrets. Leave them out only for a number connected on a page.
+        ``another`` adds it beside the main number.
+        """
+        names = {"token_env": token_env, "app_secret_env": app_secret_env, "verify_token_env": verify_token_env}
+        body = {"phone_number_id": phone_number_id, "waba_id": waba_id, **settings}
+        body.update({k: v for k, v in names.items() if v is not None})
+        if another:
+            return self.request("POST", "/v1/channels/whatsapp/numbers", body)
+        return self.request("PUT", "/v1/channels/whatsapp", body)
+
+    def whatsapp_numbers(self) -> Json:
+        return self.request("GET", "/v1/channels/whatsapp/numbers")
+
+    def whatsapp_signup_link(self, **options: Json) -> Json:
+        """A page on which a business connects its own number. ``options``: another, phone_app, hours, settings."""
+        return self.request("POST", "/v1/channels/whatsapp/signup", options)
+
+    def create_whatsapp_template(self, draft: Mapping[str, Json]) -> Json:
+        """Write a template and send it to Meta for approval."""
+        return self.request("POST", "/v1/channels/whatsapp/templates", draft)
+
+    def sync_whatsapp_templates(self) -> int:
+        """Fetch the templates and their approval from Meta."""
+        return self.request("POST", "/v1/channels/whatsapp/templates/sync")["templates"]
+
+    def whatsapp_templates(self) -> Json:
+        return self.request("GET", "/v1/channels/whatsapp/templates")
+
+    def connect_whatsapp_template(
+        self,
+        key: str,
+        name: str,
+        language: str,
+        *,
+        body: Optional[Mapping[str, str]] = None,
+        header: Optional[str] = None,
+        buttons: Optional[Mapping[str, str]] = None,
+    ) -> Json:
+        """Make Meta's template ``name`` usable in journeys as ``key``. Values are Liquid."""
+        binding = {"name": name, "language": language, "body": body or {}, "header": header, "buttons": buttons or {}}
+        return self.request("PUT", f"/v1/channels/whatsapp/templates/{_q(key)}", binding)
+
+    def conversations(self, **filters: Json) -> Json:
+        """``filters``: status, assigned_to, customer_id, q, unread, handover, number, channel, party, before, limit."""
+        return self.request("GET", "/v1/conversations", query=filters)
+
+    def conversation_messages(self, conversation_id: str, *, before: Optional[str] = None, limit: int = 50) -> Json:
+        """Newest first. ``before`` is the id of the oldest message already seen."""
+        path = f"/v1/conversations/{_q(conversation_id)}/messages"
+        return self.request("GET", path, query={"before": before, "limit": limit})
+
+    def reply(
+        self,
+        conversation_id: str,
+        content: Union[str, Mapping[str, Json]],
+        *,
+        send_at: Optional[Time] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Json:
+        """Answer with text, or with any content the API takes. Repeats of one key send one message."""
+        body: dict = {"content": {"type": "text", "body": content} if isinstance(content, str) else content}
+        if send_at is not None:
+            body["send_at"] = _time(send_at)
+        headers = {"idempotency-key": idempotency_key or str(uuid.uuid4())}
+        return self.request("POST", f"/v1/conversations/{_q(conversation_id)}/messages", body, headers=headers, retry=True)
+
+    def cancel_reply(self, conversation_id: str, message_id: str) -> None:
+        """Take back an answer that has not gone yet."""
+        self.request("DELETE", f"/v1/conversations/{_q(conversation_id)}/messages/{_q(message_id)}")
+
+    def hand_over(self, conversation_id: str, reason: str, *, to: str = "inbox") -> None:
+        """Ask for a person. ``to``: inbox, or sales for a task in Squid-CRM."""
+        self.request("POST", f"/v1/conversations/{_q(conversation_id)}/handover", {"reason": reason, "to": to})
+
+    def message_outcomes(self, after: Optional[str] = None, limit: int = 500) -> Json:
+        """What became of messages, oldest first. Go on with the ``cursor`` of the last answer."""
+        return self.request("GET", "/v1/message-outcomes", query={"after": after, "limit": limit})
+
+    # ---- Other channels and agents ----
+
+    def channels(self) -> Json:
+        return self.request("GET", "/v1/channels/accounts")
+
+    def add_channel(self, channel: str, name: str, address: str, **settings: Json) -> Json:
+        """``channel``: web_chat, slack, teams, instagram or tiktok."""
+        return self.request("POST", "/v1/channels/accounts", {"channel": channel, "name": name, "address": address, **settings})
+
+    def agents(self) -> Json:
+        return self.request("GET", "/v1/agents")
+
+    def register_agent(self, key: str, name: str, protocol: str, url: str, **settings: Json) -> Json:
+        """``protocol``: a2a, mcp, langgraph, crewai, chat_completions, http or lookup."""
+        return self.request("PUT", f"/v1/agents/{_q(key)}", {"name": name, "protocol": protocol, "url": url, **settings})
+
+    def ask_agent(self, key: str, question: str) -> Json:
+        """Try an agent. Returns a task; see :meth:`agent_task`."""
+        return self.request("POST", f"/v1/agents/{_q(key)}/ask", {"question": question})
+
+    def agent_task(self, task_id: str) -> Json:
+        return self.request("GET", f"/v1/agent-tasks/{_q(task_id)}")
+
+    def usage(self) -> Json:
+        """What was used, by month."""
+        return self.request("GET", "/v1/usage")
+
+    # ---- After an outage ----
+
+    def backlog(self) -> Json:
+        """What still waits and why, and what gave up."""
+        return self.request("GET", "/v1/backlog")
+
+    def retry_runs(self, journey_id: Optional[str] = None) -> Json:
+        """Start failed runs again from the step where they stopped."""
+        return self.request("POST", "/v1/executions/retry", {"journey_id": journey_id})
+
+    def resend(
+        self,
+        *,
+        message_ids: Iterable[str] = (),
+        journey_id: Optional[str] = None,
+        statuses: Optional[Iterable[str]] = None,
+        may_arrive_twice: bool = False,
+    ) -> Json:
+        """Queue messages again that expired, or that have one of ``statuses``.
+
+        ``unknown`` ones may have arrived, so they need ``may_arrive_twice``.
+        """
+        body: dict = {"message_ids": list(message_ids), "journey_id": journey_id, "may_arrive_twice": may_arrive_twice}
+        if statuses is not None:
+            body["statuses"] = list(statuses)
+        return self.request("POST", "/v1/messages/resend", body)
+
+    # ---- Campaigns ----
+
+    def campaigns(self) -> Json:
+        return self.request("GET", "/v1/campaigns")
+
+    def campaign(self, campaign_id: str) -> Json:
+        """One campaign with its results."""
+        return self.request("GET", f"/v1/campaigns/{_q(campaign_id)}")
+
+    def check_campaign(self, campaign: Mapping[str, Json]) -> Json:
+        """What is wrong with it, and how many people it is for. Sends nothing."""
+        return self.request("POST", "/v1/campaigns/check", campaign, retry=True)
+
+    def create_campaign(self, campaign: Mapping[str, Json], *, idempotency_key: Optional[str] = None) -> Json:
+        """Start or schedule a campaign. Repeats of one key make one campaign."""
+        headers = {"idempotency-key": idempotency_key or str(uuid.uuid4())}
+        return self.request("POST", "/v1/campaigns", campaign, headers=headers, retry=True)
+
+    def control_campaign(self, campaign_id: str, action: str) -> Json:
+        """``action``: pause, resume or cancel."""
+        return self.request("POST", f"/v1/campaigns/{_q(campaign_id)}/{_q(action)}")
+
+    def proposals(self, *, status: Optional[str] = "pending") -> Json:
+        """What agents want to do and a person has to decide."""
+        return self.request("GET", "/v1/proposals", query={"status": status})
+
+    def decide(self, proposal_id: str, approve: bool) -> Json:
+        return self.request("POST", f"/v1/proposals/{_q(proposal_id)}/{'approve' if approve else 'reject'}")
+
     # ---- Customers, when PyCustomerHub is not used ----
 
     def update_customer(
@@ -461,6 +646,10 @@ class Client:
         if profile is not None:
             body["profile"] = dict(profile)
         return self.request("PATCH", f"/v1/customers/{_q(customer_id)}", body, retry=True)
+
+    def link_customer(self, customer_id: str, other_id: str) -> None:
+        """``other_id`` is the same person. What is known of them goes to ``customer_id``."""
+        self.request("PUT", f"/v1/customers/{_q(customer_id)}/aliases/{_q(other_id)}")
 
     def customer(self, customer_id: str) -> Json:
         """Profile and marketing permissions."""

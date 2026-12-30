@@ -83,7 +83,7 @@ pub async fn create(pool: &PgPool, tenant: Uuid, name: &str, actor: &str) -> Res
         "INSERT INTO audiences SELECT $2, audience_id, name, origin, retired_at, created_at FROM audiences WHERE tenant_id=$1",
         "INSERT INTO products SELECT $2, id, title, url, image, price, was, currency, categories, rank, available, updated_at FROM products WHERE tenant_id=$1",
         "INSERT INTO topics SELECT $2, key, name, description, opt_in, created_at, retired_at FROM topics WHERE tenant_id=$1",
-        "INSERT INTO templates SELECT DISTINCT ON (key) $2, key, 1, channel, subject, body, text, link, created_by, created_at, studio
+        "INSERT INTO templates SELECT DISTINCT ON (key) $2, key, 1, channel, subject, body, text, link, created_by, created_at, studio, whatsapp
          FROM templates WHERE tenant_id=$1 ORDER BY key, version DESC",
     ] {
         sqlx::query(sql).bind(tenant).bind(s.id).execute(&mut *tx).await?;
@@ -128,6 +128,10 @@ pub async fn remove(pool: &PgPool, tenant: Uuid, id: Uuid, actor: &str) -> Resul
     for table in [
         "executions",
         "journey_versions",
+        "campaigns",
+        "agent_proposals",
+        "conversations",
+        "engagement_feed",
         "journeys",
         "event_inbox",
         "audience_members",
@@ -471,10 +475,10 @@ pub async fn promote(
         let pinned = v.template_versions.get(key).and_then(Value::as_i64).unwrap_or(0) as i32;
         let copied = sqlx::query(
             "INSERT INTO templates SELECT $1, s.key, (SELECT COALESCE(MAX(version),0)+1 FROM templates WHERE tenant_id=$1 AND key=$3),
-                s.channel, s.subject, s.body, s.text, s.link, $5, $6, s.studio
+                s.channel, s.subject, s.body, s.text, s.link, $5, $6, s.studio, s.whatsapp
              FROM templates s WHERE s.tenant_id=$2 AND s.key=$3 AND s.version=$4 AND NOT EXISTS (
                 SELECT 1 FROM (SELECT * FROM templates WHERE tenant_id=$1 AND key=$3 ORDER BY version DESC LIMIT 1) l
-                WHERE (l.channel, l.subject, l.body, l.text, l.link, l.studio) IS NOT DISTINCT FROM (s.channel, s.subject, s.body, s.text, s.link, s.studio))",
+                WHERE (l.channel, l.subject, l.body, l.text, l.link, l.studio, l.whatsapp) IS NOT DISTINCT FROM (s.channel, s.subject, s.body, s.text, s.link, s.studio, s.whatsapp))",
         )
         .bind(tenant)
         .bind(sandbox)

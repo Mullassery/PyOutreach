@@ -11,7 +11,8 @@ class PyOutreachOpenActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         intent.getStringExtra("receipt")?.let { receipt ->
-            PyOutreachPush.background.execute { PyOutreachPush.report(receipt, "clicked") }
+            val app = applicationContext
+            PyOutreachPush.background.execute { PyOutreachPush.report(app, receipt, "clicked") }
         }
         val link = intent.getStringExtra("link")?.takeIf { it.isNotEmpty() }?.let(Uri::parse)
         val view = link?.let { Intent(Intent.ACTION_VIEW, it) }

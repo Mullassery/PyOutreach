@@ -141,6 +141,28 @@ pub async fn render(pool: &PgPool, now: DateTime<Utc>) -> Result<String> {
     }
 
     p.about(
+        "channel_events",
+        "WhatsApp webhook items waiting to be processed, and those that never could be.",
+    );
+    let items: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT status, count(*) FROM channel_events WHERE status IN ('queued','dead') GROUP BY 1 ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (status, n) in &items {
+        p.value("channel_events", &[("status", status)], *n as f64);
+    }
+
+    p.about(
+        "whatsapp_accounts_in_error",
+        "WhatsApp numbers that cannot send until somebody puts something right.",
+    );
+    let broken: i64 = sqlx::query_scalar("SELECT count(*) FROM whatsapp_accounts WHERE status='error'")
+        .fetch_one(pool)
+        .await?;
+    p.value("whatsapp_accounts_in_error", &[], broken as f64);
+
+    p.about(
         "worker_ok_seconds_ago",
         "Since each kind of background work last succeeded, on any server.",
     );

@@ -27,6 +27,7 @@ final class PyOutreachPushTests: XCTestCase {
     override func setUp() {
         FakeServer.seen = []
         FakeServer.status = 204
+        UserDefaults.standard.removeObject(forKey: PyOutreachPush.Unsent.key)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [FakeServer.self]
         push = PyOutreachPush(url: URL(string: "https://po.example")!, session: URLSession(configuration: config)) { "tok" }
@@ -49,6 +50,21 @@ final class PyOutreachPushTests: XCTestCase {
         } catch {
             XCTAssertEqual("\(error)", "PyOutreach: nope")
         }
+    }
+
+    func testReportsWaitForAConnection() async throws {
+        FakeServer.status = 503
+        await push.opened(["pyoutreach": ["message_id": "m", "receipt": "r1"]])
+        await push.opened(["pyoutreach": ["message_id": "n", "receipt": "r2"]])
+        FakeServer.status = 204
+        FakeServer.seen = []
+        try await push.register(deviceToken: Data([1]))
+        XCTAssertEqual(FakeServer.seen.dropFirst().map { $0.1["receipt"] }, ["r1", "r2"])
+        XCTAssertEqual(PyOutreachPush.Unsent.all(), [])
+        // One that is refused for good does not hold up the rest.
+        FakeServer.status = 422
+        await push.opened(["pyoutreach": ["message_id": "o", "receipt": "r3"]])
+        XCTAssertEqual(PyOutreachPush.Unsent.all(), [])
     }
 
     func testReceipts() async {

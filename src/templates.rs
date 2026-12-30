@@ -33,6 +33,8 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::channels::wa_templates::Bound;
+use crate::channels::Filled;
 use crate::graph::Channel;
 use crate::{audit, Error, Result, Tx};
 
@@ -49,6 +51,10 @@ pub struct Template {
     #[sqlx(json(nullable))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub studio: Option<Published>,
+    /// For a template approved by Meta: which one, and what fills it.
+    #[sqlx(json(nullable))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whatsapp: Option<Bound>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -98,9 +104,21 @@ pub struct Rendered {
     /// Instead of the email provider's sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The approved WhatsApp template this is, with its variables filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whatsapp: Option<Filled>,
 }
 
-const COLS: &str = "key, version, channel, subject, body, text, link, created_by, created_at, studio";
+const COLS: &str = "key, version, channel, subject, body, text, link, created_by, created_at, studio, whatsapp";
+
+pub(crate) fn check_key(key: &str) -> Result<()> {
+    if key.trim().is_empty() || key.len() > 200 {
+        return Err(Error::Invalid(
+            "a template needs a key of at most 200 characters".into(),
+        ));
+    }
+    Ok(())
+}
 
 pub async fn save(
     pool: &PgPool,
@@ -110,18 +128,22 @@ pub async fn save(
     actor: &str,
     now: DateTime<Utc>,
 ) -> Result<Template> {
-    if key.trim().is_empty() || key.len() > 200 {
-        return Err(Error::Invalid(
-            "a template needs a key of at most 200 characters".into(),
-        ));
-    }
+    check_key(key)?;
     if t.channel == Channel::Email {
         crate::studio::direct_email_allowed(pool, tenant, key).await?;
     }
     let mut tx = pool.begin().await?;
-    let saved = save_in(&mut tx, tenant, key, t, None, actor, now).await?;
+    let saved = save_in(&mut tx, tenant, key, t, Extra::None, actor, now).await?;
     tx.commit().await?;
     Ok(saved)
+}
+
+/// What a version carries besides its text. It is stored with the version,
+/// because a saved version never changes.
+pub(crate) enum Extra<'a> {
+    None,
+    Studio(&'a Published),
+    Whatsapp(&'a Bound),
 }
 
 pub(crate) async fn save_in(
@@ -129,18 +151,23 @@ pub(crate) async fn save_in(
     tenant: Uuid,
     key: &str,
     t: &NewTemplate,
-    studio: Option<&Published>,
+    extra: Extra<'_>,
     actor: &str,
     now: DateTime<Utc>,
 ) -> Result<Template> {
     t.check()?;
+    let (studio, whatsapp) = match extra {
+        Extra::None => (None, None),
+        Extra::Studio(s) => (Some(json!(s)), None),
+        Extra::Whatsapp(b) => (None, Some(json!(b))),
+    };
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 2))")
         .bind(format!("{tenant}:{key}"))
         .execute(&mut **tx)
         .await?;
     let saved: Template = sqlx::query_as(&format!(
-        "INSERT INTO templates (tenant_id, key, version, channel, subject, body, text, link, created_by, created_at, studio)
-         VALUES ($1,$2,(SELECT COALESCE(MAX(version),0)+1 FROM templates WHERE tenant_id=$1 AND key=$2),$3,$4,$5,$9,$6,$7,$8,$10) RETURNING {COLS}"
+        "INSERT INTO templates (tenant_id, key, version, channel, subject, body, text, link, created_by, created_at, studio, whatsapp)
+         VALUES ($1,$2,(SELECT COALESCE(MAX(version),0)+1 FROM templates WHERE tenant_id=$1 AND key=$2),$3,$4,$5,$9,$6,$7,$8,$10,$11) RETURNING {COLS}"
     ))
     .bind(tenant)
     .bind(key)
@@ -151,7 +178,8 @@ pub(crate) async fn save_in(
     .bind(actor)
     .bind(now)
     .bind(&t.text)
-    .bind(studio.map(|s| json!(s)))
+    .bind(studio)
+    .bind(whatsapp)
     .fetch_one(&mut **tx)
     .await?;
     audit(
@@ -612,6 +640,10 @@ pub fn render_plain(text: &str, data: &Data) -> Result<String, String> {
     fill(text, Kind::Plain, data)
 }
 
+pub(crate) fn check_liquid(text: &str) -> Result<(), String> {
+    parse(text).map(|_| ())
+}
+
 /// Renders Liquid outside a template, such as an unsubscribe address.
 pub fn render_link(text: &str, data: &Data) -> Result<String, String> {
     fill(text, Kind::Link, data)
@@ -762,7 +794,8 @@ impl Template {
         match &self.studio {
             // Products and languages may depend on it as well.
             Some(_) => true,
-            None => self.content.needs_profile(),
+            // The language depends on it.
+            None => self.whatsapp.is_some() || self.content.needs_profile(),
         }
     }
 
@@ -773,15 +806,17 @@ impl Template {
             .parts()
             .iter()
             .any(|p| p.1.is_some_and(|t| t.contains(name)))
+            || self.whatsapp.iter().flat_map(Bound::liquid).any(|t| t.contains(name))
             || options
                 .flat_map(|o| [&o.content.subject, &o.content.html, &o.content.text])
                 .any(|t| t.contains(name))
     }
 
     pub fn render(&self, choice: Option<&Choice>, data: &Data) -> Result<Rendered, String> {
-        match choice {
-            Some(c) => c.content.render(data),
-            None => self.content.render(data),
+        match (choice, &self.whatsapp) {
+            (Some(c), _) => c.content.render(data),
+            (None, Some(w)) => w.render(data),
+            (None, None) => self.content.render(data),
         }
     }
 }
@@ -880,6 +915,7 @@ impl NewTemplate {
             text: text?,
             link: link?,
             from: None,
+            whatsapp: None,
         })
     }
 }

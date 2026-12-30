@@ -2,7 +2,7 @@
 //!
 //! A wait with `best_time` first works out its planned time as usual, then
 //! moves it to the hour, within `within_hours` after that, at which the
-//! customer has opened and clicked our messages most. Few customers have
+//! customer has opened, clicked and answered our messages most. Few customers have
 //! enough history of their own, so their hours are blended with everyone's:
 //! each of their own engagements counts as one, and everyone's pattern as
 //! `PRIOR` engagements spread over the day. With no history at all, the
@@ -12,10 +12,15 @@
 //! weekdays may read at 11 on Sundays. A kind of day with little data leans
 //! on the every-day pattern. `days` limits the pick to weekdays or weekends.
 //!
-//! Opens and clicks within two minutes of sending, or marked by the provider
-//! as machine opens (`machine_open`, `is_machine_open`), are left out: mail
-//! scanners open and click everything as it arrives, which would only teach
-//! us when we send. A customer who restricted analytics or profiling is not
+//! `goal` says what the message is for: with `reply`, the hours somebody
+//! answers at count four times what those they only read at do. What happened
+//! on another channel than the message's counts half.
+//!
+//! Opens and clicks of email within two minutes of sending, or marked by the
+//! provider as machine opens (`machine_open`, `is_machine_open`), are left
+//! out: mail scanners open and click everything as it arrives, which would
+//! only teach us when we send. A chat is often read within a minute by a
+//! person, so there that counts. A customer who restricted analytics or profiling is not
 //! in the `analytics` view, so gets everyone's pattern.
 
 use std::collections::HashMap;
@@ -54,6 +59,9 @@ pub struct BestTime {
     /// the weekend, where the customer is.
     #[serde(default, skip_serializing_if = "Days::is_any")]
     pub days: Days,
+    /// What the message is for.
+    #[serde(default, skip_serializing_if = "Goal::is_any")]
+    pub goal: Goal,
 }
 fn day() -> u32 {
     24
@@ -65,6 +73,32 @@ impl Default for BestTime {
             within_hours: day(),
             avoid_hours: vec![],
             days: Days::Any,
+            goal: Goal::Any,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Goal {
+    #[default]
+    Any,
+    Read,
+    Click,
+    Reply,
+}
+impl Goal {
+    fn is_any(&self) -> bool {
+        *self == Goal::Any
+    }
+    /// What an open, a click and a reply count.
+    fn weights(self) -> [f64; 3] {
+        match self {
+            // The surer a sign of a person, the more.
+            Goal::Any => [1.0, 2.0, 2.0],
+            Goal::Read => [4.0, 1.0, 1.0],
+            Goal::Click => [1.0, 4.0, 1.0],
+            Goal::Reply => [1.0, 1.0, 4.0],
         }
     }
 }
@@ -234,7 +268,7 @@ pub fn pick(
         let day = chosen.with_timezone(&zone).weekday();
         json!({"best_time": {
             "planned": planned, "chosen": chosen, "zone": zone.name(), "basis": basis,
-            "day": KINDS[is_weekend(day) as usize], "days": best.days,
+            "day": KINDS[is_weekend(day) as usize], "days": best.days, "goal": best.goal,
             "own_engagements": hours.own_n(), "everyone_engagements": hours.everyone_n(),
             "share_of_engagement": share,
         }})
@@ -295,7 +329,7 @@ pub fn pick(
     }
 }
 
-type Key = (Uuid, String);
+type Key = (Uuid, String, Option<String>, Goal);
 type ByDay = [[f64; 24]; 2];
 /// Everyone's hours per tenant and zone, and when they were worked out.
 type Patterns = HashMap<Key, (Instant, ByDay)>;
@@ -313,17 +347,36 @@ fn add(rows: Vec<(f64, f64, f64)>) -> ByDay {
 }
 
 /// One customer's engagement by kind of day and local hour, with everyone's.
-pub async fn hours(pool: &PgPool, tenant: Uuid, customer: &str, zone: Tz, now: DateTime<Utc>) -> Result<Hours> {
+///
+/// `channel` is the one the message goes by, if that is known.
+pub async fn hours(
+    pool: &PgPool,
+    tenant: Uuid,
+    customer: &str,
+    zone: Tz,
+    channel: Option<&str>,
+    goal: Goal,
+    now: DateTime<Utc>,
+) -> Result<Hours> {
     let since = now - Duration::days(LOOKBACK_DAYS);
-    let own = add(sqlx::query_as(QUERY_ONE)
-        .bind(tenant)
-        .bind(customer)
-        .bind(zone.name())
-        .bind(since)
-        .bind(SCANNER_SECONDS as f64)
-        .fetch_all(pool)
-        .await?);
-    let key = (tenant, zone.name().to_string());
+    let count = |whose: Option<String>| async move {
+        let [opened, clicked, replied] = goal.weights();
+        let rows = sqlx::query_as(QUERY)
+            .bind(tenant)
+            .bind(whose)
+            .bind(zone.name())
+            .bind(since)
+            .bind(SCANNER_SECONDS as f64)
+            .bind(channel)
+            .bind(opened)
+            .bind(clicked)
+            .bind(replied)
+            .fetch_all(pool)
+            .await?;
+        Ok::<_, crate::Error>(add(rows))
+    };
+    let own = count(Some(customer.to_string())).await?;
+    let key = (tenant, zone.name().to_string(), channel.map(String::from), goal);
     let cached = {
         let g = EVERYONE.lock().expect("not poisoned");
         g.as_ref()
@@ -334,13 +387,7 @@ pub async fn hours(pool: &PgPool, tenant: Uuid, customer: &str, zone: Tz, now: D
     let everyone = match cached {
         Some(h) => h,
         None => {
-            let h = add(sqlx::query_as(QUERY_ALL)
-                .bind(tenant)
-                .bind(zone.name())
-                .bind(since)
-                .bind(SCANNER_SECONDS as f64)
-                .fetch_all(pool)
-                .await?);
+            let h = count(None).await?;
             EVERYONE
                 .lock()
                 .expect("not poisoned")
@@ -352,30 +399,20 @@ pub async fn hours(pool: &PgPool, tenant: Uuid, customer: &str, zone: Tz, now: D
     Ok(Hours::by_day(own, everyone))
 }
 
-/// Opens count once, clicks twice: a click is surer. Weekend is Saturday
-/// and Sunday where the customer is.
-const QUERY_ONE: &str = "SELECT (extract(isodow FROM e.occurred_at AT TIME ZONE $3) >= 6)::int::float8,
+/// Of one customer, or of everyone. Weekend is Saturday and Sunday where the
+/// customer is.
+const QUERY: &str = "SELECT (extract(isodow FROM e.occurred_at AT TIME ZONE $3) >= 6)::int::float8,
         extract(hour FROM e.occurred_at AT TIME ZONE $3)::float8,
-        sum(CASE WHEN e.event_name='message.clicked' THEN 2 ELSE 1 END)::float8
+        sum(CASE e.event_name WHEN 'message.opened' THEN $7 WHEN 'message.clicked' THEN $8 ELSE $9 END
+            * CASE WHEN $6::text IS NULL OR COALESCE(e.channel, $6) = $6 THEN 1 ELSE 0.5 END)::float8
     FROM analytics e
-    WHERE e.tenant_id=$1 AND e.customer_id=$2 AND e.origin='pyoutreach' AND e.occurred_at >= $4
-      AND e.event_name IN ('message.opened','message.clicked')
+    WHERE e.tenant_id=$1 AND ($2::text IS NULL OR e.customer_id=$2) AND e.origin='pyoutreach' AND e.occurred_at >= $4
+      AND e.event_name IN ('message.opened','message.clicked','message.replied')
       AND COALESCE(e.properties->>'machine_open', e.properties->>'is_machine_open', 'false') <> 'true'
-      AND NOT EXISTS (SELECT 1 FROM analytics s WHERE s.tenant_id=e.tenant_id AND s.person=e.person
+      AND NOT (COALESCE(e.channel, 'email')='email' AND e.event_name <> 'message.replied'
+        AND EXISTS (SELECT 1 FROM analytics s WHERE s.tenant_id=e.tenant_id AND s.person=e.person
           AND s.event_name='message.sent' AND s.message_id=e.message_id
-          AND extract(epoch FROM e.occurred_at - s.occurred_at) < $5)
-    GROUP BY 1, 2";
-
-const QUERY_ALL: &str = "SELECT (extract(isodow FROM e.occurred_at AT TIME ZONE $2) >= 6)::int::float8,
-        extract(hour FROM e.occurred_at AT TIME ZONE $2)::float8,
-        sum(CASE WHEN e.event_name='message.clicked' THEN 2 ELSE 1 END)::float8
-    FROM analytics e
-    WHERE e.tenant_id=$1 AND e.origin='pyoutreach' AND e.occurred_at >= $3
-      AND e.event_name IN ('message.opened','message.clicked')
-      AND COALESCE(e.properties->>'machine_open', e.properties->>'is_machine_open', 'false') <> 'true'
-      AND NOT EXISTS (SELECT 1 FROM analytics s WHERE s.tenant_id=e.tenant_id AND s.person=e.person
-          AND s.event_name='message.sent' AND s.message_id=e.message_id
-          AND extract(epoch FROM e.occurred_at - s.occurred_at) < $4)
+          AND extract(epoch FROM e.occurred_at - s.occurred_at) < $5))
     GROUP BY 1, 2";
 
 /// Forgets everyone's patterns, for tests that change history.

@@ -1,0 +1,24 @@
+# Settings come from a file named .env beside this one; see docs/WHATSAPP.md.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: pyoutreach
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pyoutreach"]
+      interval: 2s
+      retries: 30
+  pyoutreach:
+    build: .
+    env_file: [.env]
+    environment:
+      # Use letters and digits in the password, since it is part of an address.
+      DATABASE_URL: postgres://pyoutreach:${POSTGRES_PASSWORD}@postgres/pyoutreach
+    ports: ["127.0.0.1:8088:8088"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: unless-stopped
+volumes:
+  postgres:

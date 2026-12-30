@@ -9,6 +9,8 @@ Squid-CRM ─► PyCustomerHub ─► PyReverseETL ─────────�
     └── signed webhook, when there is no PyCustomerHub ────┘
 ```
 
+What became of each message goes back the same way, through PyReverseETL, to PyCustomerHub and Squid-CRM ([below](#what-became-of-messages-for-squid-crm-and-pycustomerhub)). Slack, Teams, Instagram, TikTok, web chat and AI agents are in [CONNECT.md](CONNECT.md).
+
 PyCustomerHub owns profiles, identity, events, audiences and consent decisions. PyOutreach owns journeys. Audiences travel PyCustomerHub → PyReverseETL → PyOutreach ([below](#pyreverseetl)); PyOutreach reads profiles and consent back from PyCustomerHub when it sends, and PyCustomerHub's signed webhook brings events, merges and erasures. A `customer_id` here is a PyCustomerHub profile id, or, without PyCustomerHub, the id PyOutreach was given (a Squid-CRM person id when Squid-CRM sends people directly).
 
 | Repository | How it connects | Tested by |
@@ -16,12 +18,13 @@ PyCustomerHub owns profiles, identity, events, audiences and consent decisions. 
 | PyCustomerHub | Profiles and consent decisions read on demand; its signed webhook sends events, merges and erasures. Its audience changes come through PyReverseETL | `tests/integration/test_pycustomerhub.py`, against the real API and worker |
 | Squid-CRM | Through PyCustomerHub, or directly with its signed webhook | `tests/integration/test_squid_crm.py`, against the real `squid-crm-server` |
 | PyReverseETL | PyCustomerHub's audience changes, incrementally; or a journey's own address | `tests/integration/test_pyreverseetl.py`, running the real command; `tests/integration/test_audience_route.py`, from an event in PyCustomerHub to a sent message |
+| All of Squid-CRM, PyCustomerHub and PyReverseETL | A person from the CRM to a WhatsApp campaign, and what became of it back to both | `tests/integration/test_whatsapp_loop.py`, with every program real and a stand-in for Meta |
 | PyTagShield | Its webhook destination, for website and app events | `tests/integration/test_pytagshield.py`, against the real `pytagshield-server` |
 | PyTagManager | Through PyTagShield; no direct link | |
 | PyConsent | Signed `consent-event.v1` changes; the same `evaluate` rules | `tests/integration/test_privacy.py`, with the real package |
 | PyDSR | Signed tasks for every request type | `tests/integration/test_privacy.py`, with the real package |
 | PyPrivacyCore | `privacy/processing.yaml` declares what PyOutreach processes | `pyprivacycore validate privacy/` in CI |
-| OmniPilot | Checks on a device that pushes arrive and taps are reported; no direct link | |
+| OmniPilot | Checks on a device that a journey's pushes arrive and taps are reported, through PyOutreach's API | OmniPilot's own tests; run by hand against a real PyOutreach with a stand-in for the phone |
 
 ## PyCustomerHub
 
@@ -46,7 +49,7 @@ x-pch-signature: sha256=<hex HMAC-SHA256 of "<delivery>.<timestamp>.<body>">
 | `type` | Other fields |
 |---|---|
 | `event.resolved` | `tenant_id`, `profile_id`, `event: {event_id, event_type, timestamp, data}` |
-| `audience.entered`, `audience.exited` | `tenant_id`, `profile_id`, `audience_id`, `occurred_at`. Only from PyCustomerHub before migration 0025, which sends audiences through PyReverseETL instead; still accepted |
+| `audience.entered`, `audience.exited` | `tenant_id`, `profile_id`, `audience_id`, `occurred_at`. Only from PyCustomerHub before its migration 0025, which sends audiences through PyReverseETL instead; still accepted |
 | `profile.merged` | `tenant_id`, `profile_id` (survivor), `merged_profile_id` |
 | `profile.erased` | `tenant_id`, `profile_id` |
 
@@ -74,11 +77,11 @@ Changes arrive out of order and may repeat: each is dated, so an older change ne
 
 ## PyReverseETL
 
-This is the incremental route for audiences. PyCustomerHub has the view it reads, `pyoutreach_audience_changes` ([definition](pyreverseetl_source.sql)):
+This is the incremental route for audiences. PyReverseETL asks PyCustomerHub's API what changed, with a read-only key of one tenant, and no product reads another's database:
 
 ```bash
-pyreverseetl create-workflow audiences "Audience changes" postgres pyoutreach_audience_changes \
-  --source-config '{"host": "db", "port": 5432, "database": "pch", "username": "reader", "password": "..."}'
+pyreverseetl create-workflow audiences "Audience changes" api audience-changes \
+  --source-config '{"url": "https://hub.example/audiences/changes", "id_field": "event_id", "auth": {"type": "bearer", "token": "<read-only Hub key>"}}'
 pyreverseetl create-activation to_pyoutreach audiences webhook \
   --dest-config '{"url": "https://outreach.example/v1/sources/pyreverseetl/audience-changes", "auth": {"type": "bearer", "token": "<ingest key>"}}'
 pyreverseetl execute to_pyoutreach --idempotency-store sent.db --dlq-store dlq.db
@@ -86,16 +89,22 @@ pyreverseetl execute to_pyoutreach --idempotency-store sent.db --dlq-store dlq.d
 
 Run `execute` on a schedule. The idempotency store makes each run send only new changes, but correctness does not depend on it: PyOutreach checks every row against the last change it recorded for that customer and audience. A repeat is ignored, an older row is stale and dropped (an old `entered` cannot undo a later `exited`), and only a newer row that changes membership starts or exits a journey. If the store is lost, everything is sent again and only real changes take effect. For the first load of an existing audience, add `?seed=true` to the URL: members are recorded and no journey starts.
 
-A row needs `audience_id` (or `?audience_id=`) and `profile_id` or `customer_id`. `kind` is `entered` or `exited`, and `created_at` orders changes. Other columns are ignored and not stored.
+It takes `customer.audience.entered` and `customer.audience.exited` as [`event.v1`](../schemas/shared/event.v1.json), and flat rows, such as from a warehouse. A row needs `audience_id` (or `?audience_id=`) and `profile_id` or `customer_id`. `kind` is `entered` or `exited`, and `created_at` orders changes. Other columns are ignored and not stored.
 
 When a visitor turns out to be a known customer, PyCustomerHub ends the visitor's membership and enters the customer at the same instant. PyOutreach treats that as one person who stayed: no exit, no second entry.
 
-An ingest key belongs to one tenant, and a row of another tenant is refused. The view holds every tenant's rows, so if PyCustomerHub serves several, give each tenant its own view, workflow and activation:
+Both keys belong to one tenant, and a change of another is refused. If PyCustomerHub serves several, give each its own workflow and activation.
 
-```sql
-CREATE VIEW pyoutreach_audience_changes_acme AS
-SELECT * FROM pyoutreach_audience_changes WHERE tenant_id = '6f1c1c1e-0000-4000-8000-000000000001';
+### What became of messages, for Squid-CRM and PyCustomerHub
+
+The other way, PyReverseETL reads [`GET /v1/message-outcomes`](API.md#what-became-of-messages) with a `read_only` key and posts each event on:
+
+```bash
+pyreverseetl create-workflow outreach_messages "PyOutreach messages" api outcomes \
+  --source-config '{"url": "https://outreach.example/v1/message-outcomes", "id_field": "event_id", "auth": {"type": "bearer", "token": "<read-only key>"}}'
 ```
+
+Squid-CRM shows them on the person's timeline, and makes a task of `engagement.conversation.handed_over`: see its `docs/pyoutreach-activity.md`. PyCustomerHub counts them and builds audiences from them, such as everyone a campaign did not reach: see its `docs/PYOUTREACH.md`. Consent does not go this way. A refusal is told to PyCustomerHub at once.
 
 ## PyTagShield
 
@@ -182,11 +191,11 @@ Include the PyCustomerHub `profile_id` in `identifiers`. A person linked to a Py
 
 ## OmniPilot
 
-OmniPilot drives real devices and simulators and checks what is on screen. It reads no customer data, so it has no link to PyOutreach. Use it for the end-to-end check that unit tests cannot make: send a push from a journey, confirm with OmniPilot that the notification appears, tap it, and confirm the `push.clicked` event in `GET /v1/executions/:id`. See [PUSH.md](PUSH.md) for the SDKs. This is not covered by PyOutreach's tests.
+OmniPilot drives real devices and simulators and checks what is on screen. Its client has the end-to-end check that unit tests cannot make: `runPushScenario` starts a journey with an event, waits for the notification on the device, taps it, and confirms in PyOutreach that it was displayed and clicked, once. It can also check that a push does not arrive when it must not, such as after an opt-out. It needs an `admin` key of a test tenant. See OmniPilot's `packages/omnipilot-client-js`, and [PUSH.md](PUSH.md) for the SDKs. PyOutreach's tests do not run it.
 
 ## Messages without their own provider
 
-Email goes to the configured provider and push to its platform. Everything else is posted to `PYOUTREACH_DELIVERY_URL` with an `Idempotency-Key` header that is stable across retries:
+Email goes to the configured provider, push to its platform, and WhatsApp to Meta if the tenant has [a number](WHATSAPP.md). Everything else is posted to `PYOUTREACH_DELIVERY_URL` with an `Idempotency-Key` header that is stable across retries:
 
 ```json
 {"id": "...", "tenant_id": "...", "customer_id": "...", "execution_id": "...", "node_id": "n1", "channel": "sms",
@@ -246,4 +255,4 @@ Opens and clicks in the first two minutes, and opens by Apple Mail's preloading,
 
 ## Delivery reports of other channels
 
-To use `wait_for: "delivered"`, send that channel's delivery reports in as events: `POST /v1/events` with `event_type` `sms.delivered`, `push.delivered` or `whatsapp.delivered` and the PyOutreach message id in `data.message_id`. `email.bounced` sent this way is recorded but suppresses nothing: use the address above for email.
+To use `wait_for: "delivered"`, send that channel's delivery reports in as events (not for WhatsApp through Meta, which reports by itself): `POST /v1/events` with `event_type` `sms.delivered`, `push.delivered` or `whatsapp.delivered` and the PyOutreach message id in `data.message_id`. `email.bounced` sent this way is recorded but suppresses nothing: use the address above for email.

@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use pyoutreach::channels::meta::MetaCloudProvider;
+use pyoutreach::channels::WhatsApp;
 use pyoutreach::clock::Clock;
 use pyoutreach::executions::{inspect, Inspection};
 use pyoutreach::graph::Graph;
@@ -103,6 +105,18 @@ impl World {
             pool: self.pool.clone(),
             clock: self.clock.clone(),
             tag_salt: None,
+        }
+    }
+    /// Talks to `meta`, or to nobody.
+    pub fn whatsapp(&self, meta: Option<String>) -> WhatsApp {
+        let mut provider = MetaCloudProvider::default();
+        provider.api_base = Some(meta.unwrap_or_else(|| "http://127.0.0.1:9".into()));
+        WhatsApp {
+            intake: self.intake(),
+            provider: Arc::new(provider),
+            hub: None,
+            assistant_url: None,
+            connect: Default::default(),
         }
     }
     pub fn runner(&self) -> Runner {

@@ -66,7 +66,7 @@ pub fn public() -> Router<App> {
         .route("/studio/:file", get(|Path(f): Path<String>| page(f)))
 }
 
-const UI: [(&str, &str, &str); 5] = [
+const UI: [(&str, &str, &str); 8] = [
     (
         "index.html",
         "text/html; charset=utf-8",
@@ -86,6 +86,21 @@ const UI: [(&str, &str, &str); 5] = [
         "reports.js",
         "text/javascript; charset=utf-8",
         include_str!("../../studio/reports.js"),
+    ),
+    (
+        "inbox.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../studio/inbox.js"),
+    ),
+    (
+        "whatsapp.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../studio/whatsapp.js"),
+    ),
+    (
+        "connect.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../studio/connect.js"),
     ),
     (
         "app.css",
@@ -355,6 +370,7 @@ async fn preview(
         created_by: String::new(),
         created_at: Utc::now(),
         studio: None,
+        whatsapp: None,
     };
     let place = Place {
         execution: None,
