@@ -954,3 +954,81 @@ fn engagement_checks_and_late_windows_are_checked() {
     );
     assert!(issues.iter().any(|i| i.message.contains("late_minutes")), "{issues:?}");
 }
+
+#[sqlx::test]
+async fn an_endless_webhook_answer_is_dropped_once_it_passes_the_limit(pool: PgPool) {
+    std::env::set_var("PYOUTREACH_PRIVATE_WEBHOOKS", "1");
+    let w = World::new(pool);
+    // Answers 200 and then streams JSON-looking bytes without end.
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(|| async {
+            let chunks = futures::stream::repeat_with(|| {
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(vec![b' '; 16 * 1024]))
+            });
+            axum::body::Body::from_stream(chunks)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let graph = on(
+        "go",
+        "call",
+        json!([
+            {"id": "call", "kind": "webhook", "url": format!("http://{addr}/hook"),
+             "save_as": "crm", "next": "end"},
+            end()
+        ]),
+    );
+    w.publish("j", graph).await;
+    let id = entered(&w.event("ann", "go", json!({})).await);
+    let started = std::time::Instant::now();
+    w.settle().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(path(&w.look(id).await), ["call", "end"]);
+    assert!(vars(&w, id).await.get("crm").is_none_or(|v| v.is_null()));
+}
+
+#[sqlx::test]
+async fn an_unreadable_scheduled_journey_does_not_stop_the_others(pool: PgPool) {
+    let w = World::new(pool);
+    w.audience("ann", true, 0).await;
+    let start = w.clock.now() + Duration::hours(1);
+    let graph = |name: &str| {
+        json!({
+            "trigger": {"kind": "schedule", "audience_id": "aud", "start": start, "every": 1, "unit": "days"},
+            "entry": "mail", "nodes": [msg("mail", "email", "end"), end()], "name": name
+        })
+    };
+    let broken = w.publish("broken", graph("a")).await;
+    let good = w.publish("good", graph("b")).await;
+    // The first schedule's stored version can no longer be read.
+    // (Published versions are immutable, so the guard trigger is
+    // switched off for this one write.)
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE journey_versions DISABLE TRIGGER USER")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE journey_versions SET graph = '{\"trigger\": 7}'::jsonb WHERE journey_id = $1")
+        .bind(broken)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE journey_versions ENABLE TRIGGER USER")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    w.later(Duration::hours(1)).await;
+    assert_eq!(w.sent(), ["email:mail"]);
+    let s = schedules::get(&w.pool, w.tenant, good).await.unwrap().unwrap();
+    assert_eq!(s.entered, 1);
+    let paused = schedules::get(&w.pool, w.tenant, broken).await.unwrap().unwrap();
+    assert!(paused.next_run_at.is_none());
+}
